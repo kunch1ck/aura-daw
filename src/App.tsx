@@ -1,0 +1,937 @@
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { TopBar } from './components/TopBar';
+import { PluginBrowser } from './components/PluginBrowser';
+import { Mixer } from './components/Mixer';
+import { PianoRoll } from './components/PianoRoll';
+import { PatternMatrix } from './components/PatternMatrix';
+import { Playlist, type PlaylistDropGhost } from './components/Playlist';
+import { WorkspaceWindow } from './components/WorkspaceWindow';
+import type {
+  AudioClipInfo,
+  AudioConfigStatus,
+  BuiltinSource,
+  DiscoveredPlugin,
+  DragPayload,
+  PanelConfig,
+  PanelId,
+  PianoNote,
+  PlaylistClip,
+  ProjectSnapshot,
+  WorkspaceTab,
+} from './types/audio';
+import './App.css';
+
+const BUFFER_OPTIONS = [32, 64, 96, 128, 256, 480, 512, 1024];
+const LAYOUT_STORAGE_KEY = 'aura_daw_ui_layout_v4';
+
+const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
+  playlist: {
+    id: 'playlist',
+    title: 'Playlist / Arrangement',
+    hotkey: 'F5',
+    isOpen: true,
+    isMinimized: false,
+    isFloating: true,
+    isMaximized: false,
+    x: 12,
+    y: 10,
+    w: 880,
+    h: 260,
+    zIndex: 101,
+  },
+  matrix: {
+    id: 'matrix',
+    title: 'Pattern Matrix (Generators)',
+    hotkey: 'F6',
+    isOpen: true,
+    isMinimized: false,
+    isFloating: true,
+    isMaximized: false,
+    x: 12,
+    y: 280,
+    w: 640,
+    h: 240,
+    zIndex: 102,
+  },
+  pianoroll: {
+    id: 'pianoroll',
+    title: 'Piano Roll',
+    hotkey: 'F7',
+    isOpen: false,
+    isMinimized: false,
+    isFloating: true,
+    isMaximized: false,
+    x: 240,
+    y: 50,
+    w: 760,
+    h: 410,
+    zIndex: 105,
+  },
+  mixer: {
+    id: 'mixer',
+    title: 'Mixer & FX',
+    hotkey: 'F9',
+    isOpen: true,
+    isMinimized: false,
+    isFloating: true,
+    isMaximized: false,
+    x: 12,
+    y: 530,
+    w: 940,
+    h: 225,
+    zIndex: 103,
+  },
+  audio: {
+    id: 'audio',
+    title: 'Audio Driver & Latency',
+    hotkey: 'F10',
+    isOpen: false,
+    isMinimized: false,
+    isFloating: true,
+    isMaximized: false,
+    x: 160,
+    y: 60,
+    w: 620,
+    h: 250,
+    zIndex: 106,
+  },
+};
+
+const PANEL_ORDER: PanelId[] = ['playlist', 'matrix', 'pianoroll', 'mixer', 'audio'];
+
+function loadSavedLayout() {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as {
+      panels?: Partial<Record<PanelId, PanelConfig>>;
+      browserCollapsed?: boolean;
+      browserWidth?: number;
+      uiScale?: number;
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function App() {
+  const saved = useRef(loadSavedLayout());
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('Arrangement');
+  const [audioStatus, setAudioStatus] = useState<AudioConfigStatus | null>(null);
+  const [selectedDriver, setSelectedDriver] = useState<string>('WASAPI');
+  const [selectedDevice, setSelectedDevice] = useState<string>('');
+  const [selectedBuffer, setSelectedBuffer] = useState<number>(480);
+
+  const [plugins, setPlugins] = useState<DiscoveredPlugin[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [project, setProject] = useState<ProjectSnapshot | null>(null);
+  const [selectedChannelId, setSelectedChannelId] = useState<number>(4);
+  const [selectedMixerId, setSelectedMixerId] = useState<number>(5);
+  const [statusError, setStatusError] = useState<string | null>(null);
+
+  const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
+  const [dragCursor, setDragCursor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [externalGhost, setExternalGhost] = useState<PlaylistDropGhost | null>(null);
+  const externalGhostRef = useRef<PlaylistDropGhost | null>(null);
+  const osHoverLabelRef = useRef<string>('Audio Clip');
+
+  const [panels, setPanels] = useState<Record<PanelId, PanelConfig>>(() => {
+    const merged = { ...INITIAL_PANELS };
+    if (saved.current?.panels) {
+      for (const k of PANEL_ORDER) {
+        if (saved.current.panels[k]) {
+          merged[k] = { ...INITIAL_PANELS[k], ...saved.current.panels[k] };
+        }
+      }
+    }
+    return merged;
+  });
+  const [focusedPanelId, setFocusedPanelId] = useState<PanelId | null>('playlist');
+  const [browserCollapsed, setBrowserCollapsed] = useState<boolean>(
+    saved.current?.browserCollapsed ?? false
+  );
+  const [browserWidth, setBrowserWidth] = useState<number>(saved.current?.browserWidth ?? 255);
+  const [uiScale, setUiScale] = useState<number>(saved.current?.uiScale ?? 1);
+  const uiScaleRef = useRef(uiScale);
+  uiScaleRef.current = uiScale;
+
+  // Глобальный запрет браузерного контекстного меню ПКМ (кроме полей ввода текста)
+  useEffect(() => {
+    const onCtx = (e: MouseEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('contextmenu', onCtx);
+    return () => window.removeEventListener('contextmenu', onCtx);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LAYOUT_STORAGE_KEY,
+        JSON.stringify({ panels, browserCollapsed, browserWidth, uiScale })
+      );
+    } catch {
+      // ignore
+    }
+  }, [panels, browserCollapsed, browserWidth, uiScale]);
+
+  useEffect(() => {
+    invoke<AudioConfigStatus>('get_audio_status').then((status) => {
+      setAudioStatus(status);
+      setSelectedDriver(status.driver_name);
+      setSelectedDevice(status.device_name);
+      setSelectedBuffer(status.buffer_size);
+    });
+    invoke<ProjectSnapshot>('get_project_snapshot').then((snap) => {
+      setProject(snap);
+      if (snap.channels.length > 0 && !snap.channels.some((c) => c.id === selectedChannelId)) {
+        setSelectedChannelId(snap.channels[0].id);
+      }
+    });
+    void handleScanPlugins();
+  }, []);
+
+  useEffect(() => {
+    void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
+  }, [selectedMixerId]);
+
+  // Железобетонная обработка внутреннего перетаскивания (никогда не залипает!)
+  useEffect(() => {
+    if (!activeDrag) return;
+    const clear = () => setActiveDrag(null);
+    const onMove = (e: MouseEvent) => {
+      if ((e.buttons & 1) === 0) {
+        setActiveDrag(null);
+        return;
+      }
+      setDragCursor({ x: e.clientX, y: e.clientY });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActiveDrag(null);
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', clear);
+    window.addEventListener('pointerup', clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('keydown', onKey);
+    document.documentElement.addEventListener('mouseleave', clear);
+
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', clear);
+      window.removeEventListener('pointerup', clear);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('keydown', onKey);
+      document.documentElement.removeEventListener('mouseleave', clear);
+    };
+  }, [activeDrag]);
+
+  // Перетаскивание файлов из Проводника Windows + живая подсветка места дропа
+  useEffect(() => {
+    const computePlaylistCoords = (physX: number, physY: number) => {
+      const plCanvas = document.getElementById('aura-playlist-canvas');
+      if (!plCanvas) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const cx = physX / dpr;
+      const cy = physY / dpr;
+      const rect = plCanvas.getBoundingClientRect();
+      if (cx < rect.left || cx > rect.right || cy < rect.top || cy > rect.bottom) {
+        return null;
+      }
+      const scaleX = rect.width / Math.max(1, plCanvas.clientWidth);
+      const scaleY = rect.height / Math.max(1, plCanvas.clientHeight);
+      const x = (cx - rect.left) / scaleX;
+      const y = (cy - rect.top) / scaleY;
+      const pxPerBeat = Number(plCanvas.dataset.pxPerBeat) || 32;
+      const laneHeight = Number(plCanvas.dataset.laneHeight) || 64;
+      const sx = Number(plCanvas.dataset.scrollX) || 0;
+      const sy = Number(plCanvas.dataset.scrollY) || 0;
+      const snap = Number(plCanvas.dataset.snapBeats) || 1;
+
+      const beatRaw = Math.max(0, (x - 108 + sx) / pxPerBeat);
+      const startBeat = Math.floor(beatRaw / snap) * snap;
+      const lane = Math.max(0, Math.floor((y - 24 + sy) / laneHeight));
+      return { lane, startBeat };
+    };
+
+    const unlistenPromise = getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === 'enter') {
+        const audioPath = payload.paths?.find((p) => /\.(wav|mp3|ogg|flac|m4a|aac)$/i.test(p));
+        osHoverLabelRef.current = audioPath?.split(/[/\\]/).pop() ?? 'Audio Clip';
+        const coords = computePlaylistCoords(payload.position.x, payload.position.y);
+        const ghost = coords ? { ...coords, label: osHoverLabelRef.current } : null;
+        externalGhostRef.current = ghost;
+        setExternalGhost(ghost);
+      } else if (payload.type === 'over') {
+        const coords = computePlaylistCoords(payload.position.x, payload.position.y);
+        const ghost = coords ? { ...coords, label: osHoverLabelRef.current } : null;
+        externalGhostRef.current = ghost;
+        setExternalGhost(ghost);
+      } else if (payload.type === 'leave') {
+        externalGhostRef.current = null;
+        setExternalGhost(null);
+      } else if (payload.type === 'drop') {
+        const ghostSnapshot = externalGhostRef.current;
+        externalGhostRef.current = null;
+        setExternalGhost(null);
+
+        const audioPath = payload.paths?.find((p) => /\.(wav|mp3|ogg|flac|m4a|aac)$/i.test(p));
+        if (!audioPath) return;
+
+        if (ghostSnapshot) {
+          void handleAddAudioClipToPlaylist(audioPath, ghostSnapshot.lane, ghostSnapshot.startBeat);
+          return;
+        }
+
+        const dpr = window.devicePixelRatio || 1;
+        const cx = payload.position.x / (dpr * uiScaleRef.current);
+        const cy = payload.position.y / (dpr * uiScaleRef.current);
+        const matrixEl = document.getElementById('aura-matrix-dropzone');
+        if (matrixEl) {
+          const mr = matrixEl.getBoundingClientRect();
+          if (cx >= mr.left && cx <= mr.right && cy >= mr.top && cy <= mr.bottom) {
+            void handleLoadSampleToChannel(audioPath, null);
+            return;
+          }
+        }
+        void handleAddAudioClipToPlaylist(audioPath, 0, 0);
+      }
+    });
+
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hotkeyMap: Record<string, PanelId> = {
+        F5: 'playlist',
+        F6: 'matrix',
+        F7: 'pianoroll',
+        F9: 'mixer',
+        F10: 'audio',
+      };
+
+      if (hotkeyMap[e.key]) {
+        e.preventDefault();
+        handleHotkeyPanel(hotkeyMap[e.key]);
+        return;
+      }
+      if (e.altKey && e.code === 'KeyB') {
+        e.preventDefault();
+        setBrowserCollapsed((v) => !v);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const getMaxZ = (map: Record<PanelId, PanelConfig>) => {
+    let m = 100;
+    for (const k of PANEL_ORDER) {
+      if (map[k].zIndex > m) m = map[k].zIndex;
+    }
+    return m;
+  };
+
+  const handleHotkeyPanel = (id: PanelId) => {
+    const cur = panels[id];
+    const isVisible = cur.isOpen && !cur.isMinimized;
+
+    if (!isVisible || focusedPanelId !== id) {
+      const nextZ = getMaxZ(panels) + 1;
+      setFocusedPanelId(id);
+      setPanels((prev) => ({
+        ...prev,
+        [id]: { ...prev[id], isOpen: true, isMinimized: false, zIndex: nextZ },
+      }));
+      return;
+    }
+
+    const nextOpen = PANEL_ORDER.filter(
+      (k) => k !== id && panels[k].isOpen && !panels[k].isMinimized
+    ).sort((a, b) => panels[b].zIndex - panels[a].zIndex);
+    setFocusedPanelId(nextOpen[0] ?? null);
+
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isOpen: false, isMinimized: false },
+    }));
+  };
+
+  const openPanel = (id: PanelId) => {
+    const nextZ = getMaxZ(panels) + 1;
+    setFocusedPanelId(id);
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isOpen: true, isMinimized: false, zIndex: nextZ },
+    }));
+  };
+
+  const focusPanel = (id: PanelId) => {
+    if (focusedPanelId === id) return;
+    const nextZ = getMaxZ(panels) + 1;
+    setFocusedPanelId(id);
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], zIndex: nextZ },
+    }));
+  };
+
+  const minimizePanel = (id: PanelId) => {
+    if (focusedPanelId === id) {
+      const nextOpen = PANEL_ORDER.filter(
+        (k) => k !== id && panels[k].isOpen && !panels[k].isMinimized
+      ).sort((a, b) => panels[b].zIndex - panels[a].zIndex);
+      setFocusedPanelId(nextOpen[0] ?? null);
+    }
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isMinimized: true },
+    }));
+  };
+
+  const closePanel = (id: PanelId) => {
+    if (focusedPanelId === id) {
+      const nextOpen = PANEL_ORDER.filter(
+        (k) => k !== id && panels[k].isOpen && !panels[k].isMinimized
+      ).sort((a, b) => panels[b].zIndex - panels[a].zIndex);
+      setFocusedPanelId(nextOpen[0] ?? null);
+    }
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isOpen: false, isMinimized: false },
+    }));
+  };
+
+  const toggleMaximizePanel = (id: PanelId) => {
+    const nextZ = getMaxZ(panels) + 1;
+    setFocusedPanelId(id);
+    setPanels((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], isMaximized: !prev[id].isMaximized, zIndex: nextZ },
+    }));
+  };
+
+  const movePanel = (id: PanelId, x: number, y: number) => {
+    setPanels((prev) => ({ ...prev, [id]: { ...prev[id], x, y } }));
+  };
+
+  const resizePanel = (id: PanelId, w: number, h: number) => {
+    setPanels((prev) => ({ ...prev, [id]: { ...prev[id], w, h } }));
+  };
+
+  const resetLayout = () => {
+    setPanels(INITIAL_PANELS);
+    setFocusedPanelId('playlist');
+    setBrowserCollapsed(false);
+    setBrowserWidth(255);
+    setUiScale(1);
+  };
+
+  const startBrowserResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = browserWidth;
+    const onMove = (ev: MouseEvent) => {
+      setBrowserWidth(Math.min(440, Math.max(190, startW + (ev.clientX - startX))));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const applyAudioConfig = async (
+    driverName: string,
+    deviceName: string | null,
+    bufferSize: number
+  ) => {
+    setSelectedDriver(driverName);
+    const status = await invoke<AudioConfigStatus>('configure_audio', {
+      driverName,
+      deviceName,
+      bufferSize,
+    });
+    setAudioStatus(status);
+    setSelectedDevice(status.device_name);
+    setSelectedBuffer(status.buffer_size);
+  };
+
+  const handleScanPlugins = async () => {
+    setScanning(true);
+    try {
+      const list = await invoke<DiscoveredPlugin[]>('scan_plugins');
+      setPlugins(list);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const loadPluginInternal = async (
+    format: string,
+    targetChannelId: number,
+    targetMixerId: number,
+    replaceChannel: boolean,
+    path: string,
+    pluginId: string,
+    name: string,
+    isInstrument: boolean
+  ) => {
+    setActiveDrag(null);
+    setStatusError(null);
+    try {
+      const snap = await invoke<ProjectSnapshot>('load_plugin', {
+        targetChannelId,
+        targetMixerId,
+        replaceChannel,
+        format,
+        path,
+        pluginId,
+        name,
+        isInstrument,
+      });
+      setProject(snap);
+      if (isInstrument && snap.channels.length > 0) {
+        const target = replaceChannel
+          ? snap.channels.find((c) => c.id === targetChannelId)
+          : snap.channels[snap.channels.length - 1];
+        if (target) {
+          setSelectedChannelId(target.id);
+          setSelectedMixerId(target.mixer_track);
+        }
+      }
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  };
+
+  const handleLoadSampleToChannel = async (path: string, channelId: number | null) => {
+    setActiveDrag(null);
+    setStatusError(null);
+    try {
+      const snap = await invoke<ProjectSnapshot>('load_sample_to_channel', { path, channelId });
+      setProject(snap);
+      if (channelId === null && snap.channels.length > 0) {
+        const last = snap.channels[snap.channels.length - 1];
+        setSelectedChannelId(last.id);
+        setSelectedMixerId(last.mixer_track);
+      }
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  };
+
+  const handleAddAudioClipToPlaylist = async (path: string, lane: number, startBeat: number) => {
+    setActiveDrag(null);
+    setStatusError(null);
+    try {
+      const snap = await invoke<ProjectSnapshot>('add_audio_clip_to_playlist', {
+        path,
+        lane,
+        startBeat,
+      });
+      setProject(snap);
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  };
+
+  const handleNewProject = () => {
+    void invoke<ProjectSnapshot>('new_project').then(setProject);
+  };
+
+  const handleOpenProject = async () => {
+    setStatusError(null);
+    try {
+      const snap = await invoke<ProjectSnapshot | null>('open_project_file');
+      if (snap) setProject(snap);
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  };
+
+  const handleSaveProject = async (saveAs: boolean) => {
+    setStatusError(null);
+    try {
+      await invoke<string | null>('save_project_file', { saveAs });
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  };
+
+  const channels = project?.channels ?? [];
+  const mixerTracks = project?.mixer_tracks ?? [];
+  const patterns = project?.patterns ?? [];
+  const activePattern = patterns.find((p) => p.id === project?.active_pattern_id) ?? patterns[0];
+  const selectedChannel = channels.find((c) => c.id === selectedChannelId) ?? channels[0];
+  const selectedMixerTrack = mixerTracks.find((m) => m.id === selectedMixerId) ?? mixerTracks[0];
+
+  const renderPanelContent = (id: PanelId) => {
+    switch (id) {
+      case 'playlist':
+        return (
+          <Playlist
+            patterns={patterns}
+            clips={project?.clips ?? []}
+            audioClips={project?.audio_clips ?? []}
+            activePatternId={project?.active_pattern_id ?? 0}
+            songMode={project?.song_mode ?? true}
+            activeDrag={activeDrag}
+            externalGhost={externalGhost}
+            onSelectPattern={(pid) =>
+              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject)
+            }
+            onDoubleClickPattern={(pid) => {
+              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject);
+              openPanel('matrix');
+            }}
+            onCreatePattern={(name) =>
+              void invoke<ProjectSnapshot>('create_pattern', { name }).then(setProject)
+            }
+            onDeletePattern={(pid) =>
+              void invoke<ProjectSnapshot>('delete_pattern', { patternId: pid }).then(setProject)
+            }
+            onSplitPattern={(pid) =>
+              void invoke<ProjectSnapshot>('split_pattern_by_channel', { patternId: pid }).then(
+                setProject
+              )
+            }
+            onUpsertClip={(clip: PlaylistClip) =>
+              void invoke<ProjectSnapshot>('upsert_playlist_clip', { clip }).then(setProject)
+            }
+            onDeleteClip={(clipId) =>
+              void invoke<ProjectSnapshot>('delete_playlist_clip', { clipId }).then(setProject)
+            }
+            onUpdateAudioClip={(clip: AudioClipInfo) =>
+              void invoke<ProjectSnapshot>('update_audio_clip', { clip }).then(setProject)
+            }
+            onDeleteAudioClip={(clipId) =>
+              void invoke<ProjectSnapshot>('delete_audio_clip', { clipId }).then(setProject)
+            }
+            onDropAudioFile={(path, lane, startBeat) =>
+              void handleAddAudioClipToPlaylist(path, lane, startBeat)
+            }
+            onSeek={(beat) => void invoke('seek_beats', { beat })}
+          />
+        );
+      case 'matrix':
+        return (
+          <PatternMatrix
+            channels={channels}
+            pattern={activePattern}
+            selectedChannelId={selectedChannelId}
+            activeDrag={activeDrag}
+            onSelectChannel={(ch) => {
+              setSelectedChannelId(ch.id);
+              setSelectedMixerId(ch.mixer_track);
+            }}
+            onOpenChannelPlugin={(instId) =>
+              void invoke('open_plugin_gui', { instanceId: instId }).catch((e) =>
+                setStatusError(String(e))
+              )
+            }
+            onOpenPianoRoll={(chId) => {
+              setSelectedChannelId(chId);
+              openPanel('pianoroll');
+            }}
+            onUpdateChannelNotes={(patternId, channelId, notes: PianoNote[]) =>
+              void invoke<ProjectSnapshot>('set_channel_notes', {
+                patternId,
+                channelId,
+                notes,
+              }).then(setProject)
+            }
+            onUpdateChannelMix={(ch, patch) => {
+              const next = { ...ch, ...patch };
+              if (patch.mixer_track !== undefined) setSelectedMixerId(patch.mixer_track);
+              void invoke<ProjectSnapshot>('set_channel_mix', {
+                channelId: ch.id,
+                volume: next.volume,
+                pan: next.pan,
+                mute: next.mute,
+                solo: next.solo,
+                mixerTrack: next.mixer_track,
+              }).then(setProject);
+            }}
+            onAddChannel={(name, source: BuiltinSource) =>
+              void invoke<ProjectSnapshot>('add_channel', { name, source })
+                .then((snap) => {
+                  setProject(snap);
+                  const last = snap.channels[snap.channels.length - 1];
+                  setSelectedChannelId(last.id);
+                  setSelectedMixerId(last.mixer_track);
+                })
+                .catch((err) => setStatusError(String(err)))
+            }
+            onDropSampleToChannel={(path, chId) => void handleLoadSampleToChannel(path, chId)}
+            onDropPluginToChannel={(chId, plug) => {
+              const replace = chId !== null;
+              const target = chId !== null ? chId : 999;
+loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plug.pluginId, plug.name, true);
+            }}
+          />
+        );
+      case 'pianoroll':
+        return (
+          <PianoRoll
+            channels={channels}
+            channel={selectedChannel}
+            pattern={activePattern}
+            onSelectChannel={(chId) => {
+              setSelectedChannelId(chId);
+              const ch = channels.find((c) => c.id === chId);
+              if (ch) setSelectedMixerId(ch.mixer_track);
+            }}
+            onUpdateNotes={(patternId, channelId, notes: PianoNote[]) =>
+              void invoke<ProjectSnapshot>('set_channel_notes', {
+                patternId,
+                channelId,
+                notes,
+              }).then(setProject)
+            }
+          />
+        );
+      case 'mixer':
+        return (
+          <Mixer
+            tracks={mixerTracks}
+            channels={channels}
+            selectedMixerId={selectedMixerId}
+            activeDrag={activeDrag}
+            onSelectMixer={setSelectedMixerId}
+            onUpdateMixerTrack={(mt, patch) => {
+              const next = { ...mt, ...patch };
+              void invoke<ProjectSnapshot>('set_mixer_track_mix', {
+                mixerId: mt.id,
+                volume: next.volume,
+                pan: next.pan,
+                mute: next.mute,
+                solo: next.solo,
+              }).then(setProject);
+            }}
+            onOpenFxGui={(instanceId) =>
+              void invoke('open_plugin_gui', { instanceId }).catch((err) =>
+                setStatusError(String(err))
+              )
+            }
+            onToggleFxBypass={(instanceId, bypass) =>
+              void invoke<ProjectSnapshot>('toggle_fx_bypass', { instanceId, bypass }).then(
+                setProject
+              )
+            }
+            onRemoveFx={(instanceId) =>
+              void invoke<ProjectSnapshot>('remove_fx', { instanceId }).then(setProject)
+            }
+            onDropPluginOnMixer={(mixerId, plug) =>
+              loadPluginInternal(plug.format, selectedChannelId, mixerId, false, plug.path, plug.pluginId, plug.name, false) 
+            }
+          />
+        );
+      case 'audio':
+        return (
+          <div className="audio-panel-inner">
+            <div className="settings-grid">
+              <label className="field">
+                <span>Драйвер</span>
+                <select
+                  value={selectedDriver}
+                  onChange={(e) => void applyAudioConfig(e.target.value, null, selectedBuffer)}
+                >
+                  {(audioStatus?.available_drivers ?? ['WASAPI']).map((drv) => (
+                    <option key={drv} value={drv}>
+                      {drv}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span>Устройство вывода</span>
+                <select
+                  value={selectedDevice}
+                  onChange={(e) =>
+                    void applyAudioConfig(selectedDriver, e.target.value, selectedBuffer)
+                  }
+                >
+                  {audioStatus?.available_devices.map((dev) => (
+                    <option key={dev.name} value={dev.name}>
+                      {dev.is_default ? `★ ${dev.name}` : dev.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span>Размер буфера (&lt;128 нужен ASIO)</span>
+                <select
+                  value={selectedBuffer}
+                  onChange={(e) =>
+                    void applyAudioConfig(selectedDriver, selectedDevice, Number(e.target.value))
+                  }
+                >
+                  {BUFFER_OPTIONS.map((buf) => (
+                    <option key={buf} value={buf}>
+                      {buf} samples
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {audioStatus && (
+              <div className="info-strip">
+                <span>
+                  Sample Rate: <b>{audioStatus.sample_rate} Hz</b>
+                </span>
+                <span>
+                  Buffer: <b>{audioStatus.buffer_size} smp</b>
+                </span>
+                <span>
+                  Latency: <b>{audioStatus.latency_ms.toFixed(2)} ms</b>
+                </span>
+              </div>
+            )}
+            {audioStatus?.error && <div className="error-box">{audioStatus.error}</div>}
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="daw-shell" style={{ zoom: uiScale } as React.CSSProperties}>
+      <TopBar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        audioStatus={audioStatus}
+        projectBpm={project?.bpm ?? 128}
+        songMode={project?.song_mode ?? true}
+        onToggleSongMode={(sm) =>
+          void invoke<ProjectSnapshot>('set_song_mode', { songMode: sm }).then(setProject)
+        }
+        patterns={patterns}
+        activePatternId={project?.active_pattern_id ?? 0}
+        onSelectPattern={(pid) =>
+          void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject)
+        }
+        onNewProject={handleNewProject}
+        onOpenProject={() => void handleOpenProject()}
+        onSaveProject={(saveAs) => void handleSaveProject(saveAs)}
+      />
+
+      <div className="window-dock-bar">
+        <div className="dock-pills">
+          {PANEL_ORDER.map((id) => {
+            const p = panels[id];
+            const active = p.isOpen && !p.isMinimized;
+            const focused = focusedPanelId === id && active;
+            return (
+              <button
+                key={id}
+                className={`dock-pill ${active ? 'active' : ''} ${focused ? 'focused' : ''} ${
+                  p.isMinimized ? 'minimized' : ''
+                }`}
+                onClick={() => handleHotkeyPanel(id)}
+                title={`Показать / фокус / закрыть (${p.hotkey})`}
+              >
+                <span className="pill-key">{p.hotkey}</span>
+                <span>{p.title.split(' ')[0]}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="dock-right">
+          {statusError && <span className="inline-err">{statusError}</span>}
+          <button
+            className="scale-btn"
+            onClick={resetLayout}
+            title="Сбросить позиции и размеры окон по умолчанию"
+          >
+            ⊞ Сброс окон
+          </button>
+          <span className="scale-label">Scale:</span>
+          {[0.85, 1, 1.15].map((sc) => (
+            <button
+              key={sc}
+              className={`scale-btn ${uiScale === sc ? 'active' : ''}`}
+              onClick={() => setUiScale(sc)}
+            >
+              {Math.round(sc * 100)}%
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="main-split">
+        <PluginBrowser
+          plugins={plugins}
+          scanning={scanning}
+          collapsed={browserCollapsed}
+          width={browserWidth}
+          selectedChannelName={selectedChannel?.name ?? 'Channel 1'}
+          selectedMixerName={selectedMixerTrack?.name ?? 'Master'}
+          onToggleCollapse={() => setBrowserCollapsed((v) => !v)}
+          onScan={() => void handleScanPlugins()}
+          onLoadPlugin={(p) =>
+            void loadPluginInternal(p.format, selectedChannelId, selectedMixerId, false, p.path, p.id, p.name, p.is_instrument)
+          }
+          onLoadSampleToChannel={(path) => void handleLoadSampleToChannel(path, null)}
+          onAddSampleToPlaylist={(path) => void handleAddAudioClipToPlaylist(path, 2, 0)}
+          onStartDrag={(payload, x, y) => {
+            setDragCursor({ x, y });
+            setActiveDrag(payload);
+          }}
+        />
+
+        {!browserCollapsed && (
+          <div className="v-splitter" onMouseDown={startBrowserResize} title="Ширина браузера" />
+        )}
+
+        <main className="workspace-canvas">
+          {PANEL_ORDER.map((id) => (
+            <WorkspaceWindow
+              key={id}
+              config={panels[id]}
+              isFocused={focusedPanelId === id}
+              onFocus={focusPanel}
+              onMinimize={minimizePanel}
+              onClose={closePanel}
+              onToggleMaximize={toggleMaximizePanel}
+              onMove={movePanel}
+              onResize={resizePanel}
+            >
+              {renderPanelContent(id)}
+            </WorkspaceWindow>
+          ))}
+        </main>
+      </div>
+
+      {activeDrag && (
+        <div
+          className="drag-ghost-pill"
+          style={{
+            left: dragCursor.x / uiScale + 14,
+            top: dragCursor.y / uiScale + 14,
+          }}
+        >
+          {activeDrag.kind === 'audio' ? `🎵 ${activeDrag.label}` : `🔌 ${activeDrag.name}`}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

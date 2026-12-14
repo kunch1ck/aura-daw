@@ -1,0 +1,178 @@
+export type WorkspaceTab = 'Session' | 'Arrangement' | 'Modular';
+
+export type BuiltinSource =
+  | 'None'
+  | 'Kick'
+  | 'Snare'
+  | 'ClosedHat'
+  | 'OpenHat'
+  | 'MiniSynth'
+  | 'Sampler';
+
+export interface PianoNote {
+  id: number;
+  start_beat: number;
+  duration: number;
+  key: number;
+  velocity: number;
+}
+
+export interface PatternData {
+  id: number;
+  name: string;
+  color: string;
+  channel_notes: PianoNote[][];
+}
+
+export interface PlaylistClip {
+  id: number;
+  pattern_id: number;
+  lane: number;
+  start_beat: number;
+  duration_beats: number;
+}
+
+export type DragPayload =
+  | { kind: 'audio'; path: string; label: string }
+  | { kind: 'plugin'; path: string; format: string; pluginId: string; name: string; isInstrument: boolean };
+
+export interface AudioClipInfo {
+  id: number;
+  name: string;
+  file_path: string;
+  lane: number;
+  start_beat: number;
+  duration_beats: number;
+  color: string;
+  peaks_min: number[];
+  peaks_max: number[];
+  peaks_rms: number[];
+}
+
+export interface EqBand {
+  freq: number;
+  gain_db: number;
+  q: number;
+  enabled: boolean;
+}
+
+export type DeviceConfig =
+  | { kind: 'PluginFx'; format: string }
+  | { kind: 'VisualEq'; bands: EqBand[] }
+  | { kind: 'SpatialReverb'; size: number; mix: number; damp: number };
+
+export interface FxDevice {
+  instance_id: number;
+  name: string;
+  bypass: boolean;
+  config: DeviceConfig;
+}
+
+export interface ChannelInfo {
+  id: number;
+  name: string;
+  color: string;
+  source: BuiltinSource;
+  sample_path: string | null;
+  instrument_id: number | null;
+  instrument_name: string | null;
+  default_note: number;
+  mixer_track: number;
+  volume: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+}
+
+export interface MixerTrackInfo {
+  id: number;
+  name: string;
+  color: string;
+  volume: number;
+  pan: number;
+  mute: boolean;
+  solo: boolean;
+  fx_chain: FxDevice[];
+}
+
+export interface ProjectSnapshot {
+  bpm: number;
+  channels: ChannelInfo[];
+  mixer_tracks: MixerTrackInfo[];
+  patterns: PatternData[];
+  clips: PlaylistClip[];
+  audio_clips: AudioClipInfo[];
+  active_pattern_id: number;
+  song_mode: boolean;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface AudioConfigStatus {
+  available_drivers: string[];
+  asio_compiled: boolean;
+  driver_name: string;
+  device_name: string;
+  sample_rate: number;
+  buffer_size: number;
+  latency_ms: number;
+  available_devices: AudioDeviceInfo[];
+  error: string | null;
+}
+
+export interface DiscoveredPlugin {
+  path: string;
+  id: string;
+  name: string;
+  format: string;
+  vendor: string;
+  is_instrument: boolean;
+}
+
+export interface MediaEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  ext: string;
+}
+
+export interface AudioPreview {
+  path: string;
+  name: string;
+  sample_rate: number;
+  duration_secs: number;
+  peaks: number[];
+}
+
+export type PanelId = 'playlist' | 'matrix' | 'pianoroll' | 'mixer' | 'audio';
+
+export interface PanelConfig {
+  id: PanelId;
+  title: string;
+  hotkey: string;
+  isOpen: boolean;
+  isMinimized: boolean;
+  isFloating: boolean;
+  isMaximized: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  zIndex: number;
+}
+
+export function getPatternAutoLengthBeats(pattern: PatternData | undefined): number {
+  if (!pattern) return 4;
+  let maxEnd = 0;
+  for (const notes of pattern.channel_notes) {
+    for (const n of notes) {
+      const end = n.start_beat + n.duration;
+      if (end > maxEnd) maxEnd = end;
+    }
+  }
+  if (maxEnd <= 0.0001) return 4;
+  return Math.max(1, Math.ceil((maxEnd - 1e-5) / 4)) * 4;
+}

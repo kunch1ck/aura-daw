@@ -1,0 +1,385 @@
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use super::clap_ffi::{ClapEventNote, CLAP_EVENT_NOTE_ON};
+use super::clap_host::DiscoveredPlugin;
+use super::win32_window::{
+    create_plugin_window, destroy_plugin_window, resize_client_area, show_plugin_window, Hwnd,
+    WindowCallbackData,
+};
+
+const MAX_FRAMES: usize = 4096;
+
+#[repr(C)]
+struct AuraVst3Handle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AuraVst3NoteEvent {
+    time: u32,
+    is_on: bool,
+    key: u8,
+    velocity: f32,
+}
+
+type AuraVst3ScanCb = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    class_id: *const c_char,
+    name: *const c_char,
+    vendor: *const c_char,
+    is_instrument: bool,
+);
+
+type AuraVst3ResizeCb = unsafe extern "C" fn(ctx: *mut c_void, width: u32, height: u32);
+
+unsafe extern "C" {
+    fn aura_vst3_inspect_file(
+        path_utf8: *const c_char,
+        cb: AuraVst3ScanCb,
+        user_data: *mut c_void,
+    );
+    fn aura_vst3_load(
+        path_utf8: *const c_char,
+        class_id_utf8: *const c_char,
+        sample_rate: f64,
+        max_frames: i32,
+        out_has_audio_in: *mut bool,
+        out_has_audio_out: *mut bool,
+    ) -> *mut AuraVst3Handle;
+    fn aura_vst3_process(
+        handle: *mut AuraVst3Handle,
+        in_l: *const f32,
+        in_r: *const f32,
+        out_l: *mut f32,
+        out_r: *mut f32,
+        frames: i32,
+        events: *const AuraVst3NoteEvent,
+        event_count: i32,
+        sample_rate: f64,
+        bpm: f64,
+        is_playing: bool,
+        beat_pos: f64,
+    );
+    fn aura_vst3_open_gui(
+        handle: *mut AuraVst3Handle,
+        hwnd: *mut c_void,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_resizable: *mut bool,
+        resize_cb: AuraVst3ResizeCb,
+        resize_ctx: *mut c_void,
+    ) -> bool;
+    fn aura_vst3_resize_gui(handle: *mut AuraVst3Handle, width: u32, height: u32);
+    fn aura_vst3_destroy(handle: *mut AuraVst3Handle);
+}
+
+struct ScanCtx {
+    path: String,
+    items: Vec<DiscoveredPlugin>,
+}
+
+unsafe extern "C" fn on_scan_class(
+    user_data: *mut c_void,
+    class_id: *const c_char,
+    name: *const c_char,
+    vendor: *const c_char,
+    is_instrument: bool,
+) {
+    unsafe {
+        if user_data.is_null() || class_id.is_null() {
+            return;
+        }
+        let ctx = &mut *(user_data as *mut ScanCtx);
+        let id = CStr::from_ptr(class_id).to_string_lossy().into_owned();
+        let name_str = if name.is_null() {
+            id.clone()
+        } else {
+            CStr::from_ptr(name).to_string_lossy().into_owned()
+        };
+        let vendor_str = if vendor.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(vendor).to_string_lossy().into_owned()
+        };
+
+        ctx.items.push(DiscoveredPlugin {
+            format: "VST3".into(),
+            path: ctx.path.clone(),
+            id,
+            name: name_str,
+            vendor: vendor_str,
+            is_instrument,
+        });
+    }
+}
+
+pub fn scan_vst3_plugins() -> Vec<DiscoveredPlugin> {
+    let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local_app).join(r"Programs\Common\VST3"));
+    }
+
+    let mut targets = Vec::new();
+    for dir in dirs {
+        collect_vst3_targets(&dir, &mut targets);
+    }
+
+    let mut found = Vec::new();
+    for path in targets {
+        let path_str = path.to_string_lossy().into_owned();
+        let Ok(c_path) = CString::new(path_str.as_bytes()) else {
+            continue;
+        };
+        let mut ctx = ScanCtx {
+            path: path_str,
+            items: Vec::new(),
+        };
+        unsafe {
+            aura_vst3_inspect_file(
+                c_path.as_ptr(),
+                on_scan_class,
+                &mut ctx as *mut ScanCtx as *mut c_void,
+            );
+        }
+        found.append(&mut ctx.items);
+    }
+    found
+}
+
+fn collect_vst3_targets(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("vst3") {
+            // На Windows .vst3 часто является папкой-бандлом (Vital.vst3/Contents/...) — внутрь не заходим!
+            out.push(p);
+        } else if p.is_dir() {
+            collect_vst3_targets(&p, out);
+        }
+    }
+}
+
+pub struct Vst3AudioProcessor {
+    pub instance_id: u64,
+    pub is_instrument: bool,
+    pub bypass: bool,
+    pub has_audio_in: bool,
+    handle: *mut AuraVst3Handle,
+    pub in_l: Vec<f32>,
+    pub in_r: Vec<f32>,
+    pub out_l: Vec<f32>,
+    pub out_r: Vec<f32>,
+    note_scratch: [AuraVst3NoteEvent; 64],
+}
+
+unsafe impl Send for Vst3AudioProcessor {}
+
+impl Vst3AudioProcessor {
+    pub fn process(
+        &mut self,
+        frames: usize,
+        notes: &[ClapEventNote],
+        sample_rate: f32,
+        bpm: f32,
+        is_playing: bool,
+        beat_pos: f64,
+    ) {
+        if self.handle.is_null() {
+            return;
+        }
+        let frames = frames.min(MAX_FRAMES);
+        self.out_l[..frames].fill(0.0);
+        self.out_r[..frames].fill(0.0);
+
+        let count = notes.len().min(64);
+        for (i, n) in notes.iter().take(count).enumerate() {
+            self.note_scratch[i] = AuraVst3NoteEvent {
+                time: n.header.time,
+                is_on: n.header.type_ == CLAP_EVENT_NOTE_ON,
+                key: n.key as u8,
+                velocity: n.velocity as f32,
+            };
+        }
+
+        unsafe {
+            aura_vst3_process(
+                self.handle,
+                self.in_l.as_ptr(),
+                self.in_r.as_ptr(),
+                self.out_l.as_mut_ptr(),
+                self.out_r.as_mut_ptr(),
+                frames as i32,
+                self.note_scratch.as_ptr(),
+                count as i32,
+                sample_rate as f64,
+                bpm as f64,
+                is_playing,
+                beat_pos,
+            );
+        }
+    }
+}
+
+struct Vst3GuiBox {
+    handle: *mut AuraVst3Handle,
+    hwnd: Hwnd,
+    resizable: bool,
+}
+
+unsafe extern "C" fn on_plugin_resize_req(ctx: *mut c_void, width: u32, height: u32) {
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let g = &*(ctx as *const Vst3GuiBox);
+        if !g.hwnd.is_null() {
+            resize_client_area(g.hwnd, width, height, g.resizable);
+        }
+    }
+}
+
+unsafe fn on_win32_resize_vst3(ctx: *mut c_void, width: u32, height: u32) {
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let g = &*(ctx as *const Vst3GuiBox);
+        if g.resizable && !g.handle.is_null() {
+            aura_vst3_resize_gui(g.handle, width, height);
+        }
+    }
+}
+
+pub struct Vst3MainPlugin {
+    pub name: String,
+    handle: *mut AuraVst3Handle,
+    gui_box: Box<Vst3GuiBox>,
+    gui_created: bool,
+    win_cb_box: Option<Box<WindowCallbackData>>,
+}
+
+impl Vst3MainPlugin {
+    pub fn load_on_main_thread(
+        instance_id: u64,
+        path: &str,
+        class_id: &str,
+        name: &str,
+        is_instrument: bool,
+        sample_rate: u32,
+    ) -> Result<(Self, Vst3AudioProcessor), String> {
+        let c_path = CString::new(path).map_err(|_| "Invalid path")?;
+        let c_id = CString::new(class_id).map_err(|_| "Invalid class id")?;
+        let mut has_in = !is_instrument;
+        let mut has_out = true;
+
+        let handle = unsafe {
+            aura_vst3_load(
+                c_path.as_ptr(),
+                c_id.as_ptr(),
+                sample_rate as f64,
+                MAX_FRAMES as i32,
+                &mut has_in,
+                &mut has_out,
+            )
+        };
+
+        if handle.is_null() {
+            return Err(format!("Не удалось загрузить VST3 плагин «{name}»"));
+        }
+
+        let proc_handle = Vst3AudioProcessor {
+            instance_id,
+            is_instrument,
+            bypass: false,
+            has_audio_in: has_in,
+            handle,
+            in_l: vec![0.0; MAX_FRAMES],
+            in_r: vec![0.0; MAX_FRAMES],
+            out_l: vec![0.0; MAX_FRAMES],
+            out_r: vec![0.0; MAX_FRAMES],
+            note_scratch: [AuraVst3NoteEvent {
+                time: 0,
+                is_on: false,
+                key: 60,
+                velocity: 0.0,
+            }; 64],
+        };
+
+        let main_plugin = Self {
+            name: name.to_string(),
+            handle,
+            gui_box: Box::new(Vst3GuiBox {
+                handle,
+                hwnd: ptr::null_mut(),
+                resizable: false,
+            }),
+            gui_created: false,
+            win_cb_box: None,
+        };
+
+        Ok((main_plugin, proc_handle))
+    }
+
+    pub fn open_gui(&mut self) -> Result<(), String> {
+        if self.gui_created && !self.gui_box.hwnd.is_null() {
+            show_plugin_window(self.gui_box.hwnd);
+            return Ok(());
+        }
+
+        let cb_data = Box::new(WindowCallbackData {
+            ctx: &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
+            on_resize: on_win32_resize_vst3,
+            internal_resize: false,
+        });
+
+        // Создаём окно, прикрепляем IPlugView и подгоняем под точный размер плагина
+        let (hwnd, cb_box) = create_plugin_window(&self.name, 800, 520, true, cb_data);
+        self.gui_box.hwnd = hwnd;
+        self.win_cb_box = Some(cb_box);
+
+        let mut w = 800u32;
+        let mut h = 520u32;
+        let mut resizable = false;
+
+        let ok = unsafe {
+            aura_vst3_open_gui(
+                self.handle,
+                hwnd,
+                &mut w,
+                &mut h,
+                &mut resizable,
+                on_plugin_resize_req,
+                &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
+            )
+        };
+
+        if !ok {
+            destroy_plugin_window(hwnd);
+            self.gui_box.hwnd = ptr::null_mut();
+            self.win_cb_box = None;
+            return Err("VST3 плагин не предоставил Win32 GUI".into());
+        }
+
+        self.gui_box.resizable = resizable;
+        resize_client_area(hwnd, w, h, resizable);
+        show_plugin_window(hwnd);
+        self.gui_created = true;
+        Ok(())
+    }
+
+    pub fn shutdown_on_main_thread(mut self) {
+        unsafe {
+            aura_vst3_destroy(self.handle);
+        }
+        self.handle = ptr::null_mut();
+        if !self.gui_box.hwnd.is_null() {
+            destroy_plugin_window(self.gui_box.hwnd);
+            self.gui_box.hwnd = ptr::null_mut();
+        }
+    }
+}
