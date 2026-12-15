@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::ThreadId;
 
 use libloading::Library;
@@ -14,6 +14,7 @@ use super::win32_window::{
 };
 
 const MAX_FRAMES: usize = 4096;
+const MAX_INPUT_EVENT_PTRS: usize = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredPlugin {
@@ -168,6 +169,9 @@ pub struct ClapHostBox {
     pub audio_thread_os_id: AtomicU32,
     pub pending_callback: AtomicBool,
     pub needs_restart: AtomicBool,
+    pub last_param_seq: AtomicU32,
+    pub last_param_id: AtomicU32,
+    pub last_param_val_bits: AtomicU64,
     pub plugin: *const ClapPlugin,
     pub hwnd: Hwnd,
     pub resizable: bool,
@@ -325,6 +329,12 @@ pub struct ClapAudioProcessor {
     plugin: *const ClapPlugin,
     audio_thread_os_id: *const AtomicU32,
     needs_restart: *const AtomicBool,
+    host_box_ptr: *mut ClapHostBox,
+    param_ranges: Vec<(u32, f64, f64, *mut c_void)>,
+    pending_param_events: [ClapEventParamValue; 16],
+    pending_param_count: usize,
+    last_sent_params: [(u32, f64); 16],
+    last_sent_count: usize,
     is_processing: bool,
     pub in_l: Vec<f32>,
     pub in_r: Vec<f32>,
@@ -336,34 +346,108 @@ pub struct ClapAudioProcessor {
 
 unsafe impl Send for ClapAudioProcessor {}
 
-#[repr(C)]
-struct NoteEventListCtx {
-    events: [ClapEventNote; 64],
+struct CombinedEventListCtx {
+    ptrs: [*const ClapEventHeader; MAX_INPUT_EVENT_PTRS],
     count: u32,
 }
 
 unsafe extern "C" fn ev_size(list: *const ClapInputEvents) -> u32 {
     unsafe {
-        let ctx = (*list).ctx as *const NoteEventListCtx;
-        (*ctx).count
+        if list.is_null() || (*list).ctx.is_null() {
+            return 0;
+        }
+        let ctx = &*((*list).ctx as *const CombinedEventListCtx);
+        ctx.count
     }
 }
 
 unsafe extern "C" fn ev_get(list: *const ClapInputEvents, index: u32) -> *const ClapEventHeader {
     unsafe {
-        let ctx = (*list).ctx as *const NoteEventListCtx;
-        &(*ctx).events[index as usize].header
+        if list.is_null() || (*list).ctx.is_null() {
+            return ptr::null();
+        }
+        let ctx = &*((*list).ctx as *const CombinedEventListCtx);
+        let idx = index as usize;
+        if idx < ctx.count as usize {
+            ctx.ptrs[idx]
+        } else {
+            ptr::null()
+        }
     }
 }
 
 unsafe extern "C" fn ev_out_try_push(
-    _list: *const ClapOutputEvents,
-    _event: *const ClapEventHeader,
+    list: *const ClapOutputEvents,
+    event: *const ClapEventHeader,
 ) -> bool {
-    true
+    unsafe {
+        if !list.is_null() && !event.is_null() && !(*list).ctx.is_null() {
+            let ev = &*event;
+            if ev.space_id == 0 && ev.type_ == CLAP_EVENT_PARAM_VALUE {
+                let pev = &*(event as *const ClapEventParamValue);
+                let hb = &*((*list).ctx as *const ClapHostBox);
+                hb.last_param_id.store(pev.param_id, Ordering::Relaxed);
+                hb.last_param_val_bits
+                    .store(pev.value.to_bits(), Ordering::Relaxed);
+                hb.last_param_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+        true
+    }
 }
 
 impl ClapAudioProcessor {
+    pub fn set_param_rt(&mut self, param_id: u32, norm_val: f64) {
+        let norm = norm_val.clamp(0.0, 1.0);
+        // Не спамим одинаковым значением на каждом буфере
+        for i in 0..self.last_sent_count {
+            if self.last_sent_params[i].0 == param_id {
+                if (self.last_sent_params[i].1 - norm).abs() < 0.0005 {
+                    return;
+                }
+                self.last_sent_params[i].1 = norm;
+                break;
+            }
+        }
+        if !self.last_sent_params[..self.last_sent_count]
+            .iter()
+            .any(|x| x.0 == param_id)
+        {
+            if self.last_sent_count < 16 {
+                self.last_sent_params[self.last_sent_count] = (param_id, norm);
+                self.last_sent_count += 1;
+            }
+        }
+
+        if self.pending_param_count >= self.pending_param_events.len() {
+            return;
+        }
+        let (min_v, max_v, cookie) = self
+            .param_ranges
+            .iter()
+            .find(|r| r.0 == param_id)
+            .map(|r| (r.1, r.2, r.3))
+            .unwrap_or((0.0, 1.0, ptr::null_mut()));
+        let plain = min_v + norm * (max_v - min_v);
+        self.pending_param_events[self.pending_param_count] = ClapEventParamValue {
+            header: ClapEventHeader {
+                size: std::mem::size_of::<ClapEventParamValue>() as u32,
+                time: 0,
+                space_id: 0,
+                type_: CLAP_EVENT_PARAM_VALUE,
+                flags: 0,
+            },
+            param_id,
+            cookie,
+            note_id: -1,
+            port_index: -1,
+            channel: -1,
+            key: -1,
+            value: plain,
+        };
+        self.pending_param_count += 1;
+    }
+
     pub fn ensure_stopped(&mut self) {
         if self.is_processing {
             unsafe {
@@ -393,6 +477,7 @@ impl ClapAudioProcessor {
             if !self.is_processing {
                 if let Some(start_fn) = (*self.plugin).start_processing {
                     if !start_fn(self.plugin) {
+                        self.pending_param_count = 0;
                         return;
                     }
                 }
@@ -422,34 +507,49 @@ impl ClapAudioProcessor {
                 constant_mask: 0,
             };
 
-            let mut ev_ctx = NoteEventListCtx {
-                events: [ClapEventNote {
-                    header: ClapEventHeader {
-                        size: std::mem::size_of::<ClapEventNote>() as u32,
-                        time: 0,
-                        space_id: 0,
-                        type_: CLAP_EVENT_NOTE_ON,
-                        flags: 0,
-                    },
-                    note_id: -1,
-                    port_index: 0,
-                    channel: 0,
-                    key: 0,
-                    velocity: 0.0,
-                }; 64],
-                count: notes.len().min(64) as u32,
+            let param_count = self.pending_param_count.min(self.pending_param_events.len());
+            let max_notes = MAX_INPUT_EVENT_PTRS.saturating_sub(param_count).min(64);
+            let note_count = notes.len().min(max_notes);
+
+            let mut note_storage = [ClapEventNote {
+                header: ClapEventHeader {
+                    size: std::mem::size_of::<ClapEventNote>() as u32,
+                    time: 0,
+                    space_id: 0,
+                    type_: CLAP_EVENT_NOTE_ON,
+                    flags: 0,
+                },
+                note_id: -1,
+                port_index: 0,
+                channel: 0,
+                key: 0,
+                velocity: 0.0,
+            }; 64];
+
+            let mut ev_ctx = CombinedEventListCtx {
+                ptrs: [ptr::null(); MAX_INPUT_EVENT_PTRS],
+                count: 0,
             };
-            for (i, n) in notes.iter().take(64).enumerate() {
-                ev_ctx.events[i] = *n;
+
+            let mut total = 0usize;
+            for (i, n) in notes.iter().take(note_count).enumerate() {
+                note_storage[i] = *n;
+                ev_ctx.ptrs[total] = &note_storage[i].header as *const ClapEventHeader;
+                total += 1;
             }
+            for i in 0..param_count {
+                ev_ctx.ptrs[total] = &self.pending_param_events[i].header as *const ClapEventHeader;
+                total += 1;
+            }
+            ev_ctx.count = total as u32;
 
             let in_events = ClapInputEvents {
-                ctx: &mut ev_ctx as *mut NoteEventListCtx as *mut c_void,
+                ctx: &mut ev_ctx as *mut CombinedEventListCtx as *mut c_void,
                 size: Some(ev_size),
                 get: Some(ev_get),
             };
             let out_events = ClapOutputEvents {
-                ctx: ptr::null_mut(),
+                ctx: self.host_box_ptr as *mut c_void,
                 try_push: Some(ev_out_try_push),
             };
 
@@ -498,6 +598,8 @@ impl ClapAudioProcessor {
             if let Some(process_fn) = (*self.plugin).process {
                 let _ = process_fn(self.plugin, &proc_data);
             }
+
+            self.pending_param_count = 0;
         }
     }
 }
@@ -566,9 +668,50 @@ pub struct MainThreadPlugin {
     pub plugin: *const ClapPlugin,
     pub gui_created: bool,
     pub win_cb_box: Option<Box<WindowCallbackData>>,
+    pub last_polled_param_seq: u32,
 }
 
 impl MainThreadPlugin {
+    pub fn poll_last_touched(&mut self) -> Option<(u32, String, f64)> {
+        let seq = self.host_box.last_param_seq.load(Ordering::Acquire);
+        if seq == 0 || seq == self.last_polled_param_seq {
+            return None;
+        }
+        self.last_polled_param_seq = seq;
+        let pid = self.host_box.last_param_id.load(Ordering::Relaxed);
+        let val = f64::from_bits(self.host_box.last_param_val_bits.load(Ordering::Relaxed));
+        unsafe {
+            let params_id = CString::new("clap.params").unwrap();
+            let params = (*self.plugin)
+                .get_extension
+                .map(|f| f(self.plugin, params_id.as_ptr()) as *const ClapPluginParams)
+                .unwrap_or(ptr::null());
+            if !params.is_null() {
+                if let (Some(cnt_fn), Some(info_fn)) = ((*params).count, (*params).get_info) {
+                    let cnt = cnt_fn(self.plugin).min(1024);
+                    for i in 0..cnt {
+                        let mut info: ClapParamInfo = std::mem::zeroed();
+                        if info_fn(self.plugin, i, &mut info) && info.id == pid {
+                            let name = cstr_to_string(info.name.as_ptr());
+                            let span = (info.max_value - info.min_value).max(1e-9);
+                            let norm = ((val - info.min_value) / span).clamp(0.0, 1.0);
+                            return Some((
+                                pid,
+                                if name.is_empty() {
+                                    format!("Param #{pid}")
+                                } else {
+                                    name
+                                },
+                                norm,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Some((pid, format!("Param #{pid}"), val.clamp(0.0, 1.0)))
+    }
+
     pub fn load_on_main_thread(
         instance_id: u64,
         path: &str,
@@ -636,6 +779,9 @@ impl MainThreadPlugin {
                 audio_thread_os_id: AtomicU32::new(0),
                 pending_callback: AtomicBool::new(false),
                 needs_restart: AtomicBool::new(false),
+                last_param_seq: AtomicU32::new(0),
+                last_param_id: AtomicU32::new(0),
+                last_param_val_bits: AtomicU64::new(0),
                 plugin: ptr::null(),
                 hwnd: ptr::null_mut(),
                 resizable: false,
@@ -682,6 +828,30 @@ impl MainThreadPlugin {
                 }
             }
 
+            // Читаем диапазоны параметров clap.params (до 512 параметров)
+            let mut param_ranges = Vec::new();
+            if let Some(get_ext) = (*plugin).get_extension {
+                let params_id = CString::new("clap.params").unwrap();
+                let params = get_ext(plugin, params_id.as_ptr()) as *const ClapPluginParams;
+                if !params.is_null() {
+                    if let (Some(cnt_fn), Some(info_fn)) = ((*params).count, (*params).get_info) {
+                        let cnt = cnt_fn(plugin).min(512);
+                        param_ranges.reserve(cnt as usize);
+                        for i in 0..cnt {
+                            let mut info: ClapParamInfo = std::mem::zeroed();
+                            if info_fn(plugin, i, &mut info) {
+                                param_ranges.push((
+                                    info.id,
+                                    info.min_value,
+                                    info.max_value,
+                                    info.cookie,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(activate_fn) = (*plugin).activate {
                 if !activate_fn(plugin, sample_rate as f64, 1, MAX_FRAMES as u32) {
                     if let Some(destroy_fn) = (*plugin).destroy {
@@ -694,6 +864,24 @@ impl MainThreadPlugin {
                 }
             }
 
+            let host_box_ptr = &mut *host_box as *mut ClapHostBox;
+            let zero_ev = ClapEventParamValue {
+                header: ClapEventHeader {
+                    size: std::mem::size_of::<ClapEventParamValue>() as u32,
+                    time: 0,
+                    space_id: 0,
+                    type_: CLAP_EVENT_PARAM_VALUE,
+                    flags: 0,
+                },
+                param_id: 0,
+                cookie: ptr::null_mut(),
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                value: 0.0,
+            };
+
             let proc_handle = ClapAudioProcessor {
                 instance_id,
                 name: name.to_string(),
@@ -704,6 +892,12 @@ impl MainThreadPlugin {
                 plugin,
                 audio_thread_os_id: &host_box.audio_thread_os_id as *const AtomicU32,
                 needs_restart: &host_box.needs_restart as *const AtomicBool,
+                host_box_ptr,
+                param_ranges,
+                pending_param_events: [zero_ev; 16],
+                pending_param_count: 0,
+                last_sent_params: [(0, -1.0); 16],
+                last_sent_count: 0,
                 is_processing: false,
                 in_l: vec![0.0; MAX_FRAMES],
                 in_r: vec![0.0; MAX_FRAMES],
@@ -723,6 +917,7 @@ impl MainThreadPlugin {
                 plugin,
                 gui_created: false,
                 win_cb_box: None,
+                last_polled_param_seq: 0,
             };
 
             Ok((main_plugin, proc_handle))

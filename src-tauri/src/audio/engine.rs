@@ -15,13 +15,17 @@ use crate::plugins::AnyAudioProcessor;
 use super::decoder::DecodedAudio;
 use super::dsp_test::ChannelDsp;
 use super::fft::{SpectrumAnalyzer, SPECTRUM_BINS};
+use super::modulation::{
+    ChannelStripConfig, ChannelStripDsp, ModSourceKind, ModTargetKind, ModWireDto, RtShaper,
+    RtStripParams,
+};
 use super::protocol::{
     ArrangementSnapshot, AudioCommand, AudioConfigStatus, AudioDeviceInfo, BuiltinSource,
     MixerRouteDto, PatternData, PianoNote, PlaylistClip, TelemetryAtomics, TrackDevice,
     MAX_CHANNELS, MAX_MIXER_TRACKS, MAX_STEPS,
 };
 
-const INITIAL_MIXER_COUNT: usize = 19; // 0 = Master, 1..=16 = Insert 1..16, 17..=18 = Send 1..2
+const INITIAL_MIXER_COUNT: usize = 19;
 const SCRATCH_SIZE: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +225,9 @@ pub struct MixerTrackSlot {
     pub solo: bool,
     pub routes: Vec<MixerRouteDto>,
     pub fx_chain: Vec<TrackDevice>,
+    pub strip_params: RtStripParams,
+    pub strip_dsp: ChannelStripDsp,
+    pub mod_sources: [f32; 6], // Shaper1, Shaper2, Peak, Midi, Macro1, Macro2
     pub buf_l: Vec<f32>,
     pub buf_r: Vec<f32>,
     pub env_peak: f32,
@@ -239,6 +246,7 @@ impl MixerTrackSlot {
             });
             r
         };
+        let default_cfg = ChannelStripConfig::default();
         Self {
             is_send,
             volume: 1.0,
@@ -247,6 +255,9 @@ impl MixerTrackSlot {
             solo: false,
             routes,
             fx_chain: Vec::with_capacity(16),
+            strip_params: RtStripParams::from(&default_cfg),
+            strip_dsp: ChannelStripDsp::new(&default_cfg),
+            mod_sources: [0.0; 6],
             buf_l: vec![0.0; SCRATCH_SIZE],
             buf_r: vec![0.0; SCRATCH_SIZE],
             env_peak: 0.0,
@@ -254,7 +265,6 @@ impl MixerTrackSlot {
     }
 }
 
-/// Топологическая сортировка каналов микшера 1..active_count без аллокаций в RT-потоке.
 fn recompute_mixer_order(
     tracks: &[MixerTrackSlot],
     active_count: usize,
@@ -391,6 +401,7 @@ pub struct DawAudioState {
     pub mixer_tracks: Vec<MixerTrackSlot>,
     pub active_mixer_count: usize,
     pub mixer_order: Vec<usize>,
+    pub mod_wires: Option<Box<Vec<ModWireDto>>>,
     pub arrangement: Option<Box<ArrangementSnapshot>>,
 }
 
@@ -438,6 +449,7 @@ impl DawAudioState {
             mixer_tracks,
             active_mixer_count: INITIAL_MIXER_COUNT,
             mixer_order,
+            mod_wires: Some(Box::new(Vec::with_capacity(64))),
             arrangement: Some(Box::new(build_starter_arrangement())),
         }
     }
@@ -465,6 +477,8 @@ pub struct AudioEngine {
     retired_dev_consumer: Arc<Mutex<Option<rtrb::Consumer<TrackDevice>>>>,
     retired_arr_consumer: Arc<Mutex<Option<rtrb::Consumer<Box<ArrangementSnapshot>>>>>,
     retired_audio_consumer: Arc<Mutex<Option<rtrb::Consumer<Arc<DecodedAudio>>>>>,
+    retired_strip_consumer: Arc<Mutex<Option<rtrb::Consumer<Box<ChannelStripConfig>>>>>,
+    retired_wires_consumer: Arc<Mutex<Option<rtrb::Consumer<Box<Vec<ModWireDto>>>>>>,
     atomics: Arc<TelemetryAtomics>,
 }
 
@@ -477,6 +491,8 @@ impl AudioEngine {
         let retired_dev_consumer = Arc::new(Mutex::new(None));
         let retired_arr_consumer = Arc::new(Mutex::new(None));
         let retired_audio_consumer = Arc::new(Mutex::new(None));
+        let retired_strip_consumer = Arc::new(Mutex::new(None));
+        let retired_wires_consumer = Arc::new(Mutex::new(None));
 
         let (supervisor_tx, supervisor_rx) = mpsc::channel::<SupervisorMsg>();
 
@@ -487,6 +503,8 @@ impl AudioEngine {
         let retired_dev_clone = Arc::clone(&retired_dev_consumer);
         let retired_arr_clone = Arc::clone(&retired_arr_consumer);
         let retired_aud_clone = Arc::clone(&retired_audio_consumer);
+        let retired_strip_clone = Arc::clone(&retired_strip_consumer);
+        let retired_wires_clone = Arc::clone(&retired_wires_consumer);
 
         std::thread::Builder::new()
             .name("aura-audio-supervisor".into())
@@ -500,6 +518,8 @@ impl AudioEngine {
                     retired_dev_clone,
                     retired_arr_clone,
                     retired_aud_clone,
+                    retired_strip_clone,
+                    retired_wires_clone,
                 );
             })
             .expect("Failed to spawn audio supervisor thread");
@@ -513,6 +533,8 @@ impl AudioEngine {
             retired_dev_consumer,
             retired_arr_consumer,
             retired_audio_consumer,
+            retired_strip_consumer,
+            retired_wires_consumer,
             atomics,
         };
 
@@ -568,6 +590,20 @@ impl AudioEngine {
             if let Some(cons) = guard.as_mut() {
                 while let Ok(old_aud) = cons.pop() {
                     drop(old_aud);
+                }
+            }
+        }
+        if let Ok(mut guard) = self.retired_strip_consumer.lock() {
+            if let Some(cons) = guard.as_mut() {
+                while let Ok(old_strip) = cons.pop() {
+                    drop(old_strip);
+                }
+            }
+        }
+        if let Ok(mut guard) = self.retired_wires_consumer.lock() {
+            if let Some(cons) = guard.as_mut() {
+                while let Ok(old_wires) = cons.pop() {
+                    drop(old_wires);
                 }
             }
         }
@@ -753,6 +789,8 @@ fn supervisor_loop(
     retired_dev_slot: Arc<Mutex<Option<rtrb::Consumer<TrackDevice>>>>,
     retired_arr_slot: Arc<Mutex<Option<rtrb::Consumer<Box<ArrangementSnapshot>>>>>,
     retired_aud_slot: Arc<Mutex<Option<rtrb::Consumer<Arc<DecodedAudio>>>>>,
+    retired_strip_slot: Arc<Mutex<Option<rtrb::Consumer<Box<ChannelStripConfig>>>>>,
+    retired_wires_slot: Arc<Mutex<Option<rtrb::Consumer<Box<Vec<ModWireDto>>>>>>,
 ) {
     let mut _active_stream: Option<cpal::Stream> = None;
     let mut held_state: Option<DawAudioState> = Some(DawAudioState::new());
@@ -838,13 +876,27 @@ fn supervisor_loop(
                     current_state,
                     state_ret_tx.clone(),
                 ) {
-                    Ok((stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, sr, buf_size)) => {
+                    Ok((
+                        stream,
+                        cmd_prod,
+                        scope_cons,
+                        fft_cons,
+                        ret_dev,
+                        ret_arr,
+                        ret_aud,
+                        ret_strip,
+                        ret_wires,
+                        sr,
+                        buf_size,
+                    )) => {
                         if let Ok(mut g) = cmd_prod_slot.lock() { *g = Some(cmd_prod); }
                         if let Ok(mut g) = scope_cons_slot.lock() { *g = Some(scope_cons); }
                         if let Ok(mut g) = fft_cons_slot.lock() { *g = Some(fft_cons); }
                         if let Ok(mut g) = retired_dev_slot.lock() { *g = Some(ret_dev); }
                         if let Ok(mut g) = retired_arr_slot.lock() { *g = Some(ret_arr); }
                         if let Ok(mut g) = retired_aud_slot.lock() { *g = Some(ret_aud); }
+                        if let Ok(mut g) = retired_strip_slot.lock() { *g = Some(ret_strip); }
+                        if let Ok(mut g) = retired_wires_slot.lock() { *g = Some(ret_wires); }
                         _active_stream = Some(stream);
 
                         if save_prefs {
@@ -925,6 +977,8 @@ fn start_stream_on_device(
         rtrb::Consumer<TrackDevice>,
         rtrb::Consumer<Box<ArrangementSnapshot>>,
         rtrb::Consumer<Arc<DecodedAudio>>,
+        rtrb::Consumer<Box<ChannelStripConfig>>,
+        rtrb::Consumer<Box<Vec<ModWireDto>>>,
         u32,
         u32,
     ),
@@ -962,9 +1016,12 @@ fn start_stream_on_device(
         state,
         state_return_tx.clone(),
     ) {
-        Ok((stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud)) => Ok((
-            stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, sample_rate, est_buf_size,
-        )),
+        Ok((stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, ret_strip, ret_wires)) => {
+            Ok((
+                stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, ret_strip,
+                ret_wires, sample_rate, est_buf_size,
+            ))
+        }
         Err((first_err, recovered)) if requested_buffer_size.is_some() => {
             stream_config.buffer_size = cpal::BufferSize::Default;
             match build_and_play(
@@ -975,8 +1032,19 @@ fn start_stream_on_device(
                 recovered,
                 state_return_tx,
             ) {
-                Ok((stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud)) => Ok((
-                    stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, sample_rate, est_buf_size,
+                Ok((
+                    stream,
+                    cmd_prod,
+                    scope_cons,
+                    fft_cons,
+                    ret_dev,
+                    ret_arr,
+                    ret_aud,
+                    ret_strip,
+                    ret_wires,
+                )) => Ok((
+                    stream, cmd_prod, scope_cons, fft_cons, ret_dev, ret_arr, ret_aud, ret_strip,
+                    ret_wires, sample_rate, est_buf_size,
                 )),
                 Err((err2, r2)) => Err((format!("{first_err}; fallback failed: {err2}"), r2)),
             }
@@ -1001,6 +1069,8 @@ fn build_and_play(
         rtrb::Consumer<TrackDevice>,
         rtrb::Consumer<Box<ArrangementSnapshot>>,
         rtrb::Consumer<Arc<DecodedAudio>>,
+        rtrb::Consumer<Box<ChannelStripConfig>>,
+        rtrb::Consumer<Box<Vec<ModWireDto>>>,
     ),
     (String, DawAudioState),
 > {
@@ -1010,23 +1080,25 @@ fn build_and_play(
     let (ret_dev_prod, ret_dev_cons) = RingBuffer::<TrackDevice>::new(256);
     let (ret_arr_prod, ret_arr_cons) = RingBuffer::<Box<ArrangementSnapshot>>::new(128);
     let (ret_aud_prod, ret_aud_cons) = RingBuffer::<Arc<DecodedAudio>>::new(128);
+    let (ret_strip_prod, ret_strip_cons) = RingBuffer::<Box<ChannelStripConfig>>::new(128);
+    let (ret_wires_prod, ret_wires_cons) = RingBuffer::<Box<Vec<ModWireDto>>>::new(128);
 
     let stream_res = match sample_format {
         cpal::SampleFormat::F32 => build_typed_stream::<f32>(
-            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod, ret_aud_prod,
-            atomics, state, state_return_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, state_return_tx,
         ),
         cpal::SampleFormat::I16 => build_typed_stream::<i16>(
-            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod, ret_aud_prod,
-            atomics, state, state_return_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, state_return_tx,
         ),
         cpal::SampleFormat::U16 => build_typed_stream::<u16>(
-            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod, ret_aud_prod,
-            atomics, state, state_return_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, state_return_tx,
         ),
         cpal::SampleFormat::I32 => build_typed_stream::<i32>(
-            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod, ret_aud_prod,
-            atomics, state, state_return_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, state_return_tx,
         ),
         other => return Err((format!("Unsupported sample format: {other:?}"), state)),
     };
@@ -1036,7 +1108,10 @@ fn build_and_play(
         return Err((format!("Failed to start audio stream: {e}"), DawAudioState::new()));
     }
 
-    Ok((stream, cmd_prod, scope_cons, fft_cons, ret_dev_cons, ret_arr_cons, ret_aud_cons))
+    Ok((
+        stream, cmd_prod, scope_cons, fft_cons, ret_dev_cons, ret_arr_cons, ret_aud_cons,
+        ret_strip_cons, ret_wires_cons,
+    ))
 }
 
 struct StateDropGuard {
@@ -1124,6 +1199,18 @@ fn schedule_pattern_on_channel(
     }
 }
 
+#[inline]
+fn source_val(mods: &[f32; 6], s: ModSourceKind) -> f32 {
+    match s {
+        ModSourceKind::Shaper1 => mods[0],
+        ModSourceKind::Shaper2 => mods[1],
+        ModSourceKind::PeakFollower => mods[2],
+        ModSourceKind::MidiTrigger => mods[3],
+        ModSourceKind::Macro1 => mods[4],
+        ModSourceKind::Macro2 => mods[5],
+    }
+}
+
 fn build_typed_stream<T>(
     device: &cpal::Device,
     stream_config: &cpal::StreamConfig,
@@ -1133,6 +1220,8 @@ fn build_typed_stream<T>(
     mut ret_dev_prod: rtrb::Producer<TrackDevice>,
     mut ret_arr_prod: rtrb::Producer<Box<ArrangementSnapshot>>,
     mut ret_aud_prod: rtrb::Producer<Arc<DecodedAudio>>,
+    mut ret_strip_prod: rtrb::Producer<Box<ChannelStripConfig>>,
+    mut ret_wires_prod: rtrb::Producer<Box<Vec<ModWireDto>>>,
     atomics: Arc<TelemetryAtomics>,
     state: DawAudioState,
     state_return_tx: mpsc::SyncSender<DawAudioState>,
@@ -1202,12 +1291,15 @@ where
                                 }
                             }
                             st.active_mixer_count = INITIAL_MIXER_COUNT;
+                            let def_cfg = ChannelStripConfig::default();
                             for (id, mt) in st.mixer_tracks.iter_mut().enumerate() {
                                 mt.is_send = id == 17 || id == 18;
                                 mt.volume = 1.0;
                                 mt.pan = 0.0;
                                 mt.mute = false;
                                 mt.solo = false;
+                                mt.strip_params = RtStripParams::from(&def_cfg);
+                                mt.strip_dsp = ChannelStripDsp::new(&def_cfg);
                                 mt.routes.clear();
                                 if id > 0 {
                                     mt.routes.push(MixerRouteDto {
@@ -1220,6 +1312,9 @@ where
                                     dev.ensure_stopped();
                                     let _ = ret_dev_prod.push(dev);
                                 }
+                            }
+                            if let Some(old_w) = st.mod_wires.take() {
+                                let _ = ret_wires_prod.push(old_w);
                             }
                             recompute_mixer_order(
                                 &st.mixer_tracks,
@@ -1410,6 +1505,19 @@ where
                                 &mut st.mixer_order,
                             );
                         }
+                        AudioCommand::SetChannelStrip { mixer_id, config } => {
+                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                                mt.strip_params = RtStripParams::from(&*config);
+                                mt.strip_dsp.shaper1 = RtShaper::from_config(&config.shaper1);
+                                mt.strip_dsp.shaper2 = RtShaper::from_config(&config.shaper2);
+                            }
+                            let _ = ret_strip_prod.push(config);
+                        }
+                        AudioCommand::SetModWires(wires) => {
+                            if let Some(old) = st.mod_wires.replace(wires) {
+                                let _ = ret_wires_prod.push(old);
+                            }
+                        }
                         AudioCommand::SetArrangement(arr) => {
                             for ch in &mut st.channels {
                                 ch.dsp.all_notes_off();
@@ -1532,12 +1640,14 @@ where
                 let inspected_mixer = atomics.inspected_mixer_id.load(Ordering::Relaxed);
                 let beats_per_sample = (st.bpm as f64) / (60.0 * sample_rate as f64);
                 let arr_opt = st.arrangement.take();
+                let wires_opt = st.mod_wires.take();
 
                 let mut offset = 0usize;
                 while offset < total_frames {
                     let chunk = (total_frames - offset).min(SCRATCH_SIZE);
                     let chunk_u32 = chunk as u32;
                     let chunk_beats = (chunk as f64) * beats_per_sample;
+                    let mut channel_triggered = [false; MAX_CHANNELS];
 
                     for mt in &mut st.mixer_tracks[..active_mix] {
                         mt.buf_l[..chunk].fill(0.0);
@@ -1631,6 +1741,7 @@ where
                             }
                             cur_s = ev_time;
                             if ev.header.type_ == CLAP_EVENT_NOTE_ON {
+                                channel_triggered[ch_idx] = true;
                                 ch.dsp.trigger(ch.source, ev.key as u8, ev.velocity as f32);
                             } else if ev.header.type_ == CLAP_EVENT_NOTE_OFF {
                                 ch.dsp.release(ch.source, ev.key as u8);
@@ -1644,6 +1755,39 @@ where
 
                         if !plugins_suspended {
                             if let Some(inst) = &mut ch.instrument {
+                                // Применяем модуляции к параметрам инструмента канала
+                                if let Some(wires) = wires_opt.as_ref() {
+                                    for w in wires.iter() {
+                                        if !w.enabled {
+                                            continue;
+                                        }
+                                        if let ModTargetKind::PluginParam {
+                                            instance_id,
+                                            param_id,
+                                            base_value,
+                                            ..
+                                        } = w.target
+                                        {
+                                            if instance_id == inst.instance_id() && w.mixer_id < active_mix {
+                                                let sv = source_val(
+                                                    &st.mixer_tracks[w.mixer_id].mod_sources,
+                                                    w.source,
+                                                );
+                                                let is_shaper = matches!(
+                                                    w.source,
+                                                    ModSourceKind::Shaper1 | ModSourceKind::Shaper2
+                                                );
+                                                let tv = if is_shaper {
+                                                    let bi = (sv - 0.5) * 2.0;
+                                                    (base_value + bi * w.amount).clamp(0.0, 1.0)
+                                                } else {
+                                                    (base_value + sv * w.amount).clamp(0.0, 1.0)
+                                                };
+                                                inst.set_param_rt(param_id, tv as f64);
+                                            }
+                                        }
+                                    }
+                                }
                                 inst.process_stereo(
                                     &mut ch.buf_l[..chunk],
                                     &mut ch.buf_r[..chunk],
@@ -1713,7 +1857,42 @@ where
                         }
                     }
 
-                    // 3. Микшер (топологический порядок Insert -> Bus/Send -> Master)
+                    // 3. Обновляем источники модуляции (Shaper, Peak, MIDI, Macro) на всех шинах микшера
+                    let mut prev_peaks = [0.0_f32; MAX_MIXER_TRACKS];
+                    for m_i in 0..active_mix {
+                        prev_peaks[m_i] = st.mixer_tracks[m_i].env_peak;
+                    }
+                    for m_i in 0..active_mix {
+                        let mt = &mut st.mixer_tracks[m_i];
+                        let sp = mt.strip_params;
+                        let (s1, _) = mt.strip_dsp.shaper1.step_block(st.beat_phase, chunk, sample_rate);
+                        let (s2, _) = mt.strip_dsp.shaper2.step_block(st.beat_phase, chunk, sample_rate);
+                        let pk_src = sp.peak_source_mixer.min(active_mix - 1);
+                        mt.strip_dsp.update_peak_follower(
+                            prev_peaks[pk_src].clamp(0.0, 1.5),
+                            sp.peak_attack_ms,
+                            sp.peak_release_ms,
+                            sample_rate,
+                            chunk,
+                        );
+                        let trig_ch = sp.midi_trigger_channel.min(MAX_CHANNELS - 1);
+                        mt.strip_dsp.step_midi_env(
+                            channel_triggered[trig_ch],
+                            sp.midi_release_ms,
+                            sample_rate,
+                            chunk,
+                        );
+                        mt.mod_sources = [
+                            s1,
+                            s2,
+                            mt.strip_dsp.peak_env.clamp(0.0, 1.0),
+                            mt.strip_dsp.midi_env.clamp(0.0, 1.0),
+                            sp.macro1.clamp(0.0, 1.0),
+                            sp.macro2.clamp(0.0, 1.0),
+                        ];
+                    }
+
+                    // 4. Микшер (топологический порядок Insert -> Bus/Send -> Master)
                     for order_i in 0..st.mixer_order.len() {
                         let m_idx = st.mixer_order[order_i];
                         if m_idx == 0 || m_idx >= active_mix {
@@ -1738,6 +1917,43 @@ where
                                     mt.env_peak,
                                 );
                                 continue;
+                            }
+
+                            // Сначала модулируем внешние эффекты на канале
+                            if !plugins_suspended {
+                                if let Some(wires) = wires_opt.as_ref() {
+                                    for dev in &mut mt.fx_chain {
+                                        if let TrackDevice::Plugin(plug) = dev {
+                                            for w in wires.iter() {
+                                                if !w.enabled || w.mixer_id != m_idx {
+                                                    continue;
+                                                }
+                                                if let ModTargetKind::PluginParam {
+                                                    instance_id,
+                                                    param_id,
+                                                    base_value,
+                                                    ..
+                                                } = w.target
+                                                {
+                                                    if instance_id == plug.instance_id() {
+                                                        let sv = source_val(&mt.mod_sources, w.source);
+                                                        let is_shaper = matches!(
+                                                            w.source,
+                                                            ModSourceKind::Shaper1 | ModSourceKind::Shaper2
+                                                        );
+                                                        let tv = if is_shaper {
+                                                            let bi = (sv - 0.5) * 2.0;
+                                                            (base_value + bi * w.amount).clamp(0.0, 1.0)
+                                                        } else {
+                                                            (base_value + sv * w.amount).clamp(0.0, 1.0)
+                                                        };
+                                                        plug.set_param_rt(param_id, tv as f64);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             for dev in &mut mt.fx_chain {
@@ -1765,21 +1981,92 @@ where
                                 }
                             }
 
+                            // Считаем итоговые параметры Channel Strip с учётом проводов модуляции
+                            let sp = mt.strip_params;
+                            let mut strip_gain = 1.0_f32;
+                            let mut pan_eff = mt.pan;
+                            let mut cutoff_oct = 0.0_f32;
+                            let mut reso_eff = sp.filter_reso;
+                            let mut width_eff = sp.stereo_width;
+                            let mut drive_eff = sp.drive;
+                            let mut has_filter_wire = false;
+                            let mut send_mods = [0.0_f32; 32];
+
+                            if let Some(wires) = wires_opt.as_ref() {
+                                for w in wires.iter() {
+                                    if !w.enabled || w.mixer_id != m_idx {
+                                        continue;
+                                    }
+                                    let sv = source_val(&mt.mod_sources, w.source);
+                                    let is_shaper = matches!(w.source, ModSourceKind::Shaper1 | ModSourceKind::Shaper2);
+                                    match w.target {
+                                        ModTargetKind::StripVolume => {
+                                            if is_shaper {
+                                                if st.is_playing {
+                                                    // Pump-кривая: 0 в начале = провал громкости на |amount|, 1 = полная громкость
+                                                    let depth = w.amount.abs().clamp(0.0, 1.0);
+                                                    strip_gain *= 1.0 - depth * (1.0 - sv);
+                                                }
+                                            } else {
+                                                strip_gain *= (1.0 + sv * w.amount).clamp(0.0, 2.0);
+                                            }
+                                        }
+                                        ModTargetKind::StripPan => {
+                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                            pan_eff += bi * w.amount;
+                                        }
+                                        ModTargetKind::FilterCutoff => {
+                                            has_filter_wire = true;
+                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                            cutoff_oct += bi * w.amount * 5.0;
+                                        }
+                                        ModTargetKind::FilterReso => {
+                                            has_filter_wire = true;
+                                            reso_eff += sv * w.amount * 0.6;
+                                        }
+                                        ModTargetKind::StereoWidth => {
+                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                            width_eff += bi * w.amount;
+                                        }
+                                        ModTargetKind::Drive => {
+                                            drive_eff += sv * w.amount;
+                                        }
+                                        ModTargetKind::SendAmount { send_index } => {
+                                            if send_index < send_mods.len() {
+                                                send_mods[send_index] += sv * w.amount;
+                                            }
+                                        }
+                                        ModTargetKind::PluginParam { .. } => {}
+                                    }
+                                }
+                            }
+
+                            let cutoff_eff = (sp.filter_cutoff * 2.0_f32.powf(cutoff_oct)).clamp(20.0, 20000.0);
+                            mt.strip_dsp.process_audio(
+                                &mut mt.buf_l[..chunk],
+                                &mut mt.buf_r[..chunk],
+                                sample_rate,
+                                sp.filter_enabled || has_filter_wire,
+                                sp.filter_is_hp,
+                                cutoff_eff,
+                                reso_eff.clamp(0.0, 0.94),
+                                sp.mono_bass,
+                                sp.mono_bass_hz,
+                                width_eff.clamp(0.0, 2.0),
+                                drive_eff.clamp(0.0, 1.0),
+                                mt.volume * strip_gain.clamp(0.0, 2.0),
+                                pan_eff.clamp(-1.0, 1.0),
+                            );
+
                             if m_idx == inspected_mixer {
                                 for i in 0..chunk {
                                     let _ = fft_prod.push((mt.buf_l[i] + mt.buf_r[i]) * 0.5);
                                 }
                             }
 
-                            let gl = mt.volume * (1.0 - mt.pan).clamp(0.0, 1.0);
-                            let gr = mt.volume * (1.0 + mt.pan).clamp(0.0, 1.0);
                             let mut m_peak = 0.0_f32;
                             for i in 0..chunk {
-                                let ml = mt.buf_l[i] * gl;
-                                let mr = mt.buf_r[i] * gr;
-                                mt.buf_l[i] = ml;
-                                mt.buf_r[i] = mr;
-                                m_peak = m_peak.max(ml.abs().max(mr.abs()));
+                                m_peak = m_peak.max(mt.buf_l[i].abs().max(mt.buf_r[i].abs()));
                             }
                             mt.env_peak = (mt.env_peak * 0.86).max(m_peak);
                             TelemetryAtomics::store_f32(
@@ -1787,14 +2074,16 @@ where
                                 mt.env_peak,
                             );
 
-                            for r in &mt.routes {
+                            for (r_idx, r) in mt.routes.iter().enumerate() {
+                                let amt = (r.amount + if r_idx < send_mods.len() { send_mods[r_idx] } else { 0.0 })
+                                    .clamp(0.0, 1.5);
                                 if r.enabled
-                                    && r.amount > 0.0001
+                                    && amt > 0.0001
                                     && r.target_id < active_mix
                                     && r.target_id != m_idx
                                     && route_count < routes_buf.len()
                                 {
-                                    routes_buf[route_count] = (r.target_id, r.amount);
+                                    routes_buf[route_count] = (r.target_id, amt);
                                     route_count += 1;
                                 }
                             }
@@ -1821,7 +2110,7 @@ where
                         }
                     }
 
-                    // 4. Master-шина (0) + Preview Player
+                    // 5. Master-шина (0) + Channel Strip Мастера
                     {
                         let master = &mut st.mixer_tracks[0];
                         for dev in &mut master.fx_chain {
@@ -1848,6 +2137,22 @@ where
                                 }
                             }
                         }
+                        let sp = master.strip_params;
+                        master.strip_dsp.process_audio(
+                            &mut master.buf_l[..chunk],
+                            &mut master.buf_r[..chunk],
+                            sample_rate,
+                            sp.filter_enabled,
+                            sp.filter_is_hp,
+                            sp.filter_cutoff,
+                            sp.filter_reso,
+                            sp.mono_bass,
+                            sp.mono_bass_hz,
+                            sp.stereo_width,
+                            sp.drive,
+                            1.0,
+                            0.0,
+                        );
                         if inspected_mixer == 0 {
                             for i in 0..chunk {
                                 let _ = fft_prod.push((master.buf_l[i] + master.buf_r[i]) * 0.5);
@@ -1944,6 +2249,7 @@ where
                 }
 
                 st.arrangement = arr_opt;
+                st.mod_wires = wires_opt;
 
                 env_peak_l = (env_peak_l * 0.88).max(block_peak_l);
                 env_peak_r = (env_peak_r * 0.88).max(block_peak_r);

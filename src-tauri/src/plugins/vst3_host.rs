@@ -63,9 +63,6 @@ unsafe extern "C" {
         is_playing: bool,
         beat_pos: f64,
     );
-
-    fn aura_vst3_set_sample_rate(handle: *mut AuraVst3Handle, sample_rate: f64) -> bool;
-
     fn aura_vst3_open_gui(
         handle: *mut AuraVst3Handle,
         hwnd: *mut c_void,
@@ -80,6 +77,16 @@ unsafe extern "C" {
     fn aura_vst3_get_state(handle: *mut AuraVst3Handle, out_len: *mut i32) -> *mut u8;
     fn aura_vst3_set_state(handle: *mut AuraVst3Handle, data: *const u8, len: i32) -> bool;
     fn aura_vst3_free_buf(ptr: *mut u8);
+    fn aura_vst3_set_sample_rate(handle: *mut AuraVst3Handle, sample_rate: f64) -> bool;
+    fn aura_vst3_poll_last_touched(
+        handle: *mut AuraVst3Handle,
+        out_seq: *mut u32,
+        out_param_id: *mut u32,
+        out_val: *mut f64,
+        out_name_buf: *mut c_char,
+        name_buf_cap: i32,
+    ) -> bool;
+    fn aura_vst3_set_param_rt(handle: *mut AuraVst3Handle, param_id: u32, value: f64);
 }
 
 struct ScanCtx {
@@ -122,23 +129,10 @@ unsafe extern "C" fn on_scan_class(
     }
 }
 
-pub fn collect_vst3_targets() -> Vec<PathBuf> {
-    let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local_app).join(r"Programs\Common\VST3"));
-    }
-
-    let mut targets = Vec::new();
-    for dir in dirs {
-        collect_vst3_targets_in(&dir, &mut targets);
-    }
-    targets
-}
-
 pub fn inspect_vst3_file(path: &Path) -> Vec<DiscoveredPlugin> {
     let path_str = path.to_string_lossy().into_owned();
     let Ok(c_path) = CString::new(path_str.as_bytes()) else {
-        return Vec::new();
+        return vec![];
     };
     let mut ctx = ScanCtx {
         path: path_str,
@@ -154,32 +148,33 @@ pub fn inspect_vst3_file(path: &Path) -> Vec<DiscoveredPlugin> {
     ctx.items
 }
 
-#[allow(dead_code)]
-pub fn scan_vst3_plugins() -> Vec<DiscoveredPlugin> {
-    let targets = collect_vst3_targets();
-    let mut found = Vec::new();
-    for path in targets {
-        found.append(&mut inspect_vst3_file(&path));
+pub fn collect_vst3_targets() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local_app).join(r"Programs\Common\VST3"));
     }
-    found
+
+    let mut targets = Vec::new();
+    for dir in dirs {
+        collect_vst3_recursive(&dir, &mut targets);
+    }
+    targets
 }
 
-fn collect_vst3_targets_in(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_vst3_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) == Some("vst3") {
-            // На Windows .vst3 часто является папкой-бандлом (Vital.vst3/Contents/...) — внутрь не заходим!
             out.push(p);
         } else if p.is_dir() {
-            collect_vst3_targets_in(&p, out);
+            collect_vst3_recursive(&p, out);
         }
     }
 }
 
-#[allow(dead_code)]
 pub struct Vst3AudioProcessor {
     pub instance_id: u64,
     pub is_instrument: bool,
@@ -191,11 +186,39 @@ pub struct Vst3AudioProcessor {
     pub out_l: Vec<f32>,
     pub out_r: Vec<f32>,
     note_scratch: [AuraVst3NoteEvent; 64],
+    last_sent_params: [(u32, f64); 16],
+    last_sent_count: usize,
 }
 
 unsafe impl Send for Vst3AudioProcessor {}
 
 impl Vst3AudioProcessor {
+    pub fn set_param_rt(&mut self, param_id: u32, value: f64) {
+        if self.handle.is_null() {
+            return;
+        }
+        let v = value.clamp(0.0, 1.0);
+        for i in 0..self.last_sent_count {
+            if self.last_sent_params[i].0 == param_id {
+                if (self.last_sent_params[i].1 - v).abs() < 0.0005 {
+                    return;
+                }
+                self.last_sent_params[i].1 = v;
+                unsafe {
+                    aura_vst3_set_param_rt(self.handle, param_id, v);
+                }
+                return;
+            }
+        }
+        if self.last_sent_count < 16 {
+            self.last_sent_params[self.last_sent_count] = (param_id, v);
+            self.last_sent_count += 1;
+        }
+        unsafe {
+            aura_vst3_set_param_rt(self.handle, param_id, v);
+        }
+    }
+
     pub fn process(
         &mut self,
         frames: usize,
@@ -277,6 +300,7 @@ pub struct Vst3MainPlugin {
     gui_box: Box<Vst3GuiBox>,
     gui_created: bool,
     win_cb_box: Option<Box<WindowCallbackData>>,
+    last_polled_seq: u32,
 }
 
 impl Vst3MainPlugin {
@@ -324,6 +348,8 @@ impl Vst3MainPlugin {
                 key: 60,
                 velocity: 0.0,
             }; 64],
+            last_sent_params: [(0, -1.0); 16],
+            last_sent_count: 0,
         };
 
         let main_plugin = Self {
@@ -336,16 +362,43 @@ impl Vst3MainPlugin {
             }),
             gui_created: false,
             win_cb_box: None,
+            last_polled_seq: 0,
         };
 
         Ok((main_plugin, proc_handle))
     }
 
-    pub fn set_sample_rate(&self, sample_rate: u32) -> bool {
+    pub fn poll_last_touched(&mut self) -> Option<(u32, String, f64)> {
         if self.handle.is_null() {
-            return false;
+            return None;
         }
-        unsafe { aura_vst3_set_sample_rate(self.handle, sample_rate as f64) }
+        let mut seq = 0u32;
+        let mut param_id = 0u32;
+        let mut val = 0.0f64;
+        let mut name_buf = [0 as c_char; 128];
+
+        let ok = unsafe {
+            aura_vst3_poll_last_touched(
+                self.handle,
+                &mut seq,
+                &mut param_id,
+                &mut val,
+                name_buf.as_mut_ptr(),
+                128,
+            )
+        };
+        if !ok || seq == 0 || seq == self.last_polled_seq {
+            return None;
+        }
+        self.last_polled_seq = seq;
+
+        let raw_name = unsafe { CStr::from_ptr(name_buf.as_ptr()).to_string_lossy().into_owned() };
+        let clean_name = if raw_name.trim().is_empty() {
+            format!("Param #{param_id}")
+        } else {
+            raw_name
+        };
+        Some((param_id, clean_name, val))
     }
 
     pub fn open_gui(&mut self) -> Result<(), String> {
@@ -397,16 +450,15 @@ impl Vst3MainPlugin {
         if self.handle.is_null() {
             return None;
         }
-        unsafe {
-            let mut len: i32 = 0;
-            let ptr = aura_vst3_get_state(self.handle, &mut len);
-            if ptr.is_null() || len <= 0 {
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
-            aura_vst3_free_buf(ptr);
-            Some(bytes)
+        let mut len: i32 = 0;
+        let ptr = unsafe { aura_vst3_get_state(self.handle, &mut len) };
+        if ptr.is_null() || len <= 0 {
+            return None;
         }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        let out = slice.to_vec();
+        unsafe { aura_vst3_free_buf(ptr) };
+        Some(out)
     }
 
     pub fn set_state(&self, data: &[u8]) -> bool {
@@ -414,6 +466,13 @@ impl Vst3MainPlugin {
             return false;
         }
         unsafe { aura_vst3_set_state(self.handle, data.as_ptr(), data.len() as i32) }
+    }
+
+    pub fn set_sample_rate(&self, sample_rate: u32) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        unsafe { aura_vst3_set_sample_rate(self.handle, sample_rate as f64) }
     }
 
     pub fn shutdown_on_main_thread(mut self) {

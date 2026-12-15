@@ -18,6 +18,7 @@ pub const CLAP_VERSION: ClapVersion = ClapVersion {
 
 pub const CLAP_EVENT_NOTE_ON: u16 = 0;
 pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
+pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
 pub const CLAP_BEATTIME_FACTOR: i64 = 1i64 << 31;
 pub const CLAP_SECTIME_FACTOR: i64 = 1i64 << 31;
 
@@ -137,6 +138,19 @@ pub struct ClapEventNote {
     pub channel: i16,
     pub key: i16,
     pub velocity: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClapEventParamValue {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+    pub cookie: *mut c_void,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub value: f64,
 }
 
 #[repr(C)]
@@ -319,5 +333,29 @@ pub struct ClapPluginState {
     >,
     pub load: Option<
         unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIStream) -> bool,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapParamInfo {
+    pub id: u32,
+    pub flags: u32,
+    pub cookie: *mut c_void,
+    pub name: [c_char; 256],
+    pub module: [c_char; 1024],
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+}
+
+#[repr(C)]
+pub struct ClapPluginParams {
+    pub count: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+    pub get_info: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_index: u32,
+            param_info: *mut ClapParamInfo,
+        ) -> bool,
     >,
 }

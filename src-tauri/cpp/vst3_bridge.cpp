@@ -5,6 +5,13 @@
 #include <string>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <objbase.h>
 #endif
 
@@ -61,6 +68,11 @@ public:
     std::atomic<uint32_t> writeIdx{0};
     std::atomic<uint32_t> readIdx{0};
 
+    // Last Touched для Advanced Inspector
+    std::atomic<uint32_t> lastTouchedSeq{0};
+    std::atomic<ParamID> lastTouchedId{0};
+    std::atomic<double> lastTouchedVal{0.0};
+
     tresult PLUGIN_API queryInterface(const TUID _iid, void** obj) override {
         QUERY_INTERFACE(_iid, obj, FUnknown::iid, IComponentHandler)
         QUERY_INTERFACE(_iid, obj, IComponentHandler::iid, IComponentHandler)
@@ -84,6 +96,9 @@ public:
             ring[w] = { id, valueNormalized };
             writeIdx.store(next, std::memory_order_release);
         }
+        lastTouchedId.store(id, std::memory_order_relaxed);
+        lastTouchedVal.store(valueNormalized, std::memory_order_relaxed);
+        lastTouchedSeq.fetch_add(1, std::memory_order_release);
         return kResultOk;
     }
 
@@ -146,6 +161,11 @@ struct AuraVst3Handle {
     ParameterChanges outputParamChanges;
     ProcessContext processContext{};
 
+    // Lock-free очередь модулируемых параметров от Modulation Matrix к аудиопотоку
+    PendingParam modRing[AuraComponentHandler::CAP]{};
+    std::atomic<uint32_t> modWriteIdx{0};
+    std::atomic<uint32_t> modReadIdx{0};
+
     int32 maxFrames = 0;
     int32 inBuses = 0;
     int32 outBuses = 0;
@@ -178,7 +198,6 @@ void aura_vst3_inspect_file(const char* path_utf8, AuraVst3ScanCb cb, void* user
             cb(user_data, uidStr.c_str(), name.c_str(), vendor.c_str(), isInst);
         }
     } catch (...) {
-        // Игнорируем C++ исключения плагина при инспекте
     }
 }
 
@@ -347,6 +366,22 @@ void aura_vst3_process(
             r = (r + 1) % AuraComponentHandler::CAP;
         }
         handle->compHandler->readIdx.store(r, std::memory_order_release);
+    }
+
+    // Дренируем модулируемые параметры из Modulation Matrix
+    {
+        uint32_t mr = handle->modReadIdx.load(std::memory_order_relaxed);
+        uint32_t mw = handle->modWriteIdx.load(std::memory_order_acquire);
+        while (mr != mw) {
+            const auto& p = handle->modRing[mr];
+            int32 idx = 0;
+            if (auto* q = handle->inputParamChanges.addParameterData(p.id, idx)) {
+                int32 ptIdx = 0;
+                q->addPoint(0, p.value, ptIdx);
+            }
+            mr = (mr + 1) % AuraComponentHandler::CAP;
+        }
+        handle->modReadIdx.store(mr, std::memory_order_release);
     }
 
     handle->processContext.state = ProcessContext::kTempoValid
@@ -601,4 +636,56 @@ bool aura_vst3_set_sample_rate(AuraVst3Handle* handle, double sample_rate) {
         handle->processing = true;
     }
     return ok;
+}
+
+bool aura_vst3_poll_last_touched(
+    AuraVst3Handle* handle,
+    uint32_t* out_seq,
+    uint32_t* out_param_id,
+    double* out_val,
+    char* out_name_buf,
+    int32_t name_buf_cap
+) {
+    if (!handle || !handle->compHandler) return false;
+    uint32_t seq = handle->compHandler->lastTouchedSeq.load(std::memory_order_acquire);
+    if (seq == 0) return false;
+
+    ParamID pid = handle->compHandler->lastTouchedId.load(std::memory_order_relaxed);
+    double val = handle->compHandler->lastTouchedVal.load(std::memory_order_relaxed);
+
+    if (out_seq) *out_seq = seq;
+    if (out_param_id) *out_param_id = pid;
+    if (out_val) *out_val = val;
+
+    if (out_name_buf && name_buf_cap > 0) {
+        out_name_buf[0] = '\0';
+        if (handle->controller) {
+            int32 pCount = handle->controller->getParameterCount();
+            for (int32 i = 0; i < pCount; i++) {
+                ParameterInfo info{};
+                if (handle->controller->getParameterInfo(i, info) == kResultOk && info.id == pid) {
+#ifdef _WIN32
+                    WideCharToMultiByte(
+                        CP_UTF8, 0,
+                        reinterpret_cast<const wchar_t*>(info.title), -1,
+                        out_name_buf, name_buf_cap, nullptr, nullptr
+                    );
+#endif
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void aura_vst3_set_param_rt(AuraVst3Handle* handle, uint32_t param_id, double value) {
+    if (!handle) return;
+    double clamped = value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
+    uint32_t w = handle->modWriteIdx.load(std::memory_order_relaxed);
+    uint32_t next = (w + 1) % AuraComponentHandler::CAP;
+    if (next != handle->modReadIdx.load(std::memory_order_acquire)) {
+        handle->modRing[w] = { param_id, clamped };
+        handle->modWriteIdx.store(next, std::memory_order_release);
+    }
 }

@@ -12,11 +12,12 @@ use plugins::{scan_all_plugins, AnyMainPlugin};
 
 use audio::decoder::{is_supported_audio_ext, SampleCache};
 use audio::engine::{build_starter_arrangement, AudioEngine};
+use audio::modulation::{ChannelStripConfig, ModTargetKind, ModWireDto};
 use audio::protocol::{
     ArrangementSnapshot, AudioClipDto, AudioCommand, AudioConfigStatus, AudioPreviewDto,
-    BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto, MediaEntryDto, MixerRouteDto,
-    MixerTrackDto, PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto, RtAudioClip,
-    TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
+    BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto, LastTouchedDto, MediaEntryDto,
+    MixerRouteDto, MixerTrackDto, PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto,
+    RtAudioClip, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
 };
 
 pub fn run_scan_worker() {
@@ -247,6 +248,7 @@ impl ProjectState {
                     }]
                 },
                 fx_chain: vec![],
+                strip: ChannelStripConfig::default(),
             });
         }
 
@@ -260,6 +262,7 @@ impl ProjectState {
                 audio_clips: vec![],
                 active_pattern_id: 0,
                 song_mode: true,
+                mod_wires: vec![],
             }),
             next_clip_id: AtomicU64::new(100),
             media_folders: Mutex::new(load_saved_media_folders()),
@@ -303,6 +306,8 @@ impl ProjectState {
 struct PluginRegistry {
     next_id: AtomicU64,
     loaded: Mutex<HashMap<u64, AnyMainPlugin>>,
+    names: Mutex<HashMap<u64, String>>,
+    last_touched: Mutex<Option<LastTouchedDto>>,
 }
 
 unsafe impl Send for PluginRegistry {}
@@ -313,6 +318,8 @@ impl PluginRegistry {
         Self {
             next_id: AtomicU64::new(2000),
             loaded: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
+            last_touched: Mutex::new(None),
         }
     }
 }
@@ -1055,6 +1062,8 @@ async fn open_project_file(
             loaded.mixer_tracks.len().clamp(1, MAX_MIXER_TRACKS),
         ));
 
+        let mut id_remap: HashMap<u64, u64> = HashMap::new();
+
         for ch in &mut loaded.channels {
             audio.send_command(AudioCommand::AddChannel {
                 channel_id: ch.id,
@@ -1081,6 +1090,7 @@ async fn open_project_file(
                 ch.instrument_path.clone(),
                 ch.instrument_plugin_id.clone(),
             ) {
+                let old_id = ch.instrument_id;
                 let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
                 let p_name = ch.instrument_name.clone().unwrap_or_else(|| ch.name.clone());
                 match AnyMainPlugin::load_on_main_thread(
@@ -1098,6 +1108,12 @@ async fn open_project_file(
                         }
                         if let Ok(mut map) = registry.loaded.lock() {
                             map.insert(new_id, main_plug);
+                        }
+                        if let Ok(mut names) = registry.names.lock() {
+                            names.insert(new_id, p_name);
+                        }
+                        if let Some(oid) = old_id {
+                            id_remap.insert(oid, new_id);
                         }
                         ch.instrument_id = Some(new_id);
                         ch.instrument_state_b64 = None;
@@ -1129,6 +1145,10 @@ async fn open_project_file(
                 mute: mt.mute,
                 solo: mt.solo,
             });
+            audio.send_command(AudioCommand::SetChannelStrip {
+                mixer_id: mt.id,
+                config: Box::new(mt.strip.clone()),
+            });
 
             for fx in &mut mt.fx_chain {
                 match &mut fx.config {
@@ -1141,6 +1161,7 @@ async fn open_project_file(
                         if p_path.is_empty() || plugin_id.is_empty() {
                             continue;
                         }
+                        let old_id = fx.instance_id;
                         let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
                         match AnyMainPlugin::load_on_main_thread(
                             new_id,
@@ -1160,6 +1181,10 @@ async fn open_project_file(
                                 if let Ok(mut map) = registry.loaded.lock() {
                                     map.insert(new_id, main_plug);
                                 }
+                                if let Ok(mut names) = registry.names.lock() {
+                                    names.insert(new_id, fx.name.clone());
+                                }
+                                id_remap.insert(old_id, new_id);
                                 fx.instance_id = new_id;
                                 audio.send_command(AudioCommand::InsertFx {
                                     mixer_id: mt.id,
@@ -1208,6 +1233,16 @@ async fn open_project_file(
                 }
             }
         }
+
+        // Ремапим ID плагинов в проводах модуляции после перезагрузки
+        for w in &mut loaded.mod_wires {
+            if let ModTargetKind::PluginParam { instance_id, .. } = &mut w.target {
+                if let Some(&mapped) = id_remap.get(instance_id) {
+                    *instance_id = mapped;
+                }
+            }
+        }
+        audio.send_command(AudioCommand::SetModWires(Box::new(loaded.mod_wires.clone())));
 
         let _ = tx.send(loaded);
     })
@@ -1435,6 +1470,7 @@ fn add_mixer_track(
         solo: false,
         routes: routes.clone(),
         fx_chain: vec![],
+        strip: ChannelStripConfig::default(),
     });
 
     state.audio.send_command(AudioCommand::ConfigureMixerTrack {
@@ -1482,10 +1518,19 @@ fn delete_mixer_track(
             ac.mixer_track -= 1;
         }
     }
+    proj.mod_wires.retain(|w| w.mixer_id != mixer_id);
+    for w in &mut proj.mod_wires {
+        if w.mixer_id > mixer_id {
+            w.mixer_id -= 1;
+        }
+    }
 
     state
         .audio
         .send_command(AudioCommand::RemoveMixerTrack { mixer_id });
+    state
+        .audio
+        .send_command(AudioCommand::SetModWires(Box::new(proj.mod_wires.clone())));
     state
         .project
         .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
@@ -1550,6 +1595,37 @@ fn set_mixer_track_mix(
         mt.solo = solo;
     }
     proj.clone()
+}
+
+// === ADVANCED INSPECTOR COMMANDS ===
+#[tauri::command]
+fn set_channel_strip(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+    config: ChannelStripConfig,
+) {
+    state.audio.send_command(AudioCommand::SetChannelStrip {
+        mixer_id,
+        config: Box::new(config.clone()),
+    });
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mixer_id) {
+        mt.strip = config;
+    }
+}
+
+#[tauri::command]
+fn set_mod_wires(state: tauri::State<'_, AppState>, wires: Vec<ModWireDto>) {
+    state
+        .audio
+        .send_command(AudioCommand::SetModWires(Box::new(wires.clone())));
+    let mut proj = state.project.inner.lock().unwrap();
+    proj.mod_wires = wires;
+}
+
+#[tauri::command]
+fn poll_last_touched_param(state: tauri::State<'_, AppState>) -> Option<LastTouchedDto> {
+    state.plugins.last_touched.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -1652,6 +1728,9 @@ async fn load_plugin(
             let _ = main_plug.open_gui();
             if let Ok(mut map) = registry.loaded.lock() {
                 map.insert(instance_id, main_plug);
+            }
+            if let Ok(mut names) = registry.names.lock() {
+                names.insert(instance_id, name.clone());
             }
 
             let mut proj = project.inner.lock().unwrap();
@@ -1883,12 +1962,32 @@ pub fn run() {
                     let _ = app_handle.run_on_main_thread(move || {
                         let retired = audio_ref.pop_retired_resources();
                         if let Ok(mut map) = reg_ref.loaded.lock() {
-                            for plug in map.values_mut() {
+                            for (&id, plug) in map.iter_mut() {
                                 plug.tick_main_thread();
+                                if let Some((param_id, param_name, value)) = plug.poll_last_touched() {
+                                    let p_name = reg_ref
+                                        .names
+                                        .lock()
+                                        .ok()
+                                        .and_then(|n| n.get(&id).cloned())
+                                        .unwrap_or_else(|| "VST3".into());
+                                    if let Ok(mut lt) = reg_ref.last_touched.lock() {
+                                        *lt = Some(LastTouchedDto {
+                                            instance_id: id,
+                                            plugin_name: p_name,
+                                            param_id,
+                                            param_name,
+                                            value,
+                                        });
+                                    }
+                                }
                             }
                             for old_proc in retired {
                                 let id = old_proc.instance_id();
                                 drop(old_proc);
+                                if let Ok(mut names) = reg_ref.names.lock() {
+                                    names.remove(&id);
+                                }
                                 if let Some(main_plug) = map.remove(&id) {
                                     main_plug.shutdown_on_main_thread();
                                 }
@@ -1938,6 +2037,9 @@ pub fn run() {
             delete_mixer_track,
             set_mixer_routes,
             set_mixer_track_mix,
+            set_channel_strip,
+            set_mod_wires,
+            poll_last_touched_param,
             set_channel_notes,
             send_note,
             poll_telemetry,

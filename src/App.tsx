@@ -3,11 +3,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { TopBar } from './components/TopBar';
 import { PluginBrowser } from './components/PluginBrowser';
+import { AdvancedInspector } from './components/AdvancedInspector';
 import { Mixer } from './components/Mixer';
 import { PianoRoll } from './components/PianoRoll';
 import { PatternMatrix } from './components/PatternMatrix';
 import { Playlist, type PlaylistDropGhost } from './components/Playlist';
 import { WorkspaceWindow } from './components/WorkspaceWindow';
+import {
+  defaultChannelStrip,
+  type ChannelStripConfig,
+  type LastTouchedParam,
+  type ModSourceKind,
+  type ModTargetKind,
+  type ModWire,
+} from './types/modulation';
 import type {
   AudioClipInfo,
   AudioConfigStatus,
@@ -24,7 +33,7 @@ import type {
 import './App.css';
 
 const BUFFER_OPTIONS = [32, 64, 96, 128, 256, 480, 512, 1024];
-const LAYOUT_STORAGE_KEY = 'aura_daw_ui_layout_v4';
+const LAYOUT_STORAGE_KEY = 'aura_daw_ui_layout_v5';
 
 const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
   playlist: {
@@ -37,7 +46,7 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMaximized: false,
     x: 12,
     y: 10,
-    w: 880,
+    w: 760,
     h: 260,
     zIndex: 101,
   },
@@ -51,7 +60,7 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMaximized: false,
     x: 12,
     y: 280,
-    w: 640,
+    w: 620,
     h: 240,
     zIndex: 102,
   },
@@ -63,9 +72,9 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMinimized: false,
     isFloating: true,
     isMaximized: false,
-    x: 240,
+    x: 160,
     y: 50,
-    w: 760,
+    w: 720,
     h: 410,
     zIndex: 105,
   },
@@ -79,7 +88,7 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMaximized: false,
     x: 12,
     y: 530,
-    w: 940,
+    w: 820,
     h: 225,
     zIndex: 103,
   },
@@ -91,9 +100,9 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMinimized: false,
     isFloating: true,
     isMaximized: false,
-    x: 160,
+    x: 140,
     y: 60,
-    w: 620,
+    w: 600,
     h: 250,
     zIndex: 106,
   },
@@ -109,6 +118,8 @@ function loadSavedLayout() {
       panels?: Partial<Record<PanelId, PanelConfig>>;
       browserCollapsed?: boolean;
       browserWidth?: number;
+      inspectorCollapsed?: boolean;
+      inspectorWidth?: number;
       uiScale?: number;
     };
   } catch {
@@ -155,10 +166,25 @@ export function App() {
   const [browserCollapsed, setBrowserCollapsed] = useState<boolean>(
     saved.current?.browserCollapsed ?? false
   );
-  const [browserWidth, setBrowserWidth] = useState<number>(saved.current?.browserWidth ?? 255);
+  const [browserWidth, setBrowserWidth] = useState<number>(saved.current?.browserWidth ?? 245);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(
+    saved.current?.inspectorCollapsed ?? false
+  );
+  const [inspectorWidth, setInspectorWidth] = useState<number>(
+    saved.current?.inspectorWidth ?? 315
+  );
   const [uiScale, setUiScale] = useState<number>(saved.current?.uiScale ?? 1);
   const uiScaleRef = useRef(uiScale);
   uiScaleRef.current = uiScale;
+
+  // Состояние Advanced Inspector (на каждый канал микшера)
+  const [stripsByMixer, setStripsByMixer] = useState<Record<number, ChannelStripConfig>>({});
+  const [modWires, setModWires] = useState<ModWire[]>([]);
+  const [lastTouched, setLastTouched] = useState<LastTouchedParam | null>(null);
+  const nextWireIdRef = useRef(1);
+
+  const currentStrip = stripsByMixer[selectedMixerId] ?? defaultChannelStrip();
+  const currentMixerWires = modWires.filter((w) => w.mixer_id === selectedMixerId);
 
   const runWithLoading = async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
     busyCountRef.current += 1;
@@ -184,16 +210,38 @@ export function App() {
     return () => window.removeEventListener('contextmenu', onCtx);
   }, []);
 
+  const applyProjectSnapshot = (snap: ProjectSnapshot) => {
+    setProject(snap);
+    const nextStrips: Record<number, ChannelStripConfig> = {};
+    for (const mt of snap.mixer_tracks) {
+      if ((mt as unknown as { strip?: ChannelStripConfig }).strip) {
+        nextStrips[mt.id] = (mt as unknown as { strip?: ChannelStripConfig }).strip!;
+      }
+    }
+    setStripsByMixer(nextStrips);
+    const loadedWires = (snap as unknown as { mod_wires?: ModWire[] }).mod_wires ?? [];
+    setModWires(loadedWires);
+    const maxW = loadedWires.reduce((m, w) => Math.max(m, w.id), 0);
+    nextWireIdRef.current = maxW + 1;
+  };
+
   useEffect(() => {
     try {
       localStorage.setItem(
         LAYOUT_STORAGE_KEY,
-        JSON.stringify({ panels, browserCollapsed, browserWidth, uiScale })
+        JSON.stringify({
+          panels,
+          browserCollapsed,
+          browserWidth,
+          inspectorCollapsed,
+          inspectorWidth,
+          uiScale,
+        })
       );
     } catch {
       // ignore
     }
-  }, [panels, browserCollapsed, browserWidth, uiScale]);
+  }, [panels, browserCollapsed, browserWidth, inspectorCollapsed, inspectorWidth, uiScale]);
 
   useEffect(() => {
     invoke<AudioConfigStatus>('get_audio_status').then((status) => {
@@ -203,7 +251,7 @@ export function App() {
       setSelectedBuffer(status.buffer_size);
     });
     invoke<ProjectSnapshot>('get_project_snapshot').then((snap) => {
-      setProject(snap);
+      applyProjectSnapshot(snap);
       if (snap.channels.length > 0 && !snap.channels.some((c) => c.id === selectedChannelId)) {
         setSelectedChannelId(snap.channels[0].id);
       }
@@ -214,6 +262,18 @@ export function App() {
   useEffect(() => {
     void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
   }, [selectedMixerId]);
+
+  // Опрос Last Touched параметра VST3/CLAP (подхватится сразу после привязки команды на бэке)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      invoke<LastTouchedParam | null>('poll_last_touched_param')
+        .then((res) => {
+          if (res) setLastTouched(res);
+        })
+        .catch(() => {});
+    }, 150);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!activeDrag) return;
@@ -336,6 +396,11 @@ export function App() {
         handleHotkeyPanel(hotkeyMap[e.key]);
         return;
       }
+      if (e.key === 'F4' || (e.altKey && e.code === 'KeyI')) {
+        e.preventDefault();
+        setInspectorCollapsed((v) => !v);
+        return;
+      }
       if (e.altKey && e.code === 'KeyB') {
         e.preventDefault();
         setBrowserCollapsed((v) => !v);
@@ -445,7 +510,9 @@ export function App() {
     setPanels(INITIAL_PANELS);
     setFocusedPanelId('playlist');
     setBrowserCollapsed(false);
-    setBrowserWidth(255);
+    setBrowserWidth(245);
+    setInspectorCollapsed(false);
+    setInspectorWidth(315);
     setUiScale(1);
   };
 
@@ -462,6 +529,58 @@ export function App() {
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+  };
+
+  const startInspectorResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = inspectorWidth;
+    const onMove = (ev: MouseEvent) => {
+      setInspectorWidth(Math.min(480, Math.max(250, startW - (ev.clientX - startX))));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleUpdateStrip = (next: ChannelStripConfig) => {
+    setStripsByMixer((prev) => ({ ...prev, [selectedMixerId]: next }));
+    void invoke('set_channel_strip', { mixerId: selectedMixerId, config: next }).catch(() => {});
+  };
+
+  const handleAddWire = (source: ModSourceKind, target: ModTargetKind, amount: number) => {
+    const newWire: ModWire = {
+      id: nextWireIdRef.current++,
+      mixer_id: selectedMixerId,
+      source,
+      target,
+      amount,
+      enabled: true,
+    };
+    const nextWires = [...modWires, newWire];
+    setModWires(nextWires);
+    void invoke('set_mod_wires', { wires: nextWires }).catch(() => {});
+  };
+
+  const handleUpdateWire = (id: number, amount: number, enabled: boolean) => {
+    const nextWires = modWires.map((w) => (w.id === id ? { ...w, amount, enabled } : w));
+    setModWires(nextWires);
+    void invoke('set_mod_wires', { wires: nextWires }).catch(() => {});
+  };
+
+  const handleRemoveWire = (id: number) => {
+    const nextWires = modWires.filter((w) => w.id !== id);
+    setModWires(nextWires);
+    void invoke('set_mod_wires', { wires: nextWires }).catch(() => {});
+  };
+
+  const handleAutoDuck = (sourceMixerId: number) => {
+    const nextStrip = { ...currentStrip, peak_source_mixer: sourceMixerId };
+    handleUpdateStrip(nextStrip);
+    handleAddWire('PeakFollower', { kind: 'StripVolume' }, -0.78);
   };
 
   const applyAudioConfig = async (
@@ -582,7 +701,7 @@ export function App() {
   };
 
   const handleNewProject = () => {
-    void invoke<ProjectSnapshot>('new_project').then(setProject);
+    void invoke<ProjectSnapshot>('new_project').then(applyProjectSnapshot);
   };
 
   const handleOpenProject = async () => {
@@ -592,7 +711,7 @@ export function App() {
         invoke<ProjectSnapshot | null>('open_project_file')
       );
       if (snap) {
-        setProject(snap);
+        applyProjectSnapshot(snap);
         if (snap.channels.length > 0) {
           setSelectedChannelId(snap.channels[0].id);
           setSelectedMixerId(snap.channels[0].mixer_track);
@@ -973,6 +1092,14 @@ export function App() {
               </button>
             );
           })}
+          <button
+            className={`dock-pill ${!inspectorCollapsed ? 'active' : ''}`}
+            onClick={() => setInspectorCollapsed((v) => !v)}
+            title="Показать / скрыть правый Advanced Inspector (F4 / Alt+I)"
+          >
+            <span className="pill-key">F4</span>
+            <span>Inspector</span>
+          </button>
         </div>
 
         <div className="dock-right">
@@ -1055,6 +1182,31 @@ export function App() {
             </WorkspaceWindow>
           ))}
         </main>
+
+        {!inspectorCollapsed && (
+          <div
+            className="v-splitter"
+            onMouseDown={startInspectorResize}
+            title="Ширина Advanced Inspector"
+          />
+        )}
+
+        <AdvancedInspector
+          collapsed={inspectorCollapsed}
+          width={inspectorWidth}
+          selectedMixerTrack={selectedMixerTrack}
+          mixerTracks={mixerTracks}
+          channels={channels}
+          strip={currentStrip}
+          wires={currentMixerWires}
+          lastTouched={lastTouched}
+          onToggleCollapse={() => setInspectorCollapsed((v) => !v)}
+          onUpdateStrip={handleUpdateStrip}
+          onAddWire={handleAddWire}
+          onUpdateWire={handleUpdateWire}
+          onRemoveWire={handleRemoveWire}
+          onAutoDuck={handleAutoDuck}
+        />
       </div>
 
       {activeDrag && (

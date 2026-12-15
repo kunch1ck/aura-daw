@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use super::builtin_fx::{ParametricEqDsp, SpatialReverbDsp};
 use super::decoder::DecodedAudio;
+use super::modulation::{ChannelStripConfig, ModWireDto};
 use crate::plugins::AnyAudioProcessor;
 
 pub const MAX_CHANNELS: usize = 32;
-pub const MAX_MIXER_TRACKS: usize = 48; // 0 = Master, 1.. = Inserts & Sends
+pub const MAX_MIXER_TRACKS: usize = 48; // 0 = Master, 1..47 = Inserts / Sends / Buses
 pub const MAX_STEPS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,10 +67,6 @@ pub struct PlaylistClip {
     pub duration_beats: f64,
 }
 
-fn default_audio_vol() -> f32 {
-    0.85
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioClipDto {
     pub id: u64,
@@ -81,13 +78,17 @@ pub struct AudioClipDto {
     pub color: String,
     #[serde(default)]
     pub mixer_track: usize,
-    #[serde(default = "default_audio_vol")]
+    #[serde(default = "default_audio_clip_vol")]
     pub volume: f32,
     #[serde(default)]
     pub pitch_cents: f32,
     pub peaks_min: Vec<f32>,
     pub peaks_max: Vec<f32>,
     pub peaks_rms: Vec<f32>,
+}
+
+fn default_audio_clip_vol() -> f32 {
+    0.85
 }
 
 #[derive(Clone)]
@@ -136,7 +137,6 @@ pub struct EqBandDto {
     pub enabled: bool,
 }
 
-#[allow(dead_code)]
 pub fn default_eq_bands() -> [EqBandDto; 4] {
     [
         EqBandDto { freq: 90.0, gain_db: 0.0, q: 0.85, enabled: true },
@@ -192,19 +192,22 @@ impl TrackDevice {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MixerRouteDto {
     pub target_id: usize,
     pub amount: f32,
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize)]
+pub struct LastTouchedDto {
+    pub instance_id: u64,
+    pub plugin_name: String,
+    pub param_id: u32,
+    pub param_name: String,
+    pub value: f64,
+}
+
 pub enum AudioCommand {
     ResetEngine,
     SetPlaying(bool),
@@ -246,7 +249,6 @@ pub enum AudioCommand {
         channel_id: usize,
         instrument: Option<AnyAudioProcessor>,
     },
-
     SetActiveMixerCount(usize),
     ConfigureMixerTrack {
         mixer_id: usize,
@@ -267,7 +269,11 @@ pub enum AudioCommand {
         mixer_id: usize,
         routes: Vec<MixerRouteDto>,
     },
-
+    SetChannelStrip {
+        mixer_id: usize,
+        config: Box<ChannelStripConfig>,
+    },
+    SetModWires(Box<Vec<ModWireDto>>),
     SetArrangement(Box<ArrangementSnapshot>),
 
     NoteOn {
@@ -316,9 +322,9 @@ pub enum AudioCommand {
 pub struct TelemetryAtomics {
     pub is_playing: AtomicBool,
     pub song_mode: AtomicBool,
+    pub inspected_mixer_id: AtomicUsize,
     pub plugins_suspended: AtomicBool,
     pub in_audio_callback: AtomicBool,
-    pub inspected_mixer_id: AtomicUsize,
     pub sample_rate: AtomicU32,
     pub buffer_size: AtomicU32,
     pub latency_ms_bits: AtomicU32,
@@ -336,9 +342,9 @@ impl TelemetryAtomics {
         Self {
             is_playing: AtomicBool::new(false),
             song_mode: AtomicBool::new(true),
+            inspected_mixer_id: AtomicUsize::new(5),
             plugins_suspended: AtomicBool::new(false),
             in_audio_callback: AtomicBool::new(false),
-            inspected_mixer_id: AtomicUsize::new(5),
             sample_rate: AtomicU32::new(48000),
             buffer_size: AtomicU32::new(480),
             latency_ms_bits: AtomicU32::new(10.0_f32.to_bits()),
@@ -439,6 +445,8 @@ pub struct MixerTrackDto {
     #[serde(default)]
     pub routes: Vec<MixerRouteDto>,
     pub fx_chain: Vec<FxDeviceDto>,
+    #[serde(default)]
+    pub strip: ChannelStripConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,6 +459,8 @@ pub struct ProjectSnapshotDto {
     pub audio_clips: Vec<AudioClipDto>,
     pub active_pattern_id: usize,
     pub song_mode: bool,
+    #[serde(default)]
+    pub mod_wires: Vec<ModWireDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]

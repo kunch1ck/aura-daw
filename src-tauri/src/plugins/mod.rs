@@ -21,6 +21,13 @@ impl AnyAudioProcessor {
         }
     }
 
+    pub fn set_param_rt(&mut self, param_id: u32, value: f64) {
+        match self {
+            AnyAudioProcessor::Clap(p) => p.set_param_rt(param_id, value),
+            AnyAudioProcessor::Vst3(p) => p.set_param_rt(param_id, value),
+        }
+    }
+
     pub fn is_bypass(&self) -> bool {
         match self {
             AnyAudioProcessor::Clap(p) => p.bypass,
@@ -134,6 +141,13 @@ impl AnyMainPlugin {
                 sample_rate,
             )?;
             Ok((AnyMainPlugin::Clap(m), AnyAudioProcessor::Clap(Box::new(p))))
+        }
+    }
+
+    pub fn poll_last_touched(&mut self) -> Option<(u32, String, f64)> {
+        match self {
+            AnyMainPlugin::Vst3(m) => m.poll_last_touched(),
+            AnyMainPlugin::Clap(m) => m.poll_last_touched(),
         }
     }
 
