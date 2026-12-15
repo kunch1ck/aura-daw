@@ -44,6 +44,9 @@ export interface AudioClipInfo {
   start_beat: number;
   duration_beats: number;
   color: string;
+  mixer_track?: number;
+  volume?: number;
+  pitch_cents?: number;
   peaks_min: number[];
   peaks_max: number[];
   peaks_rms: number[];
@@ -57,7 +60,13 @@ export interface EqBand {
 }
 
 export type DeviceConfig =
-  | { kind: 'PluginFx'; format: string }
+  | {
+      kind: 'PluginFx';
+      format: string;
+      path?: string;
+      plugin_id?: string;
+      state_b64?: string | null;
+    }
   | { kind: 'VisualEq'; bands: EqBand[] }
   | { kind: 'SpatialReverb'; size: number; mix: number; damp: number };
 
@@ -74,26 +83,39 @@ export interface ChannelInfo {
   color: string;
   source: BuiltinSource;
   sample_path: string | null;
-  instrument_id: number | null;
-  instrument_name: string | null;
   default_note: number;
   mixer_track: number;
   volume: number;
   pan: number;
   mute: boolean;
   solo: boolean;
+  instrument_id: number | null;
+  instrument_name: string | null;
+  instrument_format?: string | null;
+  instrument_path?: string | null;
+  instrument_plugin_id?: string | null;
+  instrument_state_b64?: string | null;
+}
+
+export interface MixerRoute {
+  target_id: number;
+  amount: number;
+  enabled: boolean;
 }
 
 export interface MixerTrackInfo {
   id: number;
   name: string;
   color: string;
+  is_send?: boolean;
   volume: number;
   pan: number;
   mute: boolean;
   solo: boolean;
+  routes?: MixerRoute[];
   fx_chain: FxDevice[];
 }
+
 
 export interface ProjectSnapshot {
   bpm: number;

@@ -1,12 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { subscribeTelemetry } from '../state/telemetryBus';
-import { getPatternAutoLengthBeats, type ChannelInfo, type PatternData, type PianoNote } from '../types/audio';
+import {
+  getPatternAutoLengthBeats,
+  type AudioClipInfo,
+  type ChannelInfo,
+  type PatternData,
+  type PianoNote,
+  type PlaylistClip,
+} from '../types/audio';
 
 interface PianoRollProps {
+  isFocused: boolean;
   channels: ChannelInfo[];
   channel: ChannelInfo | undefined;
   pattern: PatternData | undefined;
+  songMode: boolean;
+  clips: PlaylistClip[];
+  audioClips: AudioClipInfo[];
   onSelectChannel: (channelId: number) => void;
   onUpdateNotes: (patternId: number, channelId: number, notes: PianoNote[]) => void;
 }
@@ -31,6 +42,8 @@ const MAX_KEY = 95;
 const PIANO_W = 54;
 const RULER_H = 22;
 
+let sharedClipboard: PianoNote[] = [];
+
 function isNoteInScale(midi: number, root: number, scaleName: string): boolean {
   if (scaleName === 'Off') return true;
   const intervals = SCALES[scaleName] ?? SCALES.Off;
@@ -47,13 +60,19 @@ function snapToScale(midi: number, root: number, scaleName: string): number {
 }
 
 export function PianoRoll({
+  isFocused,
   channels,
   channel,
   pattern,
+  songMode,
+  clips,
+  audioClips,
   onSelectChannel,
   onUpdateNotes,
 }: PianoRollProps) {
   const [tool, setTool] = useState<'draw' | 'erase'>('draw');
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
+  const [ghostNotes, setGhostNotes] = useState<boolean>(true);
   const [snapDiv, setSnapDiv] = useState<number>(0.25);
   const [scaleLock, setScaleLock] = useState<boolean>(false);
   const [scaleRoot, setScaleRoot] = useState<number>(0);
@@ -61,6 +80,7 @@ export function PianoRoll({
   const [pxPerBeat, setPxPerBeat] = useState<number>(74);
   const [keyHeight, setKeyHeight] = useState<number>(16);
   const [localNotes, setLocalNotes] = useState<PianoNote[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   const gridCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const velCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -74,33 +94,217 @@ export function PianoRoll({
   const nextNoteIdRef = useRef<number>(5000);
   const heldPcKeysRef = useRef<Set<number>>(new Set());
 
+  const localNotesRef = useRef<PianoNote[]>([]);
+  const committedNotesRef = useRef<PianoNote[]>([]);
+  const selectedIdsRef = useRef<Set<number>>(new Set());
+  const historyRef = useRef<Map<string, { undo: PianoNote[][]; redo: PianoNote[][] }>>(new Map());
+
+  const marqueeRef = useRef<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+
+  const erasingRef = useRef<{ active: boolean; changed: boolean }>({
+    active: false,
+    changed: false,
+  });
+
   const dragRef = useRef<{
     kind: 'move' | 'resize' | 'draw';
-    noteId: number;
-    startBeatOffset: number;
+    anchorId: number;
+    anchorStartBeat: number;
+    anchorKey: number;
+    anchorEndBeat: number;
+    grabBeatOffset: number;
     startMouseX: number;
     moved: boolean;
+    originals: Map<number, { start_beat: number; duration: number; key: number }>;
   } | null>(null);
+
+  const panRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const updateLocalNotes = (notes: PianoNote[]) => {
+    localNotesRef.current = notes;
+    setLocalNotes(notes);
+  };
+
+  const updateSelectedIds = (next: Set<number>) => {
+    selectedIdsRef.current = next;
+    setSelectedIds(next);
+  };
 
   useEffect(() => {
     if (!channel || !pattern) return;
     const notes = pattern.channel_notes[channel.id] ?? [];
-    setLocalNotes(notes);
+    committedNotesRef.current = notes;
+    updateLocalNotes(notes);
+    updateSelectedIds(new Set());
     const maxId = notes.reduce((m, n) => Math.max(m, n.id), 5000);
     nextNoteIdRef.current = maxId + 1;
   }, [channel?.id, pattern?.id, pattern?.channel_notes]);
 
+  const getHistoryBucket = () => {
+    const key = `${pattern?.id ?? 0}:${channel?.id ?? 0}`;
+    let bucket = historyRef.current.get(key);
+    if (!bucket) {
+      bucket = { undo: [], redo: [] };
+      historyRef.current.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  const commitNotes = (notes: PianoNote[], recordUndo = true) => {
+    if (!channel || !pattern) return;
+    if (recordUndo) {
+      const bucket = getHistoryBucket();
+      bucket.undo.push(committedNotesRef.current);
+      if (bucket.undo.length > 60) bucket.undo.shift();
+      bucket.redo = [];
+    }
+    committedNotesRef.current = notes;
+    updateLocalNotes(notes);
+    onUpdateNotes(pattern.id, channel.id, notes);
+  };
+
+  const autoLenBeats = getPatternAutoLengthBeats(pattern);
+
+  const songAutoLen = Math.max(
+    4,
+    ...clips.map((c) => Math.ceil((c.start_beat + c.duration_beats - 1e-5) / 4) * 4),
+    ...audioClips.map((c) => Math.ceil((c.start_beat + c.duration_beats - 1e-5) / 4) * 4)
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat || !channel) return;
+      if (!channel || !pattern || !isFocused) return;
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+      if (e.ctrlKey || e.metaKey) {
+        if (e.code === 'KeyA') {
+          e.preventDefault();
+          updateSelectedIds(new Set(localNotesRef.current.map((n) => n.id)));
+          return;
+        }
+        if (e.code === 'KeyZ' && !e.shiftKey) {
+          e.preventDefault();
+          const bucket = getHistoryBucket();
+          const prev = bucket.undo.pop();
+          if (prev) {
+            bucket.redo.push(committedNotesRef.current);
+            updateSelectedIds(new Set());
+            commitNotes(prev, false);
+          }
+          return;
+        }
+        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
+          e.preventDefault();
+          const bucket = getHistoryBucket();
+          const next = bucket.redo.pop();
+          if (next) {
+            bucket.undo.push(committedNotesRef.current);
+            updateSelectedIds(new Set());
+            commitNotes(next, false);
+          }
+          return;
+        }
+        if (e.code === 'KeyC') {
+          e.preventDefault();
+          const sel = selectedIdsRef.current;
+          const src =
+            sel.size > 0
+              ? localNotesRef.current.filter((n) => sel.has(n.id))
+              : localNotesRef.current;
+          if (src.length > 0) {
+            sharedClipboard = src.map((n) => ({ ...n }));
+          }
+          return;
+        }
+        if (e.code === 'KeyV') {
+          e.preventDefault();
+          if (sharedClipboard.length === 0) return;
+          const minStart = Math.min(...sharedClipboard.map((n) => n.start_beat));
+          const maxEnd = Math.max(...sharedClipboard.map((n) => n.start_beat + n.duration));
+          const rawSpan = maxEnd - minStart;
+          const span = rawSpan < 1 ? rawSpan : Math.ceil(rawSpan - 1e-5);
+
+          const collides = sharedClipboard.every((cn) =>
+            localNotesRef.current.some(
+              (en) => en.key === cn.key && Math.abs(en.start_beat - cn.start_beat) < 0.01
+            )
+          );
+          const offset = collides ? span : 0;
+
+          const newIds = new Set<number>();
+          const pasted = sharedClipboard.map((n) => {
+            const id = nextNoteIdRef.current++;
+            newIds.add(id);
+            return { ...n, id, start_beat: n.start_beat + offset };
+          });
+          updateSelectedIds(newIds);
+          commitNotes([...localNotesRef.current, ...pasted]);
+          return;
+        }
+        if (e.code === 'KeyB') {
+          e.preventDefault();
+          const sel = selectedIdsRef.current;
+          const hasSel = sel.size > 0;
+          const src = hasSel
+            ? localNotesRef.current.filter((n) => sel.has(n.id))
+            : localNotesRef.current;
+          if (src.length === 0) return;
+
+          const minStart = Math.min(...src.map((n) => n.start_beat));
+          const maxEnd = Math.max(...src.map((n) => n.start_beat + n.duration));
+          const shift = hasSel
+            ? maxEnd - minStart < 1
+              ? maxEnd - minStart
+              : Math.ceil(maxEnd - minStart - 1e-5)
+            : autoLenBeats;
+
+          const newIds = new Set<number>();
+          const dupes = src.map((n) => {
+            const id = nextNoteIdRef.current++;
+            newIds.add(id);
+            return { ...n, id, start_beat: n.start_beat + shift };
+          });
+          updateSelectedIds(newIds);
+          commitNotes([...localNotesRef.current, ...dupes]);
+          return;
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedIdsRef.current.size > 0) {
+          e.preventDefault();
+          const sel = selectedIdsRef.current;
+          updateSelectedIds(new Set());
+          commitNotes(localNotesRef.current.filter((n) => !sel.has(n.id)));
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        updateSelectedIds(new Set());
+        return;
+      }
+
+      if (e.repeat) return;
       const note = PC_KEYS[e.key.toLowerCase()];
       if (note !== undefined && !heldPcKeysRef.current.has(note)) {
         heldPcKeysRef.current.add(note);
         void invoke('send_note', { channelId: channel.id, key: note, velocity: 0.85, isOn: true });
       }
     };
+
     const onKeyUp = (e: KeyboardEvent) => {
       if (!channel) return;
       const note = PC_KEYS[e.key.toLowerCase()];
@@ -109,13 +313,14 @@ export function PianoRoll({
         void invoke('send_note', { channelId: channel.id, key: note, velocity: 0.0, isOn: false });
       }
     };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [channel?.id]);
+  }, [isFocused, channel?.id, pattern?.id, autoLenBeats]);
 
   useEffect(() => {
     return subscribeTelemetry((t) => {
@@ -123,12 +328,6 @@ export function PianoRoll({
       isPlayingRef.current = t.isPlaying;
     });
   }, []);
-
-  const commitNotes = (notes: PianoNote[]) => {
-    if (!channel || !pattern) return;
-    setLocalNotes(notes);
-    onUpdateNotes(pattern.id, channel.id, notes);
-  };
 
   const audition = (key: number | null) => {
     if (!channel) return;
@@ -145,8 +344,6 @@ export function PianoRoll({
     }
     auditionKeyRef.current = key;
   };
-
-  const autoLenBeats = getPatternAutoLengthBeats(pattern);
 
   useEffect(() => {
     let raf = 0;
@@ -267,6 +464,33 @@ export function PianoRoll({
         ctx.setLineDash([]);
       }
 
+      if (ghostNotes && pattern && channel) {
+        for (const otherCh of channels) {
+          if (otherCh.id === channel.id) continue;
+          const otherNotes = pattern.channel_notes[otherCh.id];
+          if (!otherNotes || otherNotes.length === 0) continue;
+
+          for (const gn of otherNotes) {
+            const gx = PIANO_W + gn.start_beat * pxPerBeat - sx;
+            const gw = Math.max(5, gn.duration * pxPerBeat);
+            const gy = RULER_H + (MAX_KEY - gn.key) * keyHeight - sy + 1;
+            const gh = Math.max(3, keyHeight - 2);
+            if (gx + gw < PIANO_W || gx > cw || gy + gh < RULER_H || gy > ch) continue;
+
+            ctx.globalAlpha = 0.16;
+            ctx.fillStyle = otherCh.color || '#94a3b8';
+            ctx.beginPath();
+            ctx.roundRect(gx, gy, gw, gh, 2);
+            ctx.fill();
+            ctx.globalAlpha = 0.25;
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+          }
+        }
+        ctx.globalAlpha = 1;
+      }
+
       for (const n of localNotes) {
         const nx = PIANO_W + n.start_beat * pxPerBeat - sx;
         const nw = Math.max(6, n.duration * pxPerBeat);
@@ -274,36 +498,68 @@ export function PianoRoll({
         const nh = Math.max(4, keyHeight - 2);
         if (nx + nw < PIANO_W || nx > cw || ny + nh < RULER_H || ny > ch) continue;
 
+        const isSel = selectedIds.has(n.id);
         ctx.globalAlpha = 0.55 + n.velocity * 0.45;
-        ctx.fillStyle = chColor;
+        ctx.fillStyle = isSel ? '#f43f5e' : chColor;
         ctx.beginPath();
         ctx.roundRect(nx, ny, nw, nh, 3);
         ctx.fill();
         ctx.globalAlpha = 1;
 
-        ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-        ctx.lineWidth = 1;
+        ctx.strokeStyle = isSel ? '#ffffff' : 'rgba(255,255,255,0.45)';
+        ctx.lineWidth = isSel ? 1.8 : 1;
         ctx.stroke();
 
         ctx.fillStyle = 'rgba(255,255,255,0.5)';
         ctx.fillRect(nx + nw - 3, ny + 2, 2, nh - 4);
 
         if (nw > 24 && keyHeight >= 13) {
-          ctx.fillStyle = '#081018';
+          ctx.fillStyle = isSel ? '#fff' : '#081018';
           ctx.font = 'bold 9px Inter, sans-serif';
           ctx.fillText(`${NOTE_NAMES[n.key % 12]}${Math.floor(n.key / 12) - 1}`, nx + 4, ny + nh - 3);
         }
       }
 
-      if (isPlayingRef.current || playheadBeatsRef.current > 0) {
-        const px = PIANO_W + (playheadBeatsRef.current % autoLenBeats) * pxPerBeat - sx;
-        if (px >= PIANO_W && px <= cw) {
-          ctx.strokeStyle = '#22d3ee';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(px, RULER_H);
-          ctx.lineTo(px, ch);
-          ctx.stroke();
+      const mq = marqueeRef.current;
+      if (mq) {
+        const mx = Math.min(mq.startX, mq.curX);
+        const my = Math.min(mq.startY, mq.curY);
+        const mw = Math.abs(mq.curX - mq.startX);
+        const mh = Math.abs(mq.curY - mq.startY);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+        ctx.fillRect(mx, my, mw, mh);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.3;
+        ctx.strokeRect(mx, my, mw, mh);
+      }
+
+      if (pattern && (isPlayingRef.current || playheadBeatsRef.current > 0)) {
+        const activeBeats: number[] = [];
+        if (!songMode) {
+          activeBeats.push(((playheadBeatsRef.current % autoLenBeats) + autoLenBeats) % autoLenBeats);
+        } else {
+          const songBeat = ((playheadBeatsRef.current % songAutoLen) + songAutoLen) % songAutoLen;
+          for (const c of clips) {
+            if (
+              c.pattern_id === pattern.id &&
+              songBeat >= c.start_beat &&
+              songBeat < c.start_beat + c.duration_beats
+            ) {
+              activeBeats.push((songBeat - c.start_beat) % autoLenBeats);
+            }
+          }
+        }
+
+        for (const localBeat of activeBeats) {
+          const px = PIANO_W + localBeat * pxPerBeat - sx;
+          if (px >= PIANO_W && px <= cw) {
+            ctx.strokeStyle = '#22d3ee';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(px, RULER_H);
+            ctx.lineTo(px, ch);
+            ctx.stroke();
+          }
         }
       }
       ctx.restore();
@@ -372,8 +628,9 @@ export function PianoRoll({
         if (nx < PIANO_W || nx > cw) continue;
         const barH = n.velocity * (vh - 12);
         const topY = vh - 4 - barH;
+        const isSel = selectedIds.has(n.id);
 
-        vctx.strokeStyle = chColor;
+        vctx.strokeStyle = isSel ? '#f43f5e' : chColor;
         vctx.lineWidth = 2;
         vctx.beginPath();
         vctx.moveTo(nx, vh - 4);
@@ -393,23 +650,131 @@ export function PianoRoll({
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [localNotes, autoLenBeats, pxPerBeat, keyHeight, snapDiv, scaleLock, scaleRoot, scaleName, channel?.color]);
+  }, [
+    localNotes,
+    selectedIds,
+    autoLenBeats,
+    songAutoLen,
+    songMode,
+    clips,
+    pattern,
+    channels,
+    channel?.id,
+    channel?.color,
+    ghostNotes,
+    pxPerBeat,
+    keyHeight,
+    snapDiv,
+    scaleLock,
+    scaleRoot,
+    scaleName,
+  ]);
 
-  const coordsFromMouse = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+  const coordsFromClient = (clientX: number, clientY: number) => {
+    const canvas = gridCanvasRef.current;
+    if (!canvas) return { x: 0, y: 0, beat: 0, key: 60 };
+    const rect = canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
     const beat = Math.max(0, (x - PIANO_W + scrollRef.current.x) / pxPerBeat);
     const rawKey = MAX_KEY - Math.floor((y - RULER_H + scrollRef.current.y) / keyHeight);
     const key = Math.min(MAX_KEY, Math.max(MIN_KEY, rawKey));
     return { x, y, beat, key };
   };
 
-  const snapBeat = (b: number) => Math.max(0, Math.round(b / snapDiv) * snapDiv);
+  const snapBeatVal = (b: number, altKey: boolean) => {
+    if (snapEnabled && !altKey) {
+      return Math.max(0, Math.round(b / snapDiv) * snapDiv);
+    }
+    return Math.max(0, Math.round(b * 100) / 100);
+  };
+
+  const snapFloorBeat = (b: number, altKey: boolean) => {
+    if (snapEnabled && !altKey) {
+      return Math.max(0, Math.floor(b / snapDiv) * snapDiv);
+    }
+    return Math.max(0, Math.round(b * 100) / 100);
+  };
+
+  const snapDurVal = (d: number, altKey: boolean) => {
+    if (snapEnabled && !altKey) {
+      return Math.max(snapDiv, Math.round(d / snapDiv) * snapDiv);
+    }
+    return Math.max(0.02, Math.round(d * 100) / 100);
+  };
+
+  const eraseNoteAt = (beat: number, key: number) => {
+    const hit = [...localNotesRef.current]
+      .reverse()
+      .find((n) => n.key === key && beat >= n.start_beat && beat < n.start_beat + n.duration);
+    if (!hit) return;
+    const next = localNotesRef.current.filter((n) => n.id !== hit.id);
+    updateLocalNotes(next);
+    if (selectedIdsRef.current.has(hit.id)) {
+      const nextSel = new Set(selectedIdsRef.current);
+      nextSel.delete(hit.id);
+      updateSelectedIds(nextSel);
+    }
+    erasingRef.current.changed = true;
+  };
+
+  const finishInteraction = () => {
+    audition(null);
+
+    if (erasingRef.current.active) {
+      const changed = erasingRef.current.changed;
+      erasingRef.current = { active: false, changed: false };
+      if (changed) {
+        commitNotes(localNotesRef.current);
+      }
+    }
+
+    if (marqueeRef.current) {
+      marqueeRef.current = null;
+    }
+
+    if (dragRef.current) {
+      dragRef.current = null;
+      commitNotes(localNotesRef.current);
+    }
+  };
+
+  const attachWindowMouseUp = () => {
+    const onWinUp = () => {
+      window.removeEventListener('mouseup', onWinUp);
+      finishInteraction();
+    };
+    window.addEventListener('mouseup', onWinUp);
+  };
 
   const handleGridMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      panRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: scrollRef.current.x,
+        origY: scrollRef.current.y,
+      };
+      const onWinMove = (ev: MouseEvent) => {
+        const p = panRef.current;
+        if (!p) return;
+        const maxScrollY = Math.max(0, (MAX_KEY - MIN_KEY + 1) * keyHeight - 150);
+        scrollRef.current.x = Math.max(0, p.origX - (ev.clientX - p.startX));
+        scrollRef.current.y = Math.min(maxScrollY, Math.max(0, p.origY - (ev.clientY - p.startY)));
+      };
+      const onWinUp = () => {
+        panRef.current = null;
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', onWinUp);
+      };
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', onWinUp);
+      return;
+    }
+
     if (!channel || !pattern) return;
-    const { x, y, beat, key } = coordsFromMouse(e);
+    const { x, y, beat, key } = coordsFromClient(e.clientX, e.clientY);
 
     if (x < PIANO_W && y > RULER_H) {
       audition(key);
@@ -417,32 +782,74 @@ export function PianoRoll({
     }
     if (x < PIANO_W || y < RULER_H) return;
 
-    const hit = [...localNotes]
+    if (e.button === 2 || tool === 'erase') {
+      erasingRef.current = { active: true, changed: false };
+      eraseNoteAt(beat, key);
+      attachWindowMouseUp();
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    const hit = [...localNotesRef.current]
       .reverse()
       .find((n) => n.key === key && beat >= n.start_beat && beat < n.start_beat + n.duration - 0.002);
 
-    if (e.button === 2 || tool === 'erase') {
-      if (hit) commitNotes(localNotes.filter((n) => n.id !== hit.id));
+    if (e.ctrlKey || e.metaKey) {
+      if (hit) {
+        const nextSel = new Set(selectedIdsRef.current);
+        if (nextSel.has(hit.id)) nextSel.delete(hit.id);
+        else nextSel.add(hit.id);
+        updateSelectedIds(nextSel);
+      } else {
+        marqueeRef.current = { startX: x, startY: y, curX: x, curY: y };
+        updateSelectedIds(new Set());
+        attachWindowMouseUp();
+      }
       return;
     }
 
     if (hit) {
+      let activeSel = selectedIdsRef.current;
+      if (!activeSel.has(hit.id)) {
+        activeSel = new Set([hit.id]);
+        updateSelectedIds(activeSel);
+      }
+
       const noteRightPx = PIANO_W + (hit.start_beat + hit.duration) * pxPerBeat - scrollRef.current.x;
       const isResize = x >= noteRightPx - 7 && x <= noteRightPx + 1;
+
+      const originals = new Map<number, { start_beat: number; duration: number; key: number }>();
+      for (const n of localNotesRef.current) {
+        if (activeSel.has(n.id)) {
+          originals.set(n.id, {
+            start_beat: n.start_beat,
+            duration: n.duration,
+            key: n.key,
+          });
+        }
+      }
+
       dragRef.current = {
         kind: isResize ? 'resize' : 'move',
-        noteId: hit.id,
-        startBeatOffset: beat - hit.start_beat,
+        anchorId: hit.id,
+        anchorStartBeat: hit.start_beat,
+        anchorKey: hit.key,
+        anchorEndBeat: hit.start_beat + hit.duration,
+        grabBeatOffset: beat - hit.start_beat,
         startMouseX: x,
         moved: false,
+        originals,
       };
       if (!isResize) audition(hit.key);
+      attachWindowMouseUp();
       return;
     }
 
+    updateSelectedIds(new Set());
     const targetKey = scaleLock ? snapToScale(key, scaleRoot, scaleName) : key;
-    const start = Math.floor(beat / snapDiv) * snapDiv;
-    const dur = Math.max(snapDiv, lastDurationRef.current);
+    const start = snapFloorBeat(beat, e.altKey);
+    const dur = snapEnabled && !e.altKey ? Math.max(snapDiv, lastDurationRef.current) : Math.max(0.25, lastDurationRef.current);
     const newId = nextNoteIdRef.current++;
     const created: PianoNote = {
       id: newId,
@@ -451,24 +858,64 @@ export function PianoRoll({
       key: targetKey,
       velocity: 0.85,
     };
-    setLocalNotes([...localNotes, created]);
+    const nextNotes = [...localNotesRef.current, created];
+    updateLocalNotes(nextNotes);
     audition(targetKey);
+
+    const originals = new Map<number, { start_beat: number; duration: number; key: number }>();
+    originals.set(newId, { start_beat: start, duration: dur, key: targetKey });
 
     dragRef.current = {
       kind: 'draw',
-      noteId: newId,
-      startBeatOffset: 0,
+      anchorId: newId,
+      anchorStartBeat: start,
+      anchorKey: targetKey,
+      anchorEndBeat: start + dur,
+      grabBeatOffset: 0,
       startMouseX: x,
       moved: false,
+      originals,
     };
+    attachWindowMouseUp();
   };
 
   const handleGridMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const { x, y, beat, key } = coordsFromMouse(e);
-    if (auditionKeyRef.current !== null && !dragRef.current && x < PIANO_W && y > RULER_H) {
+    const { x, y, beat, key } = coordsFromClient(e.clientX, e.clientY);
+
+    if (auditionKeyRef.current !== null && !dragRef.current && !erasingRef.current.active && x < PIANO_W && y > RULER_H) {
       audition(key);
       return;
     }
+
+    if (erasingRef.current.active) {
+      eraseNoteAt(beat, key);
+      return;
+    }
+
+    if (marqueeRef.current) {
+      marqueeRef.current.curX = x;
+      marqueeRef.current.curY = y;
+      const sx = scrollRef.current.x;
+      const sy = scrollRef.current.y;
+      const minX = Math.min(marqueeRef.current.startX, x);
+      const maxX = Math.max(marqueeRef.current.startX, x);
+      const minY = Math.min(marqueeRef.current.startY, y);
+      const maxY = Math.max(marqueeRef.current.startY, y);
+
+      const nextSel = new Set<number>();
+      for (const n of localNotesRef.current) {
+        const nx1 = PIANO_W + n.start_beat * pxPerBeat - sx;
+        const nx2 = nx1 + Math.max(6, n.duration * pxPerBeat);
+        const ny1 = RULER_H + (MAX_KEY - n.key) * keyHeight - sy + 1;
+        const ny2 = ny1 + Math.max(4, keyHeight - 2);
+        if (nx2 >= minX && nx1 <= maxX && ny2 >= minY && ny1 <= maxY) {
+          nextSel.add(n.id);
+        }
+      }
+      updateSelectedIds(nextSel);
+      return;
+    }
+
     const drag = dragRef.current;
     if (!drag) return;
 
@@ -476,35 +923,67 @@ export function PianoRoll({
       drag.moved = true;
     }
 
-    setLocalNotes((prev) =>
-      prev.map((n) => {
-        if (n.id !== drag.noteId) return n;
-        if (drag.kind === 'move') {
-          const nextStart = Math.max(0, snapBeat(beat - drag.startBeatOffset));
-          const nextKey = scaleLock ? snapToScale(key, scaleRoot, scaleName) : key;
-          if (nextKey !== n.key) audition(nextKey);
-          return { ...n, start_beat: nextStart, key: nextKey };
-        }
-        if (drag.kind === 'resize' || (drag.kind === 'draw' && drag.moved)) {
-          const endBeat = Math.max(n.start_beat + snapDiv, snapBeat(beat));
-          const dur = Math.max(snapDiv, endBeat - n.start_beat);
-          lastDurationRef.current = dur;
-          return { ...n, duration: dur };
-        }
-        return n;
-      })
-    );
-  };
+    if (drag.kind === 'move') {
+      const targetStart = snapBeatVal(beat - drag.grabBeatOffset, e.altKey);
+      const rawDeltaBeat = targetStart - drag.anchorStartBeat;
+      const targetKey = scaleLock ? snapToScale(key, scaleRoot, scaleName) : key;
+      const rawDeltaKey = targetKey - drag.anchorKey;
 
-  const handleGridMouseUp = () => {
-    audition(null);
-    if (dragRef.current) {
-      dragRef.current = null;
-      commitNotes(localNotes);
+      let minStart = Infinity;
+      let minK = Infinity;
+      let maxK = -Infinity;
+      for (const orig of drag.originals.values()) {
+        if (orig.start_beat < minStart) minStart = orig.start_beat;
+        if (orig.key < minK) minK = orig.key;
+        if (orig.key > maxK) maxK = orig.key;
+      }
+      const deltaBeat = Math.max(-minStart, rawDeltaBeat);
+      const deltaKey = Math.max(MIN_KEY - minK, Math.min(MAX_KEY - maxK, rawDeltaKey));
+
+      const anchorCur = localNotesRef.current.find((n) => n.id === drag.anchorId);
+      if (anchorCur && drag.anchorKey + deltaKey !== anchorCur.key) {
+        audition(drag.anchorKey + deltaKey);
+      }
+
+      const next = localNotesRef.current.map((n) => {
+        const orig = drag.originals.get(n.id);
+        if (!orig) return n;
+        const nextK = scaleLock
+          ? snapToScale(orig.key + deltaKey, scaleRoot, scaleName)
+          : orig.key + deltaKey;
+        return {
+          ...n,
+          start_beat: Math.max(0, Math.round((orig.start_beat + deltaBeat) * 1000) / 1000),
+          key: Math.min(MAX_KEY, Math.max(MIN_KEY, nextK)),
+        };
+      });
+      updateLocalNotes(next);
+      return;
+    }
+
+    if (drag.kind === 'resize' || (drag.kind === 'draw' && drag.moved)) {
+      const targetEnd = snapBeatVal(beat, e.altKey);
+      const anchorOrig = drag.originals.get(drag.anchorId);
+      if (!anchorOrig) return;
+
+      const newAnchorDur = snapDurVal(targetEnd - anchorOrig.start_beat, e.altKey);
+      const deltaDur = newAnchorDur - anchorOrig.duration;
+      lastDurationRef.current = newAnchorDur;
+
+      const next = localNotesRef.current.map((n) => {
+        const orig = drag.originals.get(n.id);
+        if (!orig) return n;
+        const minD = snapEnabled && !e.altKey ? snapDiv : 0.02;
+        return {
+          ...n,
+          duration: Math.max(minD, Math.round((orig.duration + deltaDur) * 1000) / 1000),
+        };
+      });
+      updateLocalNotes(next);
     }
   };
 
-const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const canvas = gridCanvasRef.current;
     if (e.ctrlKey && canvas) {
       const rect = canvas.getBoundingClientRect();
@@ -550,7 +1029,7 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
 
     let best: PianoNote | null = null;
     let bestDist = 0.35;
-    for (const n of localNotes) {
+    for (const n of localNotesRef.current) {
       const d = Math.abs(n.start_beat - beat);
       if (d < bestDist) {
         bestDist = d;
@@ -559,8 +1038,8 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     }
     if (!best) return;
     const targetId = best.id;
-    const next = localNotes.map((n) => (n.id === targetId ? { ...n, velocity: vel } : n));
-    setLocalNotes(next);
+    const next = localNotesRef.current.map((n) => (n.id === targetId ? { ...n, velocity: vel } : n));
+    updateLocalNotes(next);
     if (isDown) commitNotes(next);
   };
 
@@ -574,7 +1053,6 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
         <div className="pr-group">
           <span className="track-dot" style={{ background: channel.color }} />
 
-          {/* Выпадающее меню инструментов из Pattern Matrix с показом, где прописаны ноты */}
           <select
             className="pr-channel-select"
             value={channel.id}
@@ -600,6 +1078,14 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
             </button>
           </div>
 
+          <button
+            className={`pr-lock-btn ${snapEnabled ? 'active' : ''}`}
+            onClick={() => setSnapEnabled((v) => !v)}
+            title="Магнит к сетке (или держи Alt при движении)"
+          >
+            🧲 {snapEnabled ? 'Snap' : 'Free'}
+          </button>
+
           <select
             className="pr-select"
             value={snapDiv}
@@ -611,9 +1097,21 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
             <option value={0.125}>1/32</option>
           </select>
 
+          <button
+            className={`pr-lock-btn ${ghostNotes ? 'active' : ''}`}
+            onClick={() => setGhostNotes((v) => !v)}
+            title="Теневые ноты остальных инструментов в этом паттерне"
+          >
+            👻 Ghost
+          </button>
+
           <span className="auto-bars-pill">
             Auto: {autoLenBeats / 4} bar{autoLenBeats > 4 ? 's' : ''}
           </span>
+
+          {selectedIds.size > 0 && (
+            <span className="pr-sel-badge">{selectedIds.size} sel</span>
+          )}
         </div>
 
         <div className="pr-group">
@@ -621,7 +1119,7 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
             className={`pr-lock-btn ${scaleLock ? 'active' : ''}`}
             onClick={() => setScaleLock((v) => !v)}
           >
-            🔒 Scale Lock
+            🔒 Scale
           </button>
           <select
             className="pr-select"
@@ -643,7 +1141,15 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
           </select>
           <button className="pr-mini-btn" onClick={() => setKeyHeight((v) => Math.max(10, v - 2))}>↕-</button>
           <button className="pr-mini-btn" onClick={() => setKeyHeight((v) => Math.min(28, v + 2))}>↕+</button>
-          <button className="pr-mini-btn danger" onClick={() => commitNotes([])}>Clear</button>
+          <button
+            className="pr-mini-btn danger"
+            onClick={() => {
+              updateSelectedIds(new Set());
+              commitNotes([]);
+            }}
+          >
+            Clear
+          </button>
         </div>
       </div>
 
@@ -651,10 +1157,12 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
         <canvas
           ref={gridCanvasRef}
           onContextMenu={(e) => e.preventDefault()}
+          onAuxClick={(e) => {
+            if (e.button === 1) e.preventDefault();
+          }}
           onMouseDown={handleGridMouseDown}
           onMouseMove={handleGridMouseMove}
-          onMouseUp={handleGridMouseUp}
-          onMouseLeave={handleGridMouseUp}
+          onMouseUp={finishInteraction}
         />
       </div>
 
@@ -663,7 +1171,7 @@ const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
           ref={velCanvasRef}
           onMouseDown={(e) => handleVelMouseDownOrMove(e, true)}
           onMouseMove={(e) => handleVelMouseDownOrMove(e, false)}
-          onMouseUp={() => commitNotes(localNotes)}
+          onMouseUp={() => commitNotes(localNotesRef.current)}
         />
       </div>
     </div>

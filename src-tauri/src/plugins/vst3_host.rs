@@ -63,6 +63,9 @@ unsafe extern "C" {
         is_playing: bool,
         beat_pos: f64,
     );
+
+    fn aura_vst3_set_sample_rate(handle: *mut AuraVst3Handle, sample_rate: f64) -> bool;
+
     fn aura_vst3_open_gui(
         handle: *mut AuraVst3Handle,
         hwnd: *mut c_void,
@@ -74,6 +77,9 @@ unsafe extern "C" {
     ) -> bool;
     fn aura_vst3_resize_gui(handle: *mut AuraVst3Handle, width: u32, height: u32);
     fn aura_vst3_destroy(handle: *mut AuraVst3Handle);
+    fn aura_vst3_get_state(handle: *mut AuraVst3Handle, out_len: *mut i32) -> *mut u8;
+    fn aura_vst3_set_state(handle: *mut AuraVst3Handle, data: *const u8, len: i32) -> bool;
+    fn aura_vst3_free_buf(ptr: *mut u8);
 }
 
 struct ScanCtx {
@@ -116,7 +122,7 @@ unsafe extern "C" fn on_scan_class(
     }
 }
 
-pub fn scan_vst3_plugins() -> Vec<DiscoveredPlugin> {
+pub fn collect_vst3_targets() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\VST3")];
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local_app).join(r"Programs\Common\VST3"));
@@ -124,32 +130,41 @@ pub fn scan_vst3_plugins() -> Vec<DiscoveredPlugin> {
 
     let mut targets = Vec::new();
     for dir in dirs {
-        collect_vst3_targets(&dir, &mut targets);
+        collect_vst3_targets_in(&dir, &mut targets);
     }
+    targets
+}
 
+pub fn inspect_vst3_file(path: &Path) -> Vec<DiscoveredPlugin> {
+    let path_str = path.to_string_lossy().into_owned();
+    let Ok(c_path) = CString::new(path_str.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut ctx = ScanCtx {
+        path: path_str,
+        items: Vec::new(),
+    };
+    unsafe {
+        aura_vst3_inspect_file(
+            c_path.as_ptr(),
+            on_scan_class,
+            &mut ctx as *mut ScanCtx as *mut c_void,
+        );
+    }
+    ctx.items
+}
+
+#[allow(dead_code)]
+pub fn scan_vst3_plugins() -> Vec<DiscoveredPlugin> {
+    let targets = collect_vst3_targets();
     let mut found = Vec::new();
     for path in targets {
-        let path_str = path.to_string_lossy().into_owned();
-        let Ok(c_path) = CString::new(path_str.as_bytes()) else {
-            continue;
-        };
-        let mut ctx = ScanCtx {
-            path: path_str,
-            items: Vec::new(),
-        };
-        unsafe {
-            aura_vst3_inspect_file(
-                c_path.as_ptr(),
-                on_scan_class,
-                &mut ctx as *mut ScanCtx as *mut c_void,
-            );
-        }
-        found.append(&mut ctx.items);
+        found.append(&mut inspect_vst3_file(&path));
     }
     found
 }
 
-fn collect_vst3_targets(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_vst3_targets_in(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -159,11 +174,12 @@ fn collect_vst3_targets(dir: &Path, out: &mut Vec<PathBuf>) {
             // На Windows .vst3 часто является папкой-бандлом (Vital.vst3/Contents/...) — внутрь не заходим!
             out.push(p);
         } else if p.is_dir() {
-            collect_vst3_targets(&p, out);
+            collect_vst3_targets_in(&p, out);
         }
     }
 }
 
+#[allow(dead_code)]
 pub struct Vst3AudioProcessor {
     pub instance_id: u64,
     pub is_instrument: bool,
@@ -325,19 +341,24 @@ impl Vst3MainPlugin {
         Ok((main_plugin, proc_handle))
     }
 
+    pub fn set_sample_rate(&self, sample_rate: u32) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        unsafe { aura_vst3_set_sample_rate(self.handle, sample_rate as f64) }
+    }
+
     pub fn open_gui(&mut self) -> Result<(), String> {
         if self.gui_created && !self.gui_box.hwnd.is_null() {
             show_plugin_window(self.gui_box.hwnd);
             return Ok(());
         }
 
-        let cb_data = Box::new(WindowCallbackData {
-            ctx: &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
-            on_resize: on_win32_resize_vst3,
-            internal_resize: false,
-        });
+        let cb_data = Box::new(WindowCallbackData::new(
+            &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
+            on_win32_resize_vst3,
+        ));
 
-        // Создаём окно, прикрепляем IPlugView и подгоняем под точный размер плагина
         let (hwnd, cb_box) = create_plugin_window(&self.name, 800, 520, true, cb_data);
         self.gui_box.hwnd = hwnd;
         self.win_cb_box = Some(cb_box);
@@ -370,6 +391,29 @@ impl Vst3MainPlugin {
         show_plugin_window(hwnd);
         self.gui_created = true;
         Ok(())
+    }
+
+    pub fn get_state(&self) -> Option<Vec<u8>> {
+        if self.handle.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut len: i32 = 0;
+            let ptr = aura_vst3_get_state(self.handle, &mut len);
+            if ptr.is_null() || len <= 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+            aura_vst3_free_buf(ptr);
+            Some(bytes)
+        }
+    }
+
+    pub fn set_state(&self, data: &[u8]) -> bool {
+        if self.handle.is_null() || data.is_empty() {
+            return false;
+        }
+        unsafe { aura_vst3_set_state(self.handle, data.as_ptr(), data.len() as i32) }
     }
 
     pub fn shutdown_on_main_thread(mut self) {

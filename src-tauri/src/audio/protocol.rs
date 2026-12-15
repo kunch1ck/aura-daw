@@ -7,7 +7,7 @@ use super::decoder::DecodedAudio;
 use crate::plugins::AnyAudioProcessor;
 
 pub const MAX_CHANNELS: usize = 32;
-pub const MAX_MIXER_TRACKS: usize = 17; // 0 = Master, 1..=16 = Insert 1..16
+pub const MAX_MIXER_TRACKS: usize = 48; // 0 = Master, 1.. = Inserts & Sends
 pub const MAX_STEPS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,10 @@ pub struct PlaylistClip {
     pub duration_beats: f64,
 }
 
+fn default_audio_vol() -> f32 {
+    0.85
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioClipDto {
     pub id: u64,
@@ -75,6 +79,12 @@ pub struct AudioClipDto {
     pub start_beat: f64,
     pub duration_beats: f64,
     pub color: String,
+    #[serde(default)]
+    pub mixer_track: usize,
+    #[serde(default = "default_audio_vol")]
+    pub volume: f32,
+    #[serde(default)]
+    pub pitch_cents: f32,
     pub peaks_min: Vec<f32>,
     pub peaks_max: Vec<f32>,
     pub peaks_rms: Vec<f32>,
@@ -85,6 +95,9 @@ pub struct RtAudioClip {
     pub lane: usize,
     pub start_beat: f64,
     pub duration_beats: f64,
+    pub mixer_track: usize,
+    pub volume: f32,
+    pub pitch_cents: f32,
     pub audio: Arc<DecodedAudio>,
 }
 
@@ -123,6 +136,7 @@ pub struct EqBandDto {
     pub enabled: bool,
 }
 
+#[allow(dead_code)]
 pub fn default_eq_bands() -> [EqBandDto; 4] {
     [
         EqBandDto { freq: 90.0, gain_db: 0.0, q: 0.85, enabled: true },
@@ -135,7 +149,15 @@ pub fn default_eq_bands() -> [EqBandDto; 4] {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum DeviceConfigDto {
-    PluginFx { format: String },
+    PluginFx {
+        format: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        plugin_id: String,
+        #[serde(default)]
+        state_b64: Option<String>,
+    },
     VisualEq { bands: [EqBandDto; 4] },
     SpatialReverb { size: f32, mix: f32, damp: f32 },
 }
@@ -170,7 +192,21 @@ impl TrackDevice {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MixerRouteDto {
+    pub target_id: usize,
+    pub amount: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[allow(dead_code)]
 pub enum AudioCommand {
+    ResetEngine,
     SetPlaying(bool),
     SetSongMode(bool),
     SetActivePattern(usize),
@@ -186,6 +222,9 @@ pub enum AudioCommand {
         channel_id: usize,
         source: BuiltinSource,
         mixer_track: usize,
+    },
+    RemoveChannel {
+        channel_id: usize,
     },
     SetChannelMix {
         channel_id: usize,
@@ -207,6 +246,16 @@ pub enum AudioCommand {
         channel_id: usize,
         instrument: Option<AnyAudioProcessor>,
     },
+
+    SetActiveMixerCount(usize),
+    ConfigureMixerTrack {
+        mixer_id: usize,
+        is_send: bool,
+        routes: Vec<MixerRouteDto>,
+    },
+    RemoveMixerTrack {
+        mixer_id: usize,
+    },
     SetMixerTrackMix {
         mixer_id: usize,
         volume: f32,
@@ -214,6 +263,11 @@ pub enum AudioCommand {
         mute: bool,
         solo: bool,
     },
+    SetMixerRoutes {
+        mixer_id: usize,
+        routes: Vec<MixerRouteDto>,
+    },
+
     SetArrangement(Box<ArrangementSnapshot>),
 
     NoteOn {
@@ -229,6 +283,16 @@ pub enum AudioCommand {
     InsertFx {
         mixer_id: usize,
         device: TrackDevice,
+    },
+    ReplaceFx {
+        mixer_id: usize,
+        index: usize,
+        device: TrackDevice,
+    },
+    MoveFx {
+        mixer_id: usize,
+        from_idx: usize,
+        to_idx: usize,
     },
     RemoveFx {
         instance_id: u64,
@@ -252,6 +316,8 @@ pub enum AudioCommand {
 pub struct TelemetryAtomics {
     pub is_playing: AtomicBool,
     pub song_mode: AtomicBool,
+    pub plugins_suspended: AtomicBool,
+    pub in_audio_callback: AtomicBool,
     pub inspected_mixer_id: AtomicUsize,
     pub sample_rate: AtomicU32,
     pub buffer_size: AtomicU32,
@@ -270,6 +336,8 @@ impl TelemetryAtomics {
         Self {
             is_playing: AtomicBool::new(false),
             song_mode: AtomicBool::new(true),
+            plugins_suspended: AtomicBool::new(false),
+            in_audio_callback: AtomicBool::new(false),
             inspected_mixer_id: AtomicUsize::new(5),
             sample_rate: AtomicU32::new(48000),
             buffer_size: AtomicU32::new(480),
@@ -341,6 +409,14 @@ pub struct ChannelDto {
     pub sample_path: Option<String>,
     pub instrument_id: Option<u64>,
     pub instrument_name: Option<String>,
+    #[serde(default)]
+    pub instrument_format: Option<String>,
+    #[serde(default)]
+    pub instrument_path: Option<String>,
+    #[serde(default)]
+    pub instrument_plugin_id: Option<String>,
+    #[serde(default)]
+    pub instrument_state_b64: Option<String>,
     pub default_note: u8,
     pub mixer_track: usize,
     pub volume: f32,
@@ -354,10 +430,14 @@ pub struct MixerTrackDto {
     pub id: usize,
     pub name: String,
     pub color: String,
+    #[serde(default)]
+    pub is_send: bool,
     pub volume: f32,
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    #[serde(default)]
+    pub routes: Vec<MixerRouteDto>,
     pub fx_chain: Vec<FxDeviceDto>,
 }
 

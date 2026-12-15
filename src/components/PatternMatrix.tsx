@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { subscribeTelemetry } from '../state/telemetryBus';
 import {
   getPatternAutoLengthBeats,
+  MixerTrackInfo,
   type BuiltinSource,
   type ChannelInfo,
   type DragPayload,
@@ -9,17 +10,20 @@ import {
   type PianoNote,
 } from '../types/audio';
 
+
 interface PatternMatrixProps {
   channels: ChannelInfo[];
   pattern: PatternData | undefined;
   selectedChannelId: number;
   activeDrag: DragPayload | null;
+  mixerTracks: MixerTrackInfo[];
   onSelectChannel: (ch: ChannelInfo) => void;
   onOpenChannelPlugin: (instanceId: number) => void;
   onOpenPianoRoll: (channelId: number) => void;
   onUpdateChannelNotes: (patternId: number, channelId: number, notes: PianoNote[]) => void;
   onUpdateChannelMix: (ch: ChannelInfo, patch: Partial<ChannelInfo>) => void;
   onAddChannel: (name: string, source: BuiltinSource) => void;
+  onDeleteChannel: (channelId: number) => void;
   onDropSampleToChannel: (path: string, channelId: number | null) => void;
   onDropPluginToChannel: (
     channelId: number | null,
@@ -88,12 +92,14 @@ export function PatternMatrix({
   pattern,
   selectedChannelId,
   activeDrag,
+  mixerTracks,
   onSelectChannel,
   onOpenChannelPlugin,
   onOpenPianoRoll,
   onUpdateChannelNotes,
   onUpdateChannelMix,
   onAddChannel,
+  onDeleteChannel,
   onDropSampleToChannel,
   onDropPluginToChannel,
 }: PatternMatrixProps) {
@@ -201,8 +207,8 @@ export function PatternMatrix({
               onClick={() => onSelectChannel(ch)}
               onMouseEnter={() => canAcceptDrop && setHoverRowId(ch.id)}
               onMouseLeave={() => setHoverRowId((v) => (v === ch.id ? null : v))}
-              onMouseUp={() => {
-                if (!canAcceptDrop || !activeDrag) return;
+              onMouseUp={(e) => {
+                if (e.button !== 0 || !canAcceptDrop || !activeDrag) return;
                 setHoverRowId(null);
                 if (activeDrag.kind === 'audio') {
                   onDropSampleToChannel(activeDrag.path, ch.id);
@@ -221,10 +227,9 @@ export function PatternMatrix({
                   onChange={(e) => onUpdateChannelMix(ch, { mixer_track: Number(e.target.value) })}
                   title="Направить в канал Микшера"
                 >
-                  <option value={0}>M</option>
-                  {Array.from({ length: 16 }, (_, i) => (
-                    <option key={i + 1} value={i + 1}>
-                      {i + 1}
+                  {mixerTracks.map((mt) => (
+                    <option key={mt.id} value={mt.id}>
+                      {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
                     </option>
                   ))}
                 </select>
@@ -290,6 +295,19 @@ export function PatternMatrix({
                   onClick={(e) => e.stopPropagation()}
                   onChange={(e) => onUpdateChannelMix(ch, { volume: Number(e.target.value) })}
                 />
+
+                {channels.length > 1 && (
+                  <button
+                    className="ch-del-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteChannel(ch.id);
+                    }}
+                    title="Удалить канал"
+                  >
+                    ✕
+                  </button>
+                )}
               </div>
 
               {showSteps ? (
@@ -350,8 +368,8 @@ export function PatternMatrix({
             className={`matrix-new-drop ${hoverRowId === 'new' ? 'drop-highlight' : ''}`}
             onMouseEnter={() => setHoverRowId('new')}
             onMouseLeave={() => setHoverRowId(null)}
-            onMouseUp={() => {
-              if (!activeDrag) return;
+            onMouseUp={(e) => {
+              if (e.button !== 0 || !activeDrag) return;
               setHoverRowId(null);
               if (activeDrag.kind === 'audio') {
                 onDropSampleToChannel(activeDrag.path, null);

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::ThreadId;
 
 use libloading::Library;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::clap_ffi::*;
 use super::win32_window::{
@@ -15,7 +15,7 @@ use super::win32_window::{
 
 const MAX_FRAMES: usize = 4096;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredPlugin {
     pub path: String,
     pub id: String,
@@ -32,9 +32,7 @@ fn cstr_to_string(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-
-/// Сканирует стандартные папки CLAP на Windows.
-pub fn scan_clap_plugins() -> Vec<DiscoveredPlugin> {
+pub fn collect_clap_targets() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from(r"C:\Program Files\Common Files\CLAP")];
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local_app).join(r"Programs\Common\CLAP"));
@@ -44,6 +42,13 @@ pub fn scan_clap_plugins() -> Vec<DiscoveredPlugin> {
     for dir in dirs {
         collect_clap_files(&dir, &mut files);
     }
+    files
+}
+
+/// Сканирует стандартные папки CLAP на Windows.
+#[allow(dead_code)]
+pub fn scan_clap_plugins() -> Vec<DiscoveredPlugin> {
+    let files = collect_clap_targets();
 
     let mut found = Vec::new();
     for path in files {
@@ -69,7 +74,7 @@ fn collect_clap_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn inspect_clap_file(path: &Path) -> Result<Vec<DiscoveredPlugin>, String> {
+pub fn inspect_clap_file(path: &Path) -> Result<Vec<DiscoveredPlugin>, String> {
     unsafe {
         let lib = Library::new(path).map_err(|e| format!("Load error: {e}"))?;
         let entry_sym: libloading::Symbol<*const ClapPluginEntry> =
@@ -140,7 +145,6 @@ fn inspect_clap_file(path: &Path) -> Result<Vec<DiscoveredPlugin>, String> {
                             format: "CLAP".into(),
                         });
                     }
-
                 }
             }
         }
@@ -163,6 +167,7 @@ pub struct ClapHostBox {
     pub main_thread_id: ThreadId,
     pub audio_thread_os_id: AtomicU32,
     pub pending_callback: AtomicBool,
+    pub needs_restart: AtomicBool,
     pub plugin: *const ClapPlugin,
     pub hwnd: Hwnd,
     pub resizable: bool,
@@ -284,10 +289,8 @@ unsafe extern "C" fn thread_is_audio(host: *const ClapHost) -> bool {
 }
 
 unsafe extern "C" fn host_log(_host: *const ClapHost, _severity: i32, msg: *const c_char) {
-    unsafe {
-        if !msg.is_null() {
-            eprintln!("[CLAP Plugin Log] {}", cstr_to_string(msg));
-        }
+    if !msg.is_null() {
+        eprintln!("[CLAP Plugin Log] {}", cstr_to_string(msg));
     }
 }
 
@@ -311,6 +314,7 @@ unsafe fn on_win32_resize(ctx: *mut c_void, width: u32, height: u32) {
 }
 
 /// Часть плагина для RT-аудиопотока (никаких аллокаций и мьютексов!).
+#[allow(dead_code)]
 pub struct ClapAudioProcessor {
     pub instance_id: u64,
     pub name: String,
@@ -320,6 +324,7 @@ pub struct ClapAudioProcessor {
     pub has_audio_out: bool,
     plugin: *const ClapPlugin,
     audio_thread_os_id: *const AtomicU32,
+    needs_restart: *const AtomicBool,
     is_processing: bool,
     pub in_l: Vec<f32>,
     pub in_r: Vec<f32>,
@@ -380,6 +385,9 @@ impl ClapAudioProcessor {
     ) {
         let frames = frames.min(MAX_FRAMES);
         unsafe {
+            if (*self.needs_restart).swap(false, Ordering::AcqRel) {
+                self.is_processing = false;
+            }
             (*self.audio_thread_os_id).store(GetCurrentThreadId(), Ordering::Relaxed);
 
             if !self.is_processing {
@@ -494,10 +502,60 @@ impl ClapAudioProcessor {
     }
 }
 
-/// Основная часть плагина, живущая строго на Main Thread (GUI + жизненный цикл DLL).
 unsafe extern "C" fn params_rescan(_host: *const ClapHost, _flags: u32) {}
 unsafe extern "C" fn params_clear(_host: *const ClapHost, _param_id: u32, _flags: u32) {}
 unsafe extern "C" fn params_request_flush(_host: *const ClapHost) {}
+
+unsafe extern "C" fn clap_ostream_write(
+    stream: *const ClapOStream,
+    buffer: *const c_void,
+    size: u64,
+) -> i64 {
+    if stream.is_null() || buffer.is_null() {
+        return -1;
+    }
+    if size == 0 {
+        return 0;
+    }
+    unsafe {
+        let vec = &mut *((*stream).ctx as *mut Vec<u8>);
+        let slice = std::slice::from_raw_parts(buffer as *const u8, size as usize);
+        vec.extend_from_slice(slice);
+        size as i64
+    }
+}
+
+struct ClapIStreamCtx<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+unsafe extern "C" fn clap_istream_read(
+    stream: *const ClapIStream,
+    buffer: *mut c_void,
+    size: u64,
+) -> i64 {
+    if stream.is_null() || buffer.is_null() {
+        return -1;
+    }
+    if size == 0 {
+        return 0;
+    }
+    unsafe {
+        let ctx = &mut *((*stream).ctx as *mut ClapIStreamCtx<'_>);
+        let avail = ctx.data.len().saturating_sub(ctx.pos);
+        if avail == 0 {
+            return 0;
+        }
+        let to_read = avail.min(size as usize);
+        std::ptr::copy_nonoverlapping(ctx.data.as_ptr().add(ctx.pos), buffer as *mut u8, to_read);
+        ctx.pos += to_read;
+        to_read as i64
+    }
+}
+
+/// Основная часть плагина, живущая строго на Main Thread (GUI + жизненный цикл DLL).
+#[allow(dead_code)]
 pub struct MainThreadPlugin {
     pub instance_id: u64,
     pub name: String,
@@ -577,6 +635,7 @@ impl MainThreadPlugin {
                 main_thread_id: std::thread::current().id(),
                 audio_thread_os_id: AtomicU32::new(0),
                 pending_callback: AtomicBool::new(false),
+                needs_restart: AtomicBool::new(false),
                 plugin: ptr::null(),
                 hwnd: ptr::null_mut(),
                 resizable: false,
@@ -644,6 +703,7 @@ impl MainThreadPlugin {
                 has_audio_out,
                 plugin,
                 audio_thread_os_id: &host_box.audio_thread_os_id as *const AtomicU32,
+                needs_restart: &host_box.needs_restart as *const AtomicBool,
                 is_processing: false,
                 in_l: vec![0.0; MAX_FRAMES],
                 in_r: vec![0.0; MAX_FRAMES],
@@ -712,11 +772,10 @@ impl MainThreadPlugin {
                     .unwrap_or(false);
                 self.host_box.resizable = resizable;
 
-                let cb_data = Box::new(WindowCallbackData {
-                    ctx: &mut *self.host_box as *mut ClapHostBox as *mut c_void,
-                    on_resize: on_win32_resize,
-                    internal_resize: false,
-                });
+                let cb_data = Box::new(WindowCallbackData::new(
+                    &mut *self.host_box as *mut ClapHostBox as *mut c_void,
+                    on_win32_resize,
+                ));
 
                 let (hwnd, cb_box) =
                     create_plugin_window(&self.name, w, h, resizable, cb_data);
@@ -758,6 +817,73 @@ impl MainThreadPlugin {
             }
 
             Err("Win32 GUI API not supported by plugin".into())
+        }
+    }
+
+    pub fn get_state(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let state_id = CString::new("clap.state").unwrap();
+            let ext = (*self.plugin)
+                .get_extension
+                .map(|f| f(self.plugin, state_id.as_ptr()) as *const ClapPluginState)
+                .unwrap_or(ptr::null());
+            if ext.is_null() {
+                return None;
+            }
+            let save_fn = (*ext).save?;
+            let mut buf = Vec::new();
+            let stream = ClapOStream {
+                ctx: &mut buf as *mut Vec<u8> as *mut c_void,
+                write: Some(clap_ostream_write),
+            };
+            if save_fn(self.plugin, &stream) && !buf.is_empty() {
+                Some(buf)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn set_state(&self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        unsafe {
+            let state_id = CString::new("clap.state").unwrap();
+            let ext = (*self.plugin)
+                .get_extension
+                .map(|f| f(self.plugin, state_id.as_ptr()) as *const ClapPluginState)
+                .unwrap_or(ptr::null());
+            if ext.is_null() {
+                return false;
+            }
+            let Some(load_fn) = (*ext).load else {
+                return false;
+            };
+            let mut ctx = ClapIStreamCtx { data, pos: 0 };
+            let stream = ClapIStream {
+                ctx: &mut ctx as *mut ClapIStreamCtx<'_> as *mut c_void,
+                read: Some(clap_istream_read),
+            };
+            load_fn(self.plugin, &stream)
+        }
+    }
+
+    pub fn set_sample_rate(&self, sample_rate: u32) -> bool {
+        unsafe {
+            if let Some(stop_fn) = (*self.plugin).stop_processing {
+                stop_fn(self.plugin);
+            }
+            if let Some(deact) = (*self.plugin).deactivate {
+                deact(self.plugin);
+            }
+            let ok = if let Some(act) = (*self.plugin).activate {
+                act(self.plugin, sample_rate as f64, 1, MAX_FRAMES as u32)
+            } else {
+                true
+            };
+            self.host_box.needs_restart.store(true, Ordering::Release);
+            ok
         }
     }
 

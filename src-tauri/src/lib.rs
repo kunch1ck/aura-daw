@@ -1,7 +1,7 @@
 mod audio;
 mod plugins;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -14,11 +14,14 @@ use audio::decoder::{is_supported_audio_ext, SampleCache};
 use audio::engine::{build_starter_arrangement, AudioEngine};
 use audio::protocol::{
     ArrangementSnapshot, AudioClipDto, AudioCommand, AudioConfigStatus, AudioPreviewDto,
-    BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto, MediaEntryDto, MixerTrackDto,
-    PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto, RtAudioClip, TrackDevice,
-    MAX_CHANNELS, MAX_MIXER_TRACKS,
+    BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto, MediaEntryDto, MixerRouteDto,
+    MixerTrackDto, PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto, RtAudioClip,
+    TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
 };
-use plugins::clap_host::{scan_clap_plugins, MainThreadPlugin};
+
+pub fn run_scan_worker() {
+    plugins::run_scan_worker();
+}
 
 fn media_folders_path() -> Option<PathBuf> {
     let appdata = std::env::var("APPDATA").ok()?;
@@ -53,6 +56,52 @@ fn save_media_folders(folders: &[String]) {
     }
 }
 
+fn has_routing_cycle(
+    tracks: &[MixerTrackDto],
+    source_id: usize,
+    new_routes: &[MixerRouteDto],
+) -> bool {
+    let mut adj: Vec<Vec<usize>> = tracks
+        .iter()
+        .map(|t| {
+            let rs = if t.id == source_id {
+                new_routes
+            } else {
+                t.routes.as_slice()
+            };
+            rs.iter()
+                .filter(|r| r.enabled && r.target_id < tracks.len())
+                .map(|r| r.target_id)
+                .collect()
+        })
+        .collect();
+
+    let mut visited = vec![false; adj.len()];
+    let mut q = VecDeque::new();
+    for &nxt in &adj[source_id] {
+        if nxt == source_id {
+            return true;
+        }
+        if nxt > 0 && !visited[nxt] {
+            visited[nxt] = true;
+            q.push_back(nxt);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &v in &adj[u] {
+            if v == source_id {
+                return true;
+            }
+            if v > 0 && !visited[v] {
+                visited[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    let _ = &mut adj;
+    false
+}
+
 struct ProjectState {
     inner: Mutex<ProjectSnapshotDto>,
     next_clip_id: AtomicU64,
@@ -72,6 +121,10 @@ impl ProjectState {
                 sample_path: None,
                 instrument_id: None,
                 instrument_name: None,
+                instrument_format: None,
+                instrument_path: None,
+                instrument_plugin_id: None,
+                instrument_state_b64: None,
                 default_note: 36,
                 mixer_track: 1,
                 volume: 0.85,
@@ -87,6 +140,10 @@ impl ProjectState {
                 sample_path: None,
                 instrument_id: None,
                 instrument_name: None,
+                instrument_format: None,
+                instrument_path: None,
+                instrument_plugin_id: None,
+                instrument_state_b64: None,
                 default_note: 38,
                 mixer_track: 2,
                 volume: 0.85,
@@ -102,6 +159,10 @@ impl ProjectState {
                 sample_path: None,
                 instrument_id: None,
                 instrument_name: None,
+                instrument_format: None,
+                instrument_path: None,
+                instrument_plugin_id: None,
+                instrument_state_b64: None,
                 default_note: 42,
                 mixer_track: 3,
                 volume: 0.85,
@@ -117,6 +178,10 @@ impl ProjectState {
                 sample_path: None,
                 instrument_id: None,
                 instrument_name: None,
+                instrument_format: None,
+                instrument_path: None,
+                instrument_plugin_id: None,
+                instrument_state_b64: None,
                 default_note: 46,
                 mixer_track: 4,
                 volume: 0.85,
@@ -132,6 +197,10 @@ impl ProjectState {
                 sample_path: None,
                 instrument_id: None,
                 instrument_name: None,
+                instrument_format: None,
+                instrument_path: None,
+                instrument_plugin_id: None,
+                instrument_state_b64: None,
                 default_note: 48,
                 mixer_track: 5,
                 volume: 0.85,
@@ -146,20 +215,37 @@ impl ProjectState {
             "#6366f1", "#14b8a6", "#f43f5e", "#8b5cf6", "#0ea5e9", "#84cc16", "#f59e0b", "#ef4444", "#94a3b8",
         ];
 
-        let mut mixer_tracks = Vec::with_capacity(MAX_MIXER_TRACKS);
-        for id in 0..MAX_MIXER_TRACKS {
+        let mut mixer_tracks = Vec::with_capacity(19);
+        for id in 0..19 {
+            let is_send = id == 17 || id == 18;
             mixer_tracks.push(MixerTrackDto {
                 id,
                 name: if id == 0 {
                     "Master".into()
+                } else if is_send {
+                    format!("Send {}", id - 16)
                 } else {
                     format!("Insert {id}")
                 },
-                color: mix_colors[id % mix_colors.len()].into(),
+                color: if is_send {
+                    "#a855f7".into()
+                } else {
+                    mix_colors[id % mix_colors.len()].into()
+                },
+                is_send,
                 volume: 1.0,
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                routes: if id == 0 {
+                    vec![]
+                } else {
+                    vec![MixerRouteDto {
+                        target_id: 0,
+                        amount: 1.0,
+                        enabled: true,
+                    }]
+                },
                 fx_chain: vec![],
             });
         }
@@ -198,6 +284,9 @@ impl ProjectState {
                         lane: ac.lane,
                         start_beat: ac.start_beat,
                         duration_beats: ac.duration_beats,
+                        mixer_track: ac.mixer_track,
+                        volume: ac.volume,
+                        pitch_cents: ac.pitch_cents,
                         audio: decoded,
                     })
             })
@@ -241,15 +330,42 @@ fn get_audio_status(state: tauri::State<'_, AppState>) -> AudioConfigStatus {
 }
 
 #[tauri::command]
-fn configure_audio(
+async fn configure_audio(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     driver_name: Option<String>,
     device_name: Option<String>,
     buffer_size: Option<u32>,
-) -> AudioConfigStatus {
-    state
-        .audio
-        .configure_audio(driver_name, device_name, buffer_size)
+) -> Result<AudioConfigStatus, String> {
+    let old_sr = state.audio.current_sample_rate();
+    let audio = Arc::clone(&state.audio);
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        audio.configure_audio(driver_name, device_name, buffer_size)
+    })
+    .await
+    .unwrap_or_else(|_| state.audio.get_status());
+
+    let new_sr = status.sample_rate;
+    if status.error.is_none() && new_sr > 0 && new_sr != old_sr {
+        state.audio.set_plugins_suspended(true);
+        let registry = Arc::clone(&state.plugins);
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(map) = registry.loaded.lock() {
+                for plug in map.values() {
+                    plug.set_sample_rate(new_sr);
+                }
+            }
+            let _ = tx.send(());
+        });
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        })
+        .await;
+        state.audio.set_plugins_suspended(false);
+    }
+
+    Ok(status)
 }
 
 #[tauri::command]
@@ -400,7 +516,15 @@ fn split_pattern_by_channel(
     for clip in &proj.clips {
         if clip.pattern_id == pattern_id {
             for (idx, &new_pid) in created_ids.iter().enumerate() {
-                let cid = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+                let mut cid;
+                loop {
+                    cid = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+                    if !proj.clips.iter().any(|c| c.id == cid)
+                        && !proj.audio_clips.iter().any(|ac| ac.id == cid)
+                    {
+                        break;
+                    }
+                }
                 updated_clips.push(PlaylistClip {
                     id: cid,
                     pattern_id: new_pid,
@@ -426,13 +550,58 @@ fn split_pattern_by_channel(
 }
 
 #[tauri::command]
+fn set_playlist_state(
+    state: tauri::State<'_, AppState>,
+    mut clips: Vec<PlaylistClip>,
+    mut audio_clips: Vec<AudioClipDto>,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    let max_existing = clips
+        .iter()
+        .map(|c| c.id)
+        .chain(audio_clips.iter().map(|ac| ac.id))
+        .max()
+        .unwrap_or(99);
+    state
+        .project
+        .next_clip_id
+        .fetch_max(max_existing + 1, Ordering::Relaxed);
+
+    for c in &mut clips {
+        if c.id == 0 {
+            c.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for ac in &mut audio_clips {
+        if ac.id == 0 {
+            ac.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    proj.clips = clips;
+    proj.audio_clips = audio_clips;
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    proj.clone()
+}
+
+#[tauri::command]
 fn upsert_playlist_clip(
     state: tauri::State<'_, AppState>,
     mut clip: PlaylistClip,
 ) -> ProjectSnapshotDto {
     let mut proj = state.project.inner.lock().unwrap();
     if clip.id == 0 {
-        clip.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let cand = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+            if !proj.clips.iter().any(|c| c.id == cand)
+                && !proj.audio_clips.iter().any(|ac| ac.id == cand)
+            {
+                clip.id = cand;
+                break;
+            }
+        }
     }
     if let Some(existing) = proj.clips.iter_mut().find(|c| c.id == clip.id) {
         *existing = clip;
@@ -483,6 +652,9 @@ async fn add_audio_clip_to_playlist(
     path: String,
     lane: usize,
     start_beat: f64,
+    mixer_track: Option<usize>,
+    volume: Option<f32>,
+    pitch_cents: Option<f32>,
 ) -> Result<ProjectSnapshotDto, String> {
     let samples = Arc::clone(&state.samples);
     let path_clone = path.clone();
@@ -492,7 +664,20 @@ async fn add_audio_clip_to_playlist(
 
     let mut proj = state.project.inner.lock().unwrap();
     let duration_beats = (decoded.duration_secs * (proj.bpm as f64) / 60.0).max(0.25);
-    let id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    let mix = mixer_track.unwrap_or(0).min(max_mix);
+    let vol = volume.unwrap_or(0.85).clamp(0.0, 1.5);
+    let pitch = pitch_cents.unwrap_or(0.0).clamp(-2400.0, 2400.0);
+
+    let mut id;
+    loop {
+        id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+        if !proj.clips.iter().any(|c| c.id == id)
+            && !proj.audio_clips.iter().any(|ac| ac.id == id)
+        {
+            break;
+        }
+    }
     proj.audio_clips.push(AudioClipDto {
         id,
         name: decoded.name.clone(),
@@ -501,6 +686,9 @@ async fn add_audio_clip_to_playlist(
         start_beat: start_beat.max(0.0),
         duration_beats,
         color: "#10b981".into(),
+        mixer_track: mix,
+        volume: vol,
+        pitch_cents: pitch,
         peaks_min: decoded.peaks_min.clone(),
         peaks_max: decoded.peaks_max.clone(),
         peaks_rms: decoded.peaks_rms.clone(),
@@ -531,7 +719,8 @@ async fn load_sample_to_channel(
             return Err(format!("Максимум {MAX_CHANNELS} каналов"));
         }
         let new_id = proj.channels.len();
-        let mixer_track = (new_id + 1).min(MAX_MIXER_TRACKS - 1);
+        let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+        let mixer_track = (new_id + 1).min(max_mix);
         proj.channels.push(ChannelDto {
             id: new_id,
             name: decoded.name.clone(),
@@ -540,6 +729,10 @@ async fn load_sample_to_channel(
             sample_path: Some(decoded.path.clone()),
             instrument_id: None,
             instrument_name: None,
+            instrument_format: None,
+            instrument_path: None,
+            instrument_plugin_id: None,
+            instrument_state_b64: None,
             default_note: 60,
             mixer_track,
             volume: 0.85,
@@ -561,6 +754,10 @@ async fn load_sample_to_channel(
         ch.sample_path = Some(decoded.path.clone());
         ch.instrument_id = None;
         ch.instrument_name = None;
+        ch.instrument_format = None;
+        ch.instrument_path = None;
+        ch.instrument_plugin_id = None;
+        ch.instrument_state_b64 = None;
         ch.default_note = 60;
     }
 
@@ -726,6 +923,7 @@ fn stop_audio_preview(state: tauri::State<'_, AppState>) {
 // === FILE: SAVE / OPEN (.aura) ===
 #[tauri::command]
 async fn save_project_file(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     save_as: bool,
 ) -> Result<Option<String>, String> {
@@ -753,11 +951,38 @@ async fn save_project_file(
         return Ok(None);
     };
 
-    let json = {
-        let proj = state.project.inner.lock().unwrap();
-        serde_json::to_string_pretty(&*proj).map_err(|e| format!("{e}"))?
-    };
+    let registry = Arc::clone(&state.plugins);
+    let (tx, rx) = mpsc::sync_channel::<HashMap<u64, String>>(1);
+    let _ = app.run_on_main_thread(move || {
+        let mut states = HashMap::new();
+        if let Ok(map) = registry.loaded.lock() {
+            for (&id, plug) in map.iter() {
+                if let Some(b64) = plug.get_state_b64() {
+                    states.insert(id, b64);
+                }
+            }
+        }
+        let _ = tx.send(states);
+    });
+    let plugin_states = tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or_default())
+        .await
+        .unwrap_or_default();
 
+    let mut snap = state.project.inner.lock().unwrap().clone();
+    for ch in &mut snap.channels {
+        if let Some(id) = ch.instrument_id {
+            ch.instrument_state_b64 = plugin_states.get(&id).cloned();
+        }
+    }
+    for mt in &mut snap.mixer_tracks {
+        for fx in &mut mt.fx_chain {
+            if let DeviceConfigDto::PluginFx { state_b64, .. } = &mut fx.config {
+                *state_b64 = plugin_states.get(&fx.instance_id).cloned();
+            }
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&snap).map_err(|e| format!("{e}"))?;
     std::fs::write(&path, json).map_err(|e| format!("Не удалось сохранить проект: {e}"))?;
     let path_str = path.to_string_lossy().into_owned();
     *state.project.current_project_path.lock().unwrap() = Some(path_str.clone());
@@ -766,6 +991,7 @@ async fn save_project_file(
 
 #[tauri::command]
 async fn open_project_file(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<ProjectSnapshotDto>, String> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
@@ -785,48 +1011,225 @@ async fn open_project_file(
     let mut loaded: ProjectSnapshotDto =
         serde_json::from_str(&raw).map_err(|e| format!("Повреждённый .aura файл: {e}"))?;
 
-    state.audio.send_command(AudioCommand::SetPlaying(false));
-    state.audio.send_command(AudioCommand::SetBpm(loaded.bpm));
-    state
-        .audio
-        .send_command(AudioCommand::SetSongMode(loaded.song_mode));
-    state
-        .audio
-        .send_command(AudioCommand::SetActivePattern(loaded.active_pattern_id));
-
-    for ch in &mut loaded.channels {
-        state.audio.send_command(AudioCommand::AddChannel {
-            channel_id: ch.id,
-            source: ch.source,
-            mixer_track: ch.mixer_track,
-        });
-        state.audio.send_command(AudioCommand::SetChannelMix {
-            channel_id: ch.id,
-            volume: ch.volume,
-            pan: ch.pan,
-            mute: ch.mute,
-            solo: ch.solo,
-            mixer_track: ch.mixer_track,
-        });
-        if let Some(sp) = &ch.sample_path {
-            if let Ok(dec) = state.samples.get_or_decode(sp) {
-                state.audio.send_command(AudioCommand::SetChannelSample {
-                    channel_id: ch.id,
-                    sample: Some(dec),
+    if loaded.mixer_tracks.iter().all(|m| m.routes.is_empty()) {
+        for mt in &mut loaded.mixer_tracks {
+            if mt.id > 0 {
+                mt.routes.push(MixerRouteDto {
+                    target_id: 0,
+                    amount: 1.0,
+                    enabled: true,
                 });
             }
         }
     }
 
-    for mt in &loaded.mixer_tracks {
-        state.audio.send_command(AudioCommand::SetMixerTrackMix {
-            mixer_id: mt.id,
-            volume: mt.volume,
-            pan: mt.pan,
-            mute: mt.mute,
-            solo: mt.solo,
-        });
-    }
+    let samples = Arc::clone(&state.samples);
+    let sample_paths: Vec<(usize, String)> = loaded
+        .channels
+        .iter()
+        .filter_map(|c| c.sample_path.clone().map(|sp| (c.id, sp)))
+        .collect();
+    let decoded_samples = tauri::async_runtime::spawn_blocking(move || {
+        let mut map = HashMap::new();
+        for (cid, sp) in sample_paths {
+            if let Ok(dec) = samples.get_or_decode(&sp) {
+                map.insert(cid, dec);
+            }
+        }
+        map
+    })
+    .await
+    .unwrap_or_default();
+
+    let audio = Arc::clone(&state.audio);
+    let registry = Arc::clone(&state.plugins);
+    let sample_rate = audio.current_sample_rate();
+
+    let (tx, rx) = mpsc::sync_channel::<ProjectSnapshotDto>(1);
+    app.run_on_main_thread(move || {
+        audio.send_command(AudioCommand::ResetEngine);
+        audio.send_command(AudioCommand::SetBpm(loaded.bpm));
+        audio.send_command(AudioCommand::SetSongMode(loaded.song_mode));
+        audio.send_command(AudioCommand::SetActivePattern(loaded.active_pattern_id));
+        audio.send_command(AudioCommand::SetActiveMixerCount(
+            loaded.mixer_tracks.len().clamp(1, MAX_MIXER_TRACKS),
+        ));
+
+        for ch in &mut loaded.channels {
+            audio.send_command(AudioCommand::AddChannel {
+                channel_id: ch.id,
+                source: ch.source,
+                mixer_track: ch.mixer_track,
+            });
+            audio.send_command(AudioCommand::SetChannelMix {
+                channel_id: ch.id,
+                volume: ch.volume,
+                pan: ch.pan,
+                mute: ch.mute,
+                solo: ch.solo,
+                mixer_track: ch.mixer_track,
+            });
+            if let Some(dec) = decoded_samples.get(&ch.id) {
+                audio.send_command(AudioCommand::SetChannelSample {
+                    channel_id: ch.id,
+                    sample: Some(Arc::clone(dec)),
+                });
+            }
+
+            if let (Some(fmt), Some(p_path), Some(pid)) = (
+                ch.instrument_format.clone(),
+                ch.instrument_path.clone(),
+                ch.instrument_plugin_id.clone(),
+            ) {
+                let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+                let p_name = ch.instrument_name.clone().unwrap_or_else(|| ch.name.clone());
+                match AnyMainPlugin::load_on_main_thread(
+                    new_id,
+                    &fmt,
+                    &p_path,
+                    &pid,
+                    &p_name,
+                    true,
+                    sample_rate,
+                ) {
+                    Ok((main_plug, proc_handle)) => {
+                        if let Some(b64) = ch.instrument_state_b64.as_deref() {
+                            let _ = main_plug.set_state_b64(b64);
+                        }
+                        if let Ok(mut map) = registry.loaded.lock() {
+                            map.insert(new_id, main_plug);
+                        }
+                        ch.instrument_id = Some(new_id);
+                        ch.instrument_state_b64 = None;
+                        audio.send_command(AudioCommand::SetChannelInstrument {
+                            channel_id: ch.id,
+                            instrument: Some(proc_handle),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("[OpenProject] Не удалось загрузить инструмент {p_name}: {e}");
+                        ch.instrument_id = None;
+                    }
+                }
+            } else {
+                ch.instrument_id = None;
+            }
+        }
+
+        for mt in &mut loaded.mixer_tracks {
+            audio.send_command(AudioCommand::ConfigureMixerTrack {
+                mixer_id: mt.id,
+                is_send: mt.is_send,
+                routes: mt.routes.clone(),
+            });
+            audio.send_command(AudioCommand::SetMixerTrackMix {
+                mixer_id: mt.id,
+                volume: mt.volume,
+                pan: mt.pan,
+                mute: mt.mute,
+                solo: mt.solo,
+            });
+
+            for fx in &mut mt.fx_chain {
+                match &mut fx.config {
+                    DeviceConfigDto::PluginFx {
+                        format,
+                        path: p_path,
+                        plugin_id,
+                        state_b64,
+                    } => {
+                        if p_path.is_empty() || plugin_id.is_empty() {
+                            continue;
+                        }
+                        let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+                        match AnyMainPlugin::load_on_main_thread(
+                            new_id,
+                            format,
+                            p_path,
+                            plugin_id,
+                            &fx.name,
+                            false,
+                            sample_rate,
+                        ) {
+                            Ok((main_plug, mut proc_handle)) => {
+                                if let Some(b64) = state_b64.as_deref() {
+                                    let _ = main_plug.set_state_b64(b64);
+                                }
+                                *state_b64 = None;
+                                proc_handle.set_bypass(fx.bypass);
+                                if let Ok(mut map) = registry.loaded.lock() {
+                                    map.insert(new_id, main_plug);
+                                }
+                                fx.instance_id = new_id;
+                                audio.send_command(AudioCommand::InsertFx {
+                                    mixer_id: mt.id,
+                                    device: TrackDevice::Plugin(proc_handle),
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!("[OpenProject] Не удалось загрузить FX {}: {e}", fx.name);
+                            }
+                        }
+                    }
+                    DeviceConfigDto::VisualEq { bands } => {
+                        let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+                        fx.instance_id = new_id;
+                        let mut dev = TrackDevice::Eq(Box::new(
+                            audio::builtin_fx::ParametricEqDsp::new(
+                                new_id,
+                                *bands,
+                                sample_rate as f32,
+                            ),
+                        ));
+                        dev.set_bypass(fx.bypass);
+                        audio.send_command(AudioCommand::InsertFx {
+                            mixer_id: mt.id,
+                            device: dev,
+                        });
+                    }
+                    DeviceConfigDto::SpatialReverb { size, mix, damp } => {
+                        let new_id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+                        fx.instance_id = new_id;
+                        let mut dev = TrackDevice::Reverb(Box::new(
+                            audio::builtin_fx::SpatialReverbDsp::new(
+                                new_id,
+                                *size,
+                                *mix,
+                                *damp,
+                                sample_rate as f32,
+                            ),
+                        ));
+                        dev.set_bypass(fx.bypass);
+                        audio.send_command(AudioCommand::InsertFx {
+                            mixer_id: mt.id,
+                            device: dev,
+                        });
+                    }
+                }
+            }
+        }
+
+        let _ = tx.send(loaded);
+    })
+    .map_err(|e| format!("Main thread dispatch failed: {e}"))?;
+
+    let loaded = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv().map_err(|_| "Open project cancelled".to_string())
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
+
+    let max_clip_id = loaded
+        .clips
+        .iter()
+        .map(|c| c.id)
+        .chain(loaded.audio_clips.iter().map(|ac| ac.id))
+        .max()
+        .unwrap_or(99);
+    state
+        .project
+        .next_clip_id
+        .fetch_max(max_clip_id + 1, Ordering::Relaxed);
 
     state
         .project
@@ -840,8 +1243,7 @@ async fn open_project_file(
 
 #[tauri::command]
 fn new_project(state: tauri::State<'_, AppState>) -> ProjectSnapshotDto {
-    state.audio.send_command(AudioCommand::SetPlaying(false));
-    state.audio.send_command(AudioCommand::ResetPlayhead);
+    state.audio.send_command(AudioCommand::ResetEngine);
     let fresh = ProjectState::new();
     let snap = fresh.inner.lock().unwrap().clone();
     state.audio.send_command(AudioCommand::SetBpm(snap.bpm));
@@ -851,6 +1253,24 @@ fn new_project(state: tauri::State<'_, AppState>) -> ProjectSnapshotDto {
     state
         .audio
         .send_command(AudioCommand::SetActivePattern(snap.active_pattern_id));
+    state
+        .audio
+        .send_command(AudioCommand::SetActiveMixerCount(snap.mixer_tracks.len()));
+    for ch in &snap.channels {
+        state.audio.send_command(AudioCommand::AddChannel {
+            channel_id: ch.id,
+            source: ch.source,
+            mixer_track: ch.mixer_track,
+        });
+        state.audio.send_command(AudioCommand::SetChannelMix {
+            channel_id: ch.id,
+            volume: ch.volume,
+            pan: ch.pan,
+            mute: ch.mute,
+            solo: ch.solo,
+            mixer_track: ch.mixer_track,
+        });
+    }
     state
         .project
         .sync_arrangement_to_audio(&state.audio, &state.samples, &snap);
@@ -870,7 +1290,8 @@ fn add_channel(
         return Err(format!("Максимум {MAX_CHANNELS} каналов"));
     }
     let channel_id = proj.channels.len();
-    let mixer_track = (channel_id + 1).min(MAX_MIXER_TRACKS - 1);
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    let mixer_track = (channel_id + 1).min(max_mix);
     let colors = ["#ec4899", "#10b981", "#6366f1", "#f43f5e", "#14b8a6"];
     let color = colors[channel_id % colors.len()].to_string();
     let default_note = if source == BuiltinSource::MiniSynth || source == BuiltinSource::Sampler {
@@ -887,6 +1308,10 @@ fn add_channel(
         sample_path: None,
         instrument_id: None,
         instrument_name: None,
+        instrument_format: None,
+        instrument_path: None,
+        instrument_plugin_id: None,
+        instrument_state_b64: None,
         default_note,
         mixer_track,
         volume: 0.85,
@@ -904,6 +1329,39 @@ fn add_channel(
 }
 
 #[tauri::command]
+fn delete_channel(
+    state: tauri::State<'_, AppState>,
+    channel_id: usize,
+) -> Result<ProjectSnapshotDto, String> {
+    let mut proj = state.project.inner.lock().unwrap();
+    if proj.channels.len() <= 1 {
+        return Err("Нельзя удалить последний канал".into());
+    }
+    let Some(pos) = proj.channels.iter().position(|c| c.id == channel_id) else {
+        return Ok(proj.clone());
+    };
+
+    proj.channels.remove(pos);
+    for (idx, ch) in proj.channels.iter_mut().enumerate() {
+        ch.id = idx;
+    }
+    for pat in &mut proj.patterns {
+        if pos < pat.channel_notes.len() {
+            pat.channel_notes.remove(pos);
+            pat.channel_notes.push(Vec::new());
+        }
+    }
+
+    state
+        .audio
+        .send_command(AudioCommand::RemoveChannel { channel_id: pos });
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    Ok(proj.clone())
+}
+
+#[tauri::command]
 fn set_channel_mix(
     state: tauri::State<'_, AppState>,
     channel_id: usize,
@@ -913,23 +1371,159 @@ fn set_channel_mix(
     solo: bool,
     mixer_track: usize,
 ) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    let clamped_mix = mixer_track.min(max_mix);
     state.audio.send_command(AudioCommand::SetChannelMix {
         channel_id,
         volume,
         pan,
         mute,
         solo,
-        mixer_track,
+        mixer_track: clamped_mix,
     });
-    let mut proj = state.project.inner.lock().unwrap();
     if let Some(ch) = proj.channels.iter_mut().find(|c| c.id == channel_id) {
         ch.volume = volume;
         ch.pan = pan;
         ch.mute = mute;
         ch.solo = solo;
-        ch.mixer_track = mixer_track.min(MAX_MIXER_TRACKS - 1);
+        ch.mixer_track = clamped_mix;
     }
     proj.clone()
+}
+
+#[tauri::command]
+fn add_mixer_track(
+    state: tauri::State<'_, AppState>,
+    is_send: bool,
+    name: Option<String>,
+) -> Result<ProjectSnapshotDto, String> {
+    let mut proj = state.project.inner.lock().unwrap();
+    if proj.mixer_tracks.len() >= MAX_MIXER_TRACKS {
+        return Err(format!("Максимум {MAX_MIXER_TRACKS} каналов микшера"));
+    }
+    let id = proj.mixer_tracks.len();
+    let track_name = name.unwrap_or_else(|| {
+        if is_send {
+            let sends = proj.mixer_tracks.iter().filter(|m| m.is_send).count();
+            format!("Send {}", sends + 1)
+        } else {
+            let inserts = proj.mixer_tracks.iter().filter(|m| !m.is_send && m.id > 0).count();
+            format!("Insert {}", inserts + 1)
+        }
+    });
+    let color = if is_send {
+        "#a855f7".to_string()
+    } else {
+        let colors = ["#22d3ee", "#10b981", "#38bdf8", "#f97316", "#ec4899", "#eab308"];
+        colors[id % colors.len()].to_string()
+    };
+    let routes = vec![MixerRouteDto {
+        target_id: 0,
+        amount: 1.0,
+        enabled: true,
+    }];
+
+    proj.mixer_tracks.push(MixerTrackDto {
+        id,
+        name: track_name,
+        color,
+        is_send,
+        volume: 1.0,
+        pan: 0.0,
+        mute: false,
+        solo: false,
+        routes: routes.clone(),
+        fx_chain: vec![],
+    });
+
+    state.audio.send_command(AudioCommand::ConfigureMixerTrack {
+        mixer_id: id,
+        is_send,
+        routes,
+    });
+    Ok(proj.clone())
+}
+
+#[tauri::command]
+fn delete_mixer_track(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+) -> Result<ProjectSnapshotDto, String> {
+    let mut proj = state.project.inner.lock().unwrap();
+    if mixer_id == 0 || mixer_id >= proj.mixer_tracks.len() {
+        return Err("Нельзя удалить Master".into());
+    }
+    if proj.mixer_tracks.len() <= 2 {
+        return Err("Должен остаться хотя бы 1 канал кроме Master".into());
+    }
+
+    proj.mixer_tracks.remove(mixer_id);
+    for (idx, mt) in proj.mixer_tracks.iter_mut().enumerate() {
+        mt.id = idx;
+        mt.routes.retain(|r| r.target_id != mixer_id);
+        for r in &mut mt.routes {
+            if r.target_id > mixer_id {
+                r.target_id -= 1;
+            }
+        }
+    }
+    for ch in &mut proj.channels {
+        if ch.mixer_track == mixer_id {
+            ch.mixer_track = 0;
+        } else if ch.mixer_track > mixer_id {
+            ch.mixer_track -= 1;
+        }
+    }
+    for ac in &mut proj.audio_clips {
+        if ac.mixer_track == mixer_id {
+            ac.mixer_track = 0;
+        } else if ac.mixer_track > mixer_id {
+            ac.mixer_track -= 1;
+        }
+    }
+
+    state
+        .audio
+        .send_command(AudioCommand::RemoveMixerTrack { mixer_id });
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    Ok(proj.clone())
+}
+
+#[tauri::command]
+fn set_mixer_routes(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+    routes: Vec<MixerRouteDto>,
+) -> Result<ProjectSnapshotDto, String> {
+    let mut proj = state.project.inner.lock().unwrap();
+    if mixer_id == 0 || mixer_id >= proj.mixer_tracks.len() {
+        return Err("Master не может роутиться наружу".into());
+    }
+    if has_routing_cycle(&proj.mixer_tracks, mixer_id, &routes) {
+        return Err("Нельзя создать циклическую петлю маршрутизации".into());
+    }
+
+    let cleaned: Vec<MixerRouteDto> = routes
+        .into_iter()
+        .filter(|r| r.target_id < proj.mixer_tracks.len() && r.target_id != mixer_id)
+        .map(|mut r| {
+            r.amount = r.amount.clamp(0.0, 1.5);
+            r
+        })
+        .collect();
+
+    if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mixer_id) {
+        mt.routes = cleaned.clone();
+    }
+
+    state.audio.send_command(AudioCommand::SetMixerRoutes {
+        mixer_id,
+        routes: cleaned,
+    });
+    Ok(proj.clone())
 }
 
 #[tauri::command]
@@ -1004,7 +1598,21 @@ fn poll_telemetry(state: tauri::State<'_, AppState>) -> tauri::ipc::Response {
 
 #[tauri::command]
 async fn scan_plugins() -> Vec<DiscoveredPlugin> {
-    tauri::async_runtime::spawn_blocking(scan_all_plugins).await.unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(scan_all_plugins)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn rescan_all_plugins() -> Vec<DiscoveredPlugin> {
+    tauri::async_runtime::spawn_blocking(|| plugins::scanner::scan_all_plugins_safe(true))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_plugin_blacklist() -> Vec<plugins::scanner::BlacklistedPlugin> {
+    plugins::scanner::load_blacklist().into_values().collect()
 }
 
 #[tauri::command]
@@ -1014,6 +1622,7 @@ async fn load_plugin(
     target_channel_id: usize,
     target_mixer_id: usize,
     replace_channel: Option<bool>,
+    replace_fx_index: Option<usize>,
     format: String,
     path: String,
     plugin_id: String,
@@ -1061,7 +1670,8 @@ async fn load_plugin(
                     target_channel_id
                 } else if proj.channels.len() < MAX_CHANNELS {
                     let new_id = proj.channels.len();
-                    let mixer_track = (new_id + 1).min(MAX_MIXER_TRACKS - 1);
+                    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+                    let mixer_track = (new_id + 1).min(max_mix);
                     proj.channels.push(ChannelDto {
                         id: new_id,
                         name: name.clone(),
@@ -1070,6 +1680,10 @@ async fn load_plugin(
                         sample_path: None,
                         instrument_id: Some(instance_id),
                         instrument_name: Some(name.clone()),
+                        instrument_format: Some(format.clone()),
+                        instrument_path: Some(path.clone()),
+                        instrument_plugin_id: Some(plugin_id.clone()),
+                        instrument_state_b64: None,
                         default_note: 60,
                         mixer_track,
                         volume: 0.85,
@@ -1094,6 +1708,10 @@ async fn load_plugin(
                         ch.sample_path = None;
                         ch.instrument_id = Some(instance_id);
                         ch.instrument_name = Some(name);
+                        ch.instrument_format = Some(format);
+                        ch.instrument_path = Some(path);
+                        ch.instrument_plugin_id = Some(plugin_id);
+                        ch.instrument_state_b64 = None;
                     }
                     audio.send_command(AudioCommand::SetChannelSample {
                         channel_id: ch_id,
@@ -1110,16 +1728,36 @@ async fn load_plugin(
                     instrument: Some(proc_handle),
                 });
             } else {
-                audio.send_command(AudioCommand::InsertFx {
-                    mixer_id: target_mixer_id,
-                    device: TrackDevice::Plugin(proc_handle),
-                });
+                let fx_dto = FxDeviceDto {
+                    instance_id,
+                    name,
+                    bypass: false,
+                    config: DeviceConfigDto::PluginFx {
+                        format,
+                        path,
+                        plugin_id,
+                        state_b64: None,
+                    },
+                };
                 if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == target_mixer_id) {
-                    mt.fx_chain.push(FxDeviceDto {
-                        instance_id,
-                        name,
-                        bypass: false,
-                        config: DeviceConfigDto::PluginFx { format },
+                    if let Some(idx) = replace_fx_index.filter(|&i| i < mt.fx_chain.len()) {
+                        mt.fx_chain[idx] = fx_dto;
+                        audio.send_command(AudioCommand::ReplaceFx {
+                            mixer_id: target_mixer_id,
+                            index: idx,
+                            device: TrackDevice::Plugin(proc_handle),
+                        });
+                    } else {
+                        mt.fx_chain.push(fx_dto);
+                        audio.send_command(AudioCommand::InsertFx {
+                            mixer_id: target_mixer_id,
+                            device: TrackDevice::Plugin(proc_handle),
+                        });
+                    }
+                } else {
+                    audio.send_command(AudioCommand::InsertFx {
+                        mixer_id: target_mixer_id,
+                        device: TrackDevice::Plugin(proc_handle),
                     });
                 }
             }
@@ -1177,6 +1815,29 @@ fn toggle_fx_bypass(
         if let Some(d) = mt.fx_chain.iter_mut().find(|d| d.instance_id == instance_id) {
             d.bypass = bypass;
             break;
+        }
+    }
+    proj.clone()
+}
+
+#[tauri::command]
+fn move_fx(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+    from_idx: usize,
+    to_idx: usize,
+) -> ProjectSnapshotDto {
+    state.audio.send_command(AudioCommand::MoveFx {
+        mixer_id,
+        from_idx,
+        to_idx,
+    });
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mixer_id) {
+        let len = mt.fx_chain.len();
+        if from_idx < len && to_idx < len && from_idx != to_idx {
+            let item = mt.fx_chain.remove(from_idx);
+            mt.fx_chain.insert(to_idx, item);
         }
     }
     proj.clone()
@@ -1253,6 +1914,7 @@ pub fn run() {
             create_pattern,
             delete_pattern,
             split_pattern_by_channel,
+            set_playlist_state,
             upsert_playlist_clip,
             delete_playlist_clip,
             update_audio_clip,
@@ -1270,15 +1932,22 @@ pub fn run() {
             open_project_file,
             new_project,
             add_channel,
+            delete_channel,
             set_channel_mix,
+            add_mixer_track,
+            delete_mixer_track,
+            set_mixer_routes,
             set_mixer_track_mix,
             set_channel_notes,
             send_note,
             poll_telemetry,
             scan_plugins,
+            rescan_all_plugins,
+            get_plugin_blacklist,
             load_plugin,
             open_plugin_gui,
             toggle_fx_bypass,
+            move_fx,
             remove_fx,
         ])
         .run(tauri::generate_context!())

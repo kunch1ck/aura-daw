@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { publishTelemetry } from '../state/telemetryBus';
 import type { AudioConfigStatus, PatternData, WorkspaceTab } from '../types/audio';
 
@@ -36,8 +37,11 @@ export function TopBar({
 }: TopBarProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [bpm, setBpm] = useState(projectBpm || 128.0);
+  const [editingBpm, setEditingBpm] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState('128');
   const [gain, setGain] = useState(0.8);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(true);
 
   const oscCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const meterCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -45,14 +49,33 @@ export function TopBar({
   const cpuBarRef = useRef<HTMLDivElement | null>(null);
   const cpuTextRef = useRef<HTMLSpanElement | null>(null);
   const beatTextRef = useRef<HTMLSpanElement | null>(null);
+  const bpmInputRef = useRef<HTMLInputElement | null>(null);
 
   const waveRingRef = useRef<Float32Array>(new Float32Array(256));
   const peakRef = useRef({ l: 0, r: 0 });
   const playingRef = useRef(false);
 
   useEffect(() => {
+    const win = getCurrentWindow();
+    void win.isMaximized().then(setIsMaximized).catch(() => {});
+    const unlisten = win.onResized(() => {
+      void win.isMaximized().then(setIsMaximized).catch(() => {});
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  useEffect(() => {
     if (projectBpm > 0) setBpm(projectBpm);
   }, [projectBpm]);
+
+  useEffect(() => {
+    if (editingBpm && bpmInputRef.current) {
+      bpmInputRef.current.focus();
+      bpmInputRef.current.select();
+    }
+  }, [editingBpm]);
 
   useEffect(() => {
     const closeMenu = () => setFileMenuOpen(false);
@@ -103,8 +126,8 @@ export function TopBar({
         ctx.fillRect(2, y, barW, barH);
       };
 
-      drawBar(3, 5, l);
-      drawBar(11, 5, r);
+      drawBar(3, 4, l);
+      drawBar(10, 4, r);
     };
 
     const drawOscilloscope = (ctx: CanvasRenderingContext2D, w: number, h: number, samples: Float32Array) => {
@@ -118,7 +141,7 @@ export function TopBar({
       ctx.stroke();
 
       ctx.strokeStyle = '#22d3ee';
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       const len = samples.length;
       for (let i = 0; i < len; i++) {
@@ -137,7 +160,7 @@ export function TopBar({
         polling = true;
         invoke<ArrayBuffer>('poll_telemetry')
           .then((buf) => {
-            if (disposed || !(buf instanceof ArrayBuffer) || buf.byteLength < 488) return;
+            if (disposed || !(buf instanceof ArrayBuffer) || buf.byteLength < 612) return;
             const floats = new Float32Array(buf);
             const srvPlaying = floats[0] > 0.5;
             const pL = floats[1];
@@ -148,9 +171,9 @@ export function TopBar({
             const latencyMs = floats[7];
             const currentStep = Math.round(floats[8]);
             const channelPeaks = floats.subarray(9, 41);
-            const mixerPeaks = floats.subarray(41, 58);
-            const fftBins = floats.subarray(58, 122);
-            const incoming = floats.subarray(122);
+            const mixerPeaks = floats.subarray(41, 89);
+            const fftBins = floats.subarray(89, 153);
+            const incoming = floats.subarray(153);
 
             if (srvPlaying !== playingRef.current) {
               playingRef.current = srvPlaying;
@@ -243,10 +266,54 @@ export function TopBar({
     void invoke('reset_playhead');
   };
 
-  const handleBpmChange = (val: number) => {
-    const clamped = Math.min(300, Math.max(20, val));
+  const applyBpm = (val: number) => {
+    const clamped = Math.round(Math.min(300, Math.max(20, val)) * 10) / 10;
     setBpm(clamped);
     void invoke('set_bpm', { bpm: clamped });
+  };
+
+  const commitBpmInput = () => {
+    const parsed = Number(bpmDraft.replace(',', '.'));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      applyBpm(parsed);
+    }
+    setEditingBpm(false);
+  };
+
+  const startDigitDrag = (e: React.MouseEvent, step: number) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startBpm = bpm;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const dy = startY - ev.clientY;
+      if (Math.abs(dy) > 3) moved = true;
+      if (!moved) return;
+      const deltaSteps = Math.round(dy / 10);
+      applyBpm(startBpm + deltaSteps * step);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (!moved) {
+        setBpmDraft(String(Math.round(bpm * 10) / 10));
+        setEditingBpm(true);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleDigitWheel = (e: React.WheelEvent, step: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const dir = e.deltaY < 0 ? 1 : -1;
+    applyBpm(bpm + dir * step);
   };
 
   const handleGainChange = (val: number) => {
@@ -254,8 +321,28 @@ export function TopBar({
     void invoke('set_master_gain', { gain: val });
   };
 
+  const handleTitlebarMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const interactive = (e.target as HTMLElement).closest(
+      'button, input, select, canvas, .bpm-box, .gain-box, .file-menu-wrap, .mode-switch, .tabs, .metric-box, .win-controls'
+    );
+    if (interactive) return;
+
+    const win = getCurrentWindow();
+    if (e.detail === 2) {
+      void win.toggleMaximize();
+    } else {
+      void win.startDragging();
+    }
+  };
+
+  const intBpm = Math.round(bpm);
+  const d100 = Math.floor(intBpm / 100);
+  const d10 = Math.floor((intBpm % 100) / 10);
+  const d1 = intBpm % 10;
+
   return (
-    <header className="topbar">
+    <header className="topbar" onMouseDown={handleTitlebarMouseDown}>
       <div className="topbar-group">
         <div className="brand-badge">AURA</div>
 
@@ -305,7 +392,7 @@ export function TopBar({
 
         <div className="metric-box cpu-box">
           <div className="cpu-header">
-            <span className="metric-label">DSP CPU</span>
+            <span className="metric-label">CPU</span>
             <span ref={cpuTextRef} className="cpu-pct">0.0%</span>
           </div>
           <div className="cpu-track">
@@ -339,16 +426,48 @@ export function TopBar({
         </button>
         <button className="transport-btn" onClick={handleStop} title="Stop & Reset">■</button>
 
-        <div className="bpm-box">
-          <input
-            type="number"
-            className="bpm-input"
-            value={bpm}
-            step={1}
-            min={20}
-            max={300}
-            onChange={(e) => handleBpmChange(Number(e.target.value) || 128)}
-          />
+        <div
+          className="bpm-box"
+          title="Тяни вверх/вниз или крути колесо на цифрах (100 / 10 / 1). Клик — ввести вручную"
+        >
+          {editingBpm ? (
+            <input
+              ref={bpmInputRef}
+              type="text"
+              className="bpm-input"
+              value={bpmDraft}
+              onChange={(e) => setBpmDraft(e.target.value)}
+              onBlur={commitBpmInput}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitBpmInput();
+                if (e.key === 'Escape') setEditingBpm(false);
+              }}
+            />
+          ) : (
+            <div className="bpm-digits">
+              <span
+                className={`bpm-digit ${d100 === 0 ? 'dim' : ''}`}
+                onMouseDown={(e) => startDigitDrag(e, 100)}
+                onWheel={(e) => handleDigitWheel(e, 100)}
+              >
+                {d100}
+              </span>
+              <span
+                className="bpm-digit"
+                onMouseDown={(e) => startDigitDrag(e, 10)}
+                onWheel={(e) => handleDigitWheel(e, 10)}
+              >
+                {d10}
+              </span>
+              <span
+                className="bpm-digit"
+                onMouseDown={(e) => startDigitDrag(e, 1)}
+                onWheel={(e) => handleDigitWheel(e, 1)}
+              >
+                {d1}
+              </span>
+            </div>
+          )}
           <span className="bpm-unit">BPM</span>
         </div>
 
@@ -372,7 +491,7 @@ export function TopBar({
         </select>
 
         <div className="gain-box" title="Master Gain">
-          <span className="metric-label">MASTER</span>
+          <span className="metric-label">MST</span>
           <input
             type="range"
             min={0}
@@ -385,8 +504,32 @@ export function TopBar({
       </div>
 
       <div className="topbar-group visuals">
-        <canvas ref={meterCanvasRef} width={92} height={19} className="meter-canvas" />
-        <canvas ref={oscCanvasRef} width={170} height={34} className="osc-canvas" />
+        <canvas ref={meterCanvasRef} width={72} height={17} className="meter-canvas" />
+        <canvas ref={oscCanvasRef} width={132} height={30} className="osc-canvas" />
+
+        <div className="win-controls">
+          <button
+            className="win-btn"
+            onClick={() => void getCurrentWindow().minimize()}
+            title="Свернуть"
+          >
+            ─
+          </button>
+          <button
+            className="win-btn"
+            onClick={() => void getCurrentWindow().toggleMaximize()}
+            title={isMaximized ? 'Восстановить окно' : 'Развернуть на весь экран'}
+          >
+            {isMaximized ? '❐' : '□'}
+          </button>
+          <button
+            className="win-btn close"
+            onClick={() => void getCurrentWindow().close()}
+            title="Закрыть Aura DAW"
+          >
+            ✕
+          </button>
+        </div>
       </div>
     </header>
   );

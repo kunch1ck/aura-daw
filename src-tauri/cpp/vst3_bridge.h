@@ -65,6 +65,12 @@ void aura_vst3_resize_gui(AuraVst3Handle* handle, uint32_t width, uint32_t heigh
 void aura_vst3_close_gui(AuraVst3Handle* handle);
 void aura_vst3_destroy(AuraVst3Handle* handle);
 
+uint8_t* aura_vst3_get_state(AuraVst3Handle* handle, int32_t* out_len);
+bool aura_vst3_set_state(AuraVst3Handle* handle, const uint8_t* data, int32_t len);
+void aura_vst3_free_buf(uint8_t* ptr);
+
+bool aura_vst3_set_sample_rate(AuraVst3Handle* handle, double sample_rate);
+
 #ifdef __cplusplus
 }
 #endif

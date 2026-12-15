@@ -4,6 +4,12 @@
 #include <cstring>
 #include <string>
 
+#ifdef _WIN32
+#include <objbase.h>
+#endif
+
+#include <cstdlib>
+#include "public.sdk/source/common/memorystream.h"
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
@@ -21,7 +27,23 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+static void ensureComInitialized() {
+#ifdef _WIN32
+    thread_local struct ComGuard {
+        HRESULT hr;
+        ComGuard() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
+        ~ComGuard() {
+            if (hr == S_OK || hr == S_FALSE) {
+                CoUninitialize();
+            }
+        }
+    } comGuard;
+    (void)comGuard;
+#endif
+}
+
 static HostApplication* ensureHostApp() {
+    ensureComInitialized();
     static IPtr<HostApplication> host = owned(new HostApplication());
     PluginContextFactory::instance().setPluginContext(host.get());
     return host.get();
@@ -124,6 +146,7 @@ struct AuraVst3Handle {
     ParameterChanges outputParamChanges;
     ProcessContext processContext{};
 
+    int32 maxFrames = 0;
     int32 inBuses = 0;
     int32 outBuses = 0;
     bool active = false;
@@ -133,25 +156,29 @@ struct AuraVst3Handle {
 
 void aura_vst3_inspect_file(const char* path_utf8, AuraVst3ScanCb cb, void* user_data) {
     if (!path_utf8 || !cb) return;
-    ensureHostApp();
+    try {
+        ensureHostApp();
 
-    std::string err;
-    auto mod = VST3::Hosting::Module::create(path_utf8, err);
-    if (!mod) return;
+        std::string err;
+        auto mod = VST3::Hosting::Module::create(path_utf8, err);
+        if (!mod) return;
 
-    const auto& factory = mod->getFactory();
-    std::string fallbackVendor = factory.info().vendor();
+        const auto& factory = mod->getFactory();
+        std::string fallbackVendor = factory.info().vendor();
 
-    for (const auto& info : factory.classInfos()) {
-        if (info.category() != kVstAudioEffectClass) continue;
+        for (const auto& info : factory.classInfos()) {
+            if (info.category() != kVstAudioEffectClass) continue;
 
-        std::string uidStr = info.ID().toString();
-        std::string name = info.name();
-        std::string vendor = info.vendor().empty() ? fallbackVendor : info.vendor();
-        std::string sub = info.subCategoriesString();
-        bool isInst = (sub.find("Instrument") != std::string::npos);
+            std::string uidStr = info.ID().toString();
+            std::string name = info.name();
+            std::string vendor = info.vendor().empty() ? fallbackVendor : info.vendor();
+            std::string sub = info.subCategoriesString();
+            bool isInst = (sub.find("Instrument") != std::string::npos);
 
-        cb(user_data, uidStr.c_str(), name.c_str(), vendor.c_str(), isInst);
+            cb(user_data, uidStr.c_str(), name.c_str(), vendor.c_str(), isInst);
+        }
+    } catch (...) {
+        // Игнорируем C++ исключения плагина при инспекте
     }
 }
 
@@ -184,6 +211,7 @@ AuraVst3Handle* aura_vst3_load(
 
     auto handle = new AuraVst3Handle();
     handle->mod = mod;
+    handle->maxFrames = max_frames > 0 ? max_frames : 4096;
     handle->provider = owned(new PlugProvider(factory, targetInfo, true));
     handle->component = handle->provider->getComponent();
     handle->controller = handle->provider->getController();
@@ -231,7 +259,7 @@ AuraVst3Handle* aura_vst3_load(
     ProcessSetup setup{};
     setup.processMode = kRealtime;
     setup.symbolicSampleSize = kSample32;
-    setup.maxSamplesPerBlock = max_frames;
+    setup.maxSamplesPerBlock = handle->maxFrames;
     setup.sampleRate = sample_rate;
 
     if (handle->processor->setupProcessing(setup) != kResultOk) {
@@ -239,7 +267,7 @@ AuraVst3Handle* aura_vst3_load(
         return nullptr;
     }
 
-    handle->processData.prepare(*handle->component, max_frames, kSample32);
+    handle->processData.prepare(*handle->component, handle->maxFrames, kSample32);
     handle->eventList.setMaxSize(64);
     handle->inputParamChanges.setMaxParameters(64);
     handle->outputParamChanges.setMaxParameters(64);
@@ -270,6 +298,12 @@ void aura_vst3_process(
 ) {
     if (!handle || !handle->processor || frames <= 0) return;
 
+    int32 safeFrames = frames;
+    if (handle->maxFrames > 0 && safeFrames > handle->maxFrames) {
+        safeFrames = handle->maxFrames;
+    }
+    const size_t bytes = static_cast<size_t>(safeFrames) * sizeof(float);
+
     handle->eventList.clear();
     for (int32_t i = 0; i < event_count && i < 64; i++) {
         const auto& src = events[i];
@@ -298,7 +332,6 @@ void aura_vst3_process(
         handle->eventList.addEvent(ev);
     }
 
-    // Забираем изменения параметров из GUI плагина без блокировок
     handle->inputParamChanges.clearQueue();
     handle->outputParamChanges.clearQueue();
     if (handle->compHandler) {
@@ -326,7 +359,7 @@ void aura_vst3_process(
     handle->processContext.timeSigDenominator = 4;
     handle->processContext.projectTimeMusic = beat_pos;
 
-    handle->processData.numSamples = frames;
+    handle->processData.numSamples = safeFrames;
     handle->processData.symbolicSampleSize = kSample32;
     handle->processData.processContext = &handle->processContext;
     handle->processData.inputEvents = &handle->eventList;
@@ -334,27 +367,53 @@ void aura_vst3_process(
     handle->processData.outputParameterChanges = &handle->outputParamChanges;
 
     if (handle->processData.numInputs > 0 && handle->processData.inputs) {
-        handle->processData.inputs[0].silenceFlags = 0;
-        if (handle->processData.inputs[0].numChannels > 0) {
-            handle->processData.inputs[0].channelBuffers32[0] = const_cast<float*>(in_l);
-        }
-        if (handle->processData.inputs[0].numChannels > 1) {
-            handle->processData.inputs[0].channelBuffers32[1] = const_cast<float*>(in_r);
+        auto& inBus = handle->processData.inputs[0];
+        inBus.silenceFlags = 0;
+        if (inBus.channelBuffers32) {
+            if (inBus.numChannels > 0 && inBus.channelBuffers32[0]) {
+                if (in_l) std::memcpy(inBus.channelBuffers32[0], in_l, bytes);
+                else std::memset(inBus.channelBuffers32[0], 0, bytes);
+            }
+            if (inBus.numChannels > 1 && inBus.channelBuffers32[1]) {
+                if (in_r) std::memcpy(inBus.channelBuffers32[1], in_r, bytes);
+                else std::memset(inBus.channelBuffers32[1], 0, bytes);
+            }
+            for (int32 ch = 2; ch < inBus.numChannels; ch++) {
+                if (inBus.channelBuffers32[ch]) {
+                    std::memset(inBus.channelBuffers32[ch], 0, bytes);
+                }
+            }
         }
     }
 
     int32 outCh = 0;
     if (handle->processData.numOutputs > 0 && handle->processData.outputs) {
-        handle->processData.outputs[0].silenceFlags = 0;
-        outCh = handle->processData.outputs[0].numChannels;
-        if (outCh > 0) handle->processData.outputs[0].channelBuffers32[0] = out_l;
-        if (outCh > 1) handle->processData.outputs[0].channelBuffers32[1] = out_r;
+        auto& outBus = handle->processData.outputs[0];
+        outBus.silenceFlags = 0;
+        outCh = outBus.numChannels;
+        if (outBus.channelBuffers32) {
+            for (int32 ch = 0; ch < outCh; ch++) {
+                if (outBus.channelBuffers32[ch]) {
+                    std::memset(outBus.channelBuffers32[ch], 0, bytes);
+                }
+            }
+        }
     }
 
     handle->processor->process(handle->processData);
 
-    if (outCh == 1 && out_l && out_r) {
-        std::memcpy(out_r, out_l, static_cast<size_t>(frames) * sizeof(float));
+    if (handle->processData.numOutputs > 0 && handle->processData.outputs) {
+        auto& outBus = handle->processData.outputs[0];
+        if (outBus.channelBuffers32) {
+            if (outCh > 0 && outBus.channelBuffers32[0] && out_l) {
+                std::memcpy(out_l, outBus.channelBuffers32[0], bytes);
+            }
+            if (outCh > 1 && outBus.channelBuffers32[1] && out_r) {
+                std::memcpy(out_r, outBus.channelBuffers32[1], bytes);
+            } else if (outCh == 1 && out_l && out_r) {
+                std::memcpy(out_r, out_l, bytes);
+            }
+        }
     }
 }
 
@@ -448,4 +507,98 @@ void aura_vst3_destroy(AuraVst3Handle* handle) {
     handle->compHandler = nullptr;
     handle->mod = nullptr;
     delete handle;
+}
+
+uint8_t* aura_vst3_get_state(AuraVst3Handle* handle, int32_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (!handle || !handle->component) return nullptr;
+
+    MemoryStream compStream;
+    uint32_t compLen = 0;
+    if (handle->component->getState(&compStream) == kResultOk && compStream.getSize() > 0) {
+        compLen = static_cast<uint32_t>(compStream.getSize());
+    }
+
+    MemoryStream ctrlStream;
+    uint32_t ctrlLen = 0;
+    if (handle->controller && handle->controller->getState(&ctrlStream) == kResultOk && ctrlStream.getSize() > 0) {
+        ctrlLen = static_cast<uint32_t>(ctrlStream.getSize());
+    }
+
+    if (compLen == 0 && ctrlLen == 0) return nullptr;
+
+    uint32_t total = 8 + compLen + ctrlLen;
+    uint8_t* buf = static_cast<uint8_t*>(std::malloc(total));
+    if (!buf) return nullptr;
+
+    std::memcpy(buf, &compLen, 4);
+    if (compLen > 0 && compStream.getData()) {
+        std::memcpy(buf + 4, compStream.getData(), compLen);
+    }
+    std::memcpy(buf + 4 + compLen, &ctrlLen, 4);
+    if (ctrlLen > 0 && ctrlStream.getData()) {
+        std::memcpy(buf + 8 + compLen, ctrlStream.getData(), ctrlLen);
+    }
+
+    if (out_len) *out_len = static_cast<int32_t>(total);
+    return buf;
+}
+
+bool aura_vst3_set_state(AuraVst3Handle* handle, const uint8_t* data, int32_t len) {
+    if (!handle || !handle->component || !data || len < 8) return false;
+
+    uint32_t compLen = 0;
+    std::memcpy(&compLen, data, 4);
+    if (4ULL + compLen + 4ULL > static_cast<uint64_t>(len)) return false;
+
+    uint32_t ctrlLen = 0;
+    std::memcpy(&ctrlLen, data + 4 + compLen, 4);
+    if (8ULL + compLen + ctrlLen > static_cast<uint64_t>(len)) return false;
+
+    if (compLen > 0) {
+        MemoryStream compStream(const_cast<uint8_t*>(data + 4), static_cast<TSize>(compLen));
+        handle->component->setState(&compStream);
+        if (handle->controller) {
+            compStream.seek(0, IBStream::kIBSeekSet, nullptr);
+            handle->controller->setComponentState(&compStream);
+        }
+    }
+
+    if (ctrlLen > 0 && handle->controller) {
+        MemoryStream ctrlStream(const_cast<uint8_t*>(data + 8 + compLen), static_cast<TSize>(ctrlLen));
+        handle->controller->setState(&ctrlStream);
+    }
+
+    return true;
+}
+
+void aura_vst3_free_buf(uint8_t* ptr) {
+    std::free(ptr);
+}
+
+bool aura_vst3_set_sample_rate(AuraVst3Handle* handle, double sample_rate) {
+    if (!handle || !handle->component || !handle->processor || sample_rate <= 0.0) return false;
+    if (handle->processing) {
+        handle->processor->setProcessing(false);
+        handle->processing = false;
+    }
+    if (handle->active) {
+        handle->component->setActive(false);
+        handle->active = false;
+    }
+
+    ProcessSetup setup{};
+    setup.processMode = kRealtime;
+    setup.symbolicSampleSize = kSample32;
+    setup.maxSamplesPerBlock = handle->maxFrames > 0 ? handle->maxFrames : 4096;
+    setup.sampleRate = sample_rate;
+
+    bool ok = (handle->processor->setupProcessing(setup) == kResultOk);
+    if (handle->component->setActive(true) == kResultOk) {
+        handle->active = true;
+    }
+    if (handle->processor->setProcessing(true) == kResultOk) {
+        handle->processing = true;
+    }
+    return ok;
 }

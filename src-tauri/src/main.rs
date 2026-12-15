@@ -2,5 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    aura_daw_lib::run()
+    if std::env::args().any(|a| a == "--scan-worker") {
+        aura_daw_lib::run_scan_worker();
+        return;
+    }
+    aura_daw_lib::run();
 }

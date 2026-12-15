@@ -14,10 +14,10 @@ import type {
   BuiltinSource,
   DiscoveredPlugin,
   DragPayload,
+  MixerRoute,
   PanelConfig,
   PanelId,
   PianoNote,
-  PlaylistClip,
   ProjectSnapshot,
   WorkspaceTab,
 } from './types/audio';
@@ -131,6 +131,8 @@ export function App() {
   const [selectedChannelId, setSelectedChannelId] = useState<number>(4);
   const [selectedMixerId, setSelectedMixerId] = useState<number>(5);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const busyCountRef = useRef(0);
 
   const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
   const [dragCursor, setDragCursor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -158,7 +160,19 @@ export function App() {
   const uiScaleRef = useRef(uiScale);
   uiScaleRef.current = uiScale;
 
-  // Глобальный запрет браузерного контекстного меню ПКМ (кроме полей ввода текста)
+  const runWithLoading = async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
+    busyCountRef.current += 1;
+    setBusyLabel(label);
+    try {
+      return await fn();
+    } finally {
+      busyCountRef.current = Math.max(0, busyCountRef.current - 1);
+      if (busyCountRef.current === 0) {
+        setBusyLabel(null);
+      }
+    }
+  };
+
   useEffect(() => {
     const onCtx = (e: MouseEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -201,7 +215,6 @@ export function App() {
     void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
   }, [selectedMixerId]);
 
-  // Железобетонная обработка внутреннего перетаскивания (никогда не залипает!)
   useEffect(() => {
     if (!activeDrag) return;
     const clear = () => setActiveDrag(null);
@@ -218,7 +231,6 @@ export function App() {
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', clear);
-    window.addEventListener('pointerup', clear);
     window.addEventListener('blur', clear);
     window.addEventListener('keydown', onKey);
     document.documentElement.addEventListener('mouseleave', clear);
@@ -226,14 +238,12 @@ export function App() {
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', clear);
-      window.removeEventListener('pointerup', clear);
       window.removeEventListener('blur', clear);
       window.removeEventListener('keydown', onKey);
       document.documentElement.removeEventListener('mouseleave', clear);
     };
   }, [activeDrag]);
 
-  // Перетаскивание файлов из Проводника Windows + живая подсветка места дропа
   useEffect(() => {
     const computePlaylistCoords = (physX: number, physY: number) => {
       const plCanvas = document.getElementById('aura-playlist-canvas');
@@ -460,11 +470,13 @@ export function App() {
     bufferSize: number
   ) => {
     setSelectedDriver(driverName);
-    const status = await invoke<AudioConfigStatus>('configure_audio', {
-      driverName,
-      deviceName,
-      bufferSize,
-    });
+    const status = await runWithLoading('Переключение аудио...', () =>
+      invoke<AudioConfigStatus>('configure_audio', {
+        driverName,
+        deviceName,
+        bufferSize,
+      })
+    );
     setAudioStatus(status);
     setSelectedDevice(status.device_name);
     setSelectedBuffer(status.buffer_size);
@@ -473,7 +485,9 @@ export function App() {
   const handleScanPlugins = async () => {
     setScanning(true);
     try {
-      const list = await invoke<DiscoveredPlugin[]>('scan_plugins');
+      const list = await runWithLoading('Сканирование плагинов...', () =>
+        invoke<DiscoveredPlugin[]>('scan_plugins')
+      );
       setPlugins(list);
     } finally {
       setScanning(false);
@@ -488,21 +502,25 @@ export function App() {
     path: string,
     pluginId: string,
     name: string,
-    isInstrument: boolean
+    isInstrument: boolean,
+    replaceFxIndex: number | null = null
   ) => {
     setActiveDrag(null);
     setStatusError(null);
     try {
-      const snap = await invoke<ProjectSnapshot>('load_plugin', {
-        targetChannelId,
-        targetMixerId,
-        replaceChannel,
-        format,
-        path,
-        pluginId,
-        name,
-        isInstrument,
-      });
+      const snap = await runWithLoading(`Загрузка ${name}...`, () =>
+        invoke<ProjectSnapshot>('load_plugin', {
+          targetChannelId,
+          targetMixerId,
+          replaceChannel,
+          replaceFxIndex,
+          format,
+          path,
+          pluginId,
+          name,
+          isInstrument,
+        })
+      );
       setProject(snap);
       if (isInstrument && snap.channels.length > 0) {
         const target = replaceChannel
@@ -521,8 +539,11 @@ export function App() {
   const handleLoadSampleToChannel = async (path: string, channelId: number | null) => {
     setActiveDrag(null);
     setStatusError(null);
+    const labelName = path.split(/[/\\]/).pop() ?? 'сэмпл';
     try {
-      const snap = await invoke<ProjectSnapshot>('load_sample_to_channel', { path, channelId });
+      const snap = await runWithLoading(`Загрузка ${labelName}...`, () =>
+        invoke<ProjectSnapshot>('load_sample_to_channel', { path, channelId })
+      );
       setProject(snap);
       if (channelId === null && snap.channels.length > 0) {
         const last = snap.channels[snap.channels.length - 1];
@@ -534,15 +555,26 @@ export function App() {
     }
   };
 
-  const handleAddAudioClipToPlaylist = async (path: string, lane: number, startBeat: number) => {
+  const handleAddAudioClipToPlaylist = async (
+    path: string,
+    lane: number,
+    startBeat: number,
+    opts?: { mixerTrack?: number; volume?: number; pitchCents?: number }
+  ) => {
     setActiveDrag(null);
     setStatusError(null);
+    const labelName = path.split(/[/\\]/).pop() ?? 'аудио';
     try {
-      const snap = await invoke<ProjectSnapshot>('add_audio_clip_to_playlist', {
-        path,
-        lane,
-        startBeat,
-      });
+      const snap = await runWithLoading(`Декодирование ${labelName}...`, () =>
+        invoke<ProjectSnapshot>('add_audio_clip_to_playlist', {
+          path,
+          lane,
+          startBeat,
+          mixerTrack: opts?.mixerTrack ?? null,
+          volume: opts?.volume ?? null,
+          pitchCents: opts?.pitchCents ?? null,
+        })
+      );
       setProject(snap);
     } catch (err) {
       setStatusError(String(err));
@@ -556,8 +588,16 @@ export function App() {
   const handleOpenProject = async () => {
     setStatusError(null);
     try {
-      const snap = await invoke<ProjectSnapshot | null>('open_project_file');
-      if (snap) setProject(snap);
+      const snap = await runWithLoading('Открытие проекта и плагинов...', () =>
+        invoke<ProjectSnapshot | null>('open_project_file')
+      );
+      if (snap) {
+        setProject(snap);
+        if (snap.channels.length > 0) {
+          setSelectedChannelId(snap.channels[0].id);
+          setSelectedMixerId(snap.channels[0].mixer_track);
+        }
+      }
     } catch (err) {
       setStatusError(String(err));
     }
@@ -566,7 +606,9 @@ export function App() {
   const handleSaveProject = async (saveAs: boolean) => {
     setStatusError(null);
     try {
-      await invoke<string | null>('save_project_file', { saveAs });
+      await runWithLoading('Сохранение проекта...', () =>
+        invoke<string | null>('save_project_file', { saveAs })
+      );
     } catch (err) {
       setStatusError(String(err));
     }
@@ -584,9 +626,11 @@ export function App() {
       case 'playlist':
         return (
           <Playlist
+            isFocused={focusedPanelId === 'playlist'}
             patterns={patterns}
             clips={project?.clips ?? []}
             audioClips={project?.audio_clips ?? []}
+            mixerTracks={mixerTracks}
             activePatternId={project?.active_pattern_id ?? 0}
             songMode={project?.song_mode ?? true}
             activeDrag={activeDrag}
@@ -609,20 +653,17 @@ export function App() {
                 setProject
               )
             }
-            onUpsertClip={(clip: PlaylistClip) =>
-              void invoke<ProjectSnapshot>('upsert_playlist_clip', { clip }).then(setProject)
-            }
-            onDeleteClip={(clipId) =>
-              void invoke<ProjectSnapshot>('delete_playlist_clip', { clipId }).then(setProject)
+            onSetPlaylistState={(nextClips, nextAudio) =>
+              void invoke<ProjectSnapshot>('set_playlist_state', {
+                clips: nextClips,
+                audioClips: nextAudio,
+              }).then(setProject)
             }
             onUpdateAudioClip={(clip: AudioClipInfo) =>
               void invoke<ProjectSnapshot>('update_audio_clip', { clip }).then(setProject)
             }
-            onDeleteAudioClip={(clipId) =>
-              void invoke<ProjectSnapshot>('delete_audio_clip', { clipId }).then(setProject)
-            }
-            onDropAudioFile={(path, lane, startBeat) =>
-              void handleAddAudioClipToPlaylist(path, lane, startBeat)
+            onDropAudioFile={(path, lane, startBeat, opts) =>
+              void handleAddAudioClipToPlaylist(path, lane, startBeat, opts)
             }
             onSeek={(beat) => void invoke('seek_beats', { beat })}
           />
@@ -631,6 +672,7 @@ export function App() {
         return (
           <PatternMatrix
             channels={channels}
+            mixerTracks={mixerTracks}
             pattern={activePattern}
             selectedChannelId={selectedChannelId}
             activeDrag={activeDrag}
@@ -676,20 +718,48 @@ export function App() {
                 })
                 .catch((err) => setStatusError(String(err)))
             }
+            onDeleteChannel={(chId) =>
+              void invoke<ProjectSnapshot>('delete_channel', { channelId: chId })
+                .then((snap) => {
+                  setProject(snap);
+                  if (selectedChannelId === chId || selectedChannelId >= snap.channels.length) {
+                    const fallback = snap.channels[Math.max(0, snap.channels.length - 1)];
+                    if (fallback) {
+                      setSelectedChannelId(fallback.id);
+                      setSelectedMixerId(fallback.mixer_track);
+                    }
+                  }
+                })
+                .catch((err) => setStatusError(String(err)))
+            }
             onDropSampleToChannel={(path, chId) => void handleLoadSampleToChannel(path, chId)}
             onDropPluginToChannel={(chId, plug) => {
               const replace = chId !== null;
               const target = chId !== null ? chId : 999;
-loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plug.pluginId, plug.name, true);
+              void loadPluginInternal(
+                plug.format,
+                target,
+                selectedMixerId,
+                replace,
+                plug.path,
+                plug.pluginId,
+                plug.name,
+                true,
+                null
+              );
             }}
           />
         );
       case 'pianoroll':
         return (
           <PianoRoll
+            isFocused={focusedPanelId === 'pianoroll'}
             channels={channels}
             channel={selectedChannel}
             pattern={activePattern}
+            songMode={project?.song_mode ?? true}
+            clips={project?.clips ?? []}
+            audioClips={project?.audio_clips ?? []}
             onSelectChannel={(chId) => {
               setSelectedChannelId(chId);
               const ch = channels.find((c) => c.id === chId);
@@ -722,6 +792,30 @@ loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plu
                 solo: next.solo,
               }).then(setProject);
             }}
+            onAddMixerTrack={(isSend) =>
+              void invoke<ProjectSnapshot>('add_mixer_track', { isSend, name: null })
+                .then((snap) => {
+                  setProject(snap);
+                  const added = snap.mixer_tracks[snap.mixer_tracks.length - 1];
+                  if (added) setSelectedMixerId(added.id);
+                })
+                .catch((err) => setStatusError(String(err)))
+            }
+            onDeleteMixerTrack={(mixerId) =>
+              void invoke<ProjectSnapshot>('delete_mixer_track', { mixerId })
+                .then((snap) => {
+                  setProject(snap);
+                  if (selectedMixerId === mixerId || selectedMixerId >= snap.mixer_tracks.length) {
+                    setSelectedMixerId(0);
+                  }
+                })
+                .catch((err) => setStatusError(String(err)))
+            }
+            onUpdateMixerRoutes={(mixerId, routes: MixerRoute[]) =>
+              void invoke<ProjectSnapshot>('set_mixer_routes', { mixerId, routes })
+                .then(setProject)
+                .catch((err) => setStatusError(String(err)))
+            }
             onOpenFxGui={(instanceId) =>
               void invoke('open_plugin_gui', { instanceId }).catch((err) =>
                 setStatusError(String(err))
@@ -732,11 +826,39 @@ loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plu
                 setProject
               )
             }
+            onMoveFx={(mixerId, fromIdx, toIdx) =>
+              void invoke<ProjectSnapshot>('move_fx', { mixerId, fromIdx, toIdx }).then(
+                setProject
+              )
+            }
+            onReplaceFx={(mixerId, replaceIdx, plug) =>
+              void loadPluginInternal(
+                plug.format,
+                selectedChannelId,
+                mixerId,
+                false,
+                plug.path,
+                plug.pluginId,
+                plug.name,
+                false,
+                replaceIdx
+              )
+            }
             onRemoveFx={(instanceId) =>
               void invoke<ProjectSnapshot>('remove_fx', { instanceId }).then(setProject)
             }
             onDropPluginOnMixer={(mixerId, plug) =>
-              loadPluginInternal(plug.format, selectedChannelId, mixerId, false, plug.path, plug.pluginId, plug.name, false) 
+              void loadPluginInternal(
+                plug.format,
+                selectedChannelId,
+                mixerId,
+                false,
+                plug.path,
+                plug.pluginId,
+                plug.name,
+                false,
+                null
+              )
             }
           />
         );
@@ -854,6 +976,12 @@ loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plu
         </div>
 
         <div className="dock-right">
+          {busyLabel && (
+            <span className="busy-pill">
+              <span className="busy-spinner" />
+              {busyLabel}
+            </span>
+          )}
           {statusError && <span className="inline-err">{statusError}</span>}
           <button
             className="scale-btn"
@@ -886,7 +1014,17 @@ loadPluginInternal(plug.format, target, selectedMixerId, replace, plug.path, plu
           onToggleCollapse={() => setBrowserCollapsed((v) => !v)}
           onScan={() => void handleScanPlugins()}
           onLoadPlugin={(p) =>
-            void loadPluginInternal(p.format, selectedChannelId, selectedMixerId, false, p.path, p.id, p.name, p.is_instrument)
+            void loadPluginInternal(
+              p.format,
+              selectedChannelId,
+              selectedMixerId,
+              false,
+              p.path,
+              p.id,
+              p.name,
+              p.is_instrument,
+              null
+            )
           }
           onLoadSampleToChannel={(path) => void handleLoadSampleToChannel(path, null)}
           onAddSampleToPlaylist={(path) => void handleAddAudioClipToPlaylist(path, 2, 0)}

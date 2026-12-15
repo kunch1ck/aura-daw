@@ -4,6 +4,7 @@ import {
   getPatternAutoLengthBeats,
   type AudioClipInfo,
   type DragPayload,
+  type MixerTrackInfo,
   type PatternData,
   type PlaylistClip,
 } from '../types/audio';
@@ -15,9 +16,11 @@ export interface PlaylistDropGhost {
 }
 
 interface PlaylistProps {
+  isFocused: boolean;
   patterns: PatternData[];
   clips: PlaylistClip[];
   audioClips: AudioClipInfo[];
+  mixerTracks: MixerTrackInfo[];
   activePatternId: number;
   songMode: boolean;
   activeDrag: DragPayload | null;
@@ -27,16 +30,37 @@ interface PlaylistProps {
   onCreatePattern: (name: string) => void;
   onDeletePattern: (id: number) => void;
   onSplitPattern: (id: number) => void;
-  onUpsertClip: (clip: PlaylistClip) => void;
-  onDeleteClip: (clipId: number) => void;
+  onSetPlaylistState: (clips: PlaylistClip[], audioClips: AudioClipInfo[]) => void;
   onUpdateAudioClip: (clip: AudioClipInfo) => void;
-  onDeleteAudioClip: (clipId: number) => void;
-  onDropAudioFile: (path: string, lane: number, startBeat: number) => void;
+  onDropAudioFile: (
+    path: string,
+    lane: number,
+    startBeat: number,
+    opts?: { mixerTrack?: number; volume?: number; pitchCents?: number }
+  ) => void;
   onSeek: (beat: number) => void;
+}
+
+interface PlaylistStateSnapshot {
+  clips: PlaylistClip[];
+  audioClips: AudioClipInfo[];
+}
+
+interface AudioPreset {
+  name: string;
+  file_path: string;
+  mixer_track: number;
+  volume: number;
+  pitch_cents: number;
 }
 
 const HEADER_W = 108;
 const RULER_H = 24;
+
+let playlistClipboard: {
+  patterns: PlaylistClip[];
+  audio: AudioClipInfo[];
+} = { patterns: [], audio: [] };
 
 function sampleEnvelopeAt(arr: number[], posFloat: number): number {
   const n = arr.length;
@@ -80,7 +104,6 @@ function drawDawWaveform(
     let rMax = 0;
 
     if (binsPerPx <= 1.0) {
-      // При сильном зуме плавно интерполируем между точками — никаких квадратных ступенек!
       const pos = (px / w) * (n - 1);
       hi = sampleEnvelopeAt(maxs, pos);
       lo = sampleEnvelopeAt(mins, pos);
@@ -112,9 +135,11 @@ function drawDawWaveform(
 }
 
 export function Playlist({
+  isFocused,
   patterns,
   clips,
   audioClips,
+  mixerTracks,
   activePatternId,
   songMode,
   activeDrag,
@@ -124,19 +149,27 @@ export function Playlist({
   onCreatePattern,
   onDeletePattern,
   onSplitPattern,
-  onUpsertClip,
-  onDeleteClip,
+  onSetPlaylistState,
   onUpdateAudioClip,
-  onDeleteAudioClip,
   onDropAudioFile,
   onSeek,
 }: PlaylistProps) {
+  const [pickerTab, setPickerTab] = useState<'patterns' | 'audio'>('patterns');
+  const [paintKind, setPaintKind] = useState<'pattern' | 'audio'>('pattern');
+  const [selectedAudioPath, setSelectedAudioPath] = useState<string | null>(null);
+  const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
+  const [audioBank, setAudioBank] = useState<AudioPreset[]>([]);
+
   const [tool, setTool] = useState<'draw' | 'erase'>('draw');
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [snapBeats, setSnapBeats] = useState<number>(1);
   const [pxPerBeat, setPxPerBeat] = useState<number>(32);
   const [laneHeight, setLaneHeight] = useState<number>(64);
+
   const [localClips, setLocalClips] = useState<PlaylistClip[]>(clips);
   const [localAudioClips, setLocalAudioClips] = useState<AudioClipInfo[]>(audioClips);
+  const [selPatIds, setSelPatIds] = useState<Set<number>>(new Set());
+  const [selAudIds, setSelAudIds] = useState<Set<number>>(new Set());
   const [internalGhost, setInternalGhost] = useState<PlaylistDropGhost | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -145,23 +178,87 @@ export function Playlist({
   const scrollRef = useRef({ x: 0, y: 0 });
   const playheadRef = useRef(0);
 
+  const localClipsRef = useRef<PlaylistClip[]>(clips);
+  const localAudioRef = useRef<AudioClipInfo[]>(audioClips);
+  const committedRef = useRef<PlaylistStateSnapshot>({ clips, audioClips });
+  const undoStackRef = useRef<PlaylistStateSnapshot[]>([]);
+  const redoStackRef = useRef<PlaylistStateSnapshot[]>([]);
+  const selPatRef = useRef<Set<number>>(new Set());
+  const selAudRef = useRef<Set<number>>(new Set());
+  const nextTempIdRef = useRef<number>(900000);
+
   const miniMetaRef = useRef({ totalBeats: 64, viewBeats: 16 });
   const miniDraggingRef = useRef(false);
 
-  const dragRef = useRef<{
-    kind: 'move' | 'resize';
-    clipType: 'pattern' | 'audio';
-    clipId: number;
-    beatOffset: number;
+  const marqueeRef = useRef<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
   } | null>(null);
 
-  useEffect(() => {
-    setLocalClips(clips);
-  }, [clips]);
+  const erasingRef = useRef<{ active: boolean; changed: boolean }>({
+    active: false,
+    changed: false,
+  });
+
+  const dragRef = useRef<{
+    kind: 'move' | 'resize';
+    anchorType: 'pattern' | 'audio';
+    anchorId: number;
+    anchorStartBeat: number;
+    anchorLane: number;
+    anchorEndBeat: number;
+    beatOffset: number;
+    patOrig: Map<number, { lane: number; start_beat: number; duration_beats: number }>;
+    audOrig: Map<number, { lane: number; start_beat: number; duration_beats: number }>;
+  } | null>(null);
+
+  const panRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const setClipsBoth = (next: PlaylistClip[]) => {
+    localClipsRef.current = next;
+    setLocalClips(next);
+  };
+
+  const setAudioBoth = (next: AudioClipInfo[]) => {
+    localAudioRef.current = next;
+    setLocalAudioClips(next);
+  };
+
+  const setSelBoth = (pats: Set<number>, auds: Set<number>) => {
+    selPatRef.current = pats;
+    selAudRef.current = auds;
+    setSelPatIds(pats);
+    setSelAudIds(auds);
+  };
 
   useEffect(() => {
-    setLocalAudioClips(audioClips);
-  }, [audioClips]);
+    committedRef.current = { clips, audioClips };
+    setClipsBoth(clips);
+    setAudioBoth(audioClips);
+
+    // Пополняем библиотеку Audio Clips проекта уникальными звуками
+    setAudioBank((prev) => {
+      const map = new Map<string, AudioPreset>();
+      for (const item of prev) map.set(item.file_path, item);
+      for (const ac of audioClips) {
+        map.set(ac.file_path, {
+          name: ac.name,
+          file_path: ac.file_path,
+          mixer_track: ac.mixer_track ?? 0,
+          volume: ac.volume ?? 0.85,
+          pitch_cents: ac.pitch_cents ?? 0,
+        });
+      }
+      return Array.from(map.values());
+    });
+  }, [clips, audioClips]);
 
   useEffect(() => {
     if (!activeDrag) setInternalGhost(null);
@@ -173,11 +270,180 @@ export function Playlist({
     });
   }, []);
 
+  const commitPlaylist = (nextClips: PlaylistClip[], nextAudio: AudioClipInfo[], recordUndo = true) => {
+    if (recordUndo) {
+      undoStackRef.current.push(committedRef.current);
+      if (undoStackRef.current.length > 50) undoStackRef.current.shift();
+      redoStackRef.current = [];
+    }
+    committedRef.current = { clips: nextClips, audioClips: nextAudio };
+    setClipsBoth(nextClips);
+    setAudioBoth(nextAudio);
+    onSetPlaylistState(nextClips, nextAudio);
+  };
+
   const songAutoLen = Math.max(
     16,
     ...localClips.map((c) => Math.ceil((c.start_beat + c.duration_beats - 1e-5) / 4) * 4),
     ...localAudioClips.map((c) => Math.ceil((c.start_beat + c.duration_beats - 1e-5) / 4) * 4)
   );
+
+  // Горячие клавиши Playlist (работают на русской и английской раскладке только в фокусе Playlist)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isFocused) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+      if (e.ctrlKey || e.metaKey) {
+        if (e.code === 'KeyA') {
+          e.preventDefault();
+          setSelBoth(
+            new Set(localClipsRef.current.map((c) => c.id)),
+            new Set(localAudioRef.current.map((a) => a.id))
+          );
+          return;
+        }
+        if (e.code === 'KeyZ' && !e.shiftKey) {
+          e.preventDefault();
+          const prev = undoStackRef.current.pop();
+          if (prev) {
+            redoStackRef.current.push(committedRef.current);
+            setSelBoth(new Set(), new Set());
+            commitPlaylist(prev.clips, prev.audioClips, false);
+          }
+          return;
+        }
+        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
+          e.preventDefault();
+          const next = redoStackRef.current.pop();
+          if (next) {
+            undoStackRef.current.push(committedRef.current);
+            setSelBoth(new Set(), new Set());
+            commitPlaylist(next.clips, next.audioClips, false);
+          }
+          return;
+        }
+        if (e.code === 'KeyC') {
+          e.preventDefault();
+          const sp = selPatRef.current;
+          const sa = selAudRef.current;
+          const pList = localClipsRef.current.filter((c) => sp.has(c.id));
+          const aList = localAudioRef.current.filter((a) => sa.has(a.id));
+          if (pList.length > 0 || aList.length > 0) {
+            playlistClipboard = {
+              patterns: pList.map((c) => ({ ...c })),
+              audio: aList.map((a) => ({ ...a })),
+            };
+          }
+          return;
+        }
+        if (e.code === 'KeyV') {
+          e.preventDefault();
+          const { patterns: cpP, audio: cpA } = playlistClipboard;
+          if (cpP.length === 0 && cpA.length === 0) return;
+
+          const allStarts = [...cpP.map((c) => c.start_beat), ...cpA.map((a) => a.start_beat)];
+          const allEnds = [
+            ...cpP.map((c) => c.start_beat + c.duration_beats),
+            ...cpA.map((a) => a.start_beat + a.duration_beats),
+          ];
+          const minStart = Math.min(...allStarts);
+          const maxEnd = Math.max(...allEnds);
+          const rawSpan = maxEnd - minStart;
+          const shift = Math.max(4, Math.ceil(rawSpan / 4 - 1e-5) * 4);
+
+          const newPatIds = new Set<number>();
+          const newAudIds = new Set<number>();
+          const addedP = cpP.map((c) => {
+            const id = nextTempIdRef.current++;
+            newPatIds.add(id);
+            return { ...c, id, start_beat: c.start_beat + shift };
+          });
+          const addedA = cpA.map((a) => {
+            const id = nextTempIdRef.current++;
+            newAudIds.add(id);
+            return { ...a, id, start_beat: a.start_beat + shift };
+          });
+
+          setSelBoth(newPatIds, newAudIds);
+          commitPlaylist(
+            [...localClipsRef.current, ...addedP],
+            [...localAudioRef.current, ...addedA]
+          );
+          return;
+        }
+        if (e.code === 'KeyB') {
+          e.preventDefault();
+          const sp = selPatRef.current;
+          const sa = selAudRef.current;
+          const hasSel = sp.size > 0 || sa.size > 0;
+          const srcP = hasSel
+            ? localClipsRef.current.filter((c) => sp.has(c.id))
+            : localClipsRef.current;
+          const srcA = hasSel
+            ? localAudioRef.current.filter((a) => sa.has(a.id))
+            : localAudioRef.current;
+          if (srcP.length === 0 && srcA.length === 0) return;
+
+          const allStarts = [...srcP.map((c) => c.start_beat), ...srcA.map((a) => a.start_beat)];
+          const allEnds = [
+            ...srcP.map((c) => c.start_beat + c.duration_beats),
+            ...srcA.map((a) => a.start_beat + a.duration_beats),
+          ];
+          const minStart = Math.min(...allStarts);
+          const maxEnd = Math.max(...allEnds);
+          const rawSpan = maxEnd - minStart;
+          const shift = hasSel
+            ? rawSpan < 1
+              ? rawSpan
+              : Math.ceil(rawSpan / 4 - 1e-5) * 4
+            : songAutoLen;
+
+          const newPatIds = new Set<number>();
+          const newAudIds = new Set<number>();
+          const addedP = srcP.map((c) => {
+            const id = nextTempIdRef.current++;
+            newPatIds.add(id);
+            return { ...c, id, start_beat: c.start_beat + shift };
+          });
+          const addedA = srcA.map((a) => {
+            const id = nextTempIdRef.current++;
+            newAudIds.add(id);
+            return { ...a, id, start_beat: a.start_beat + shift };
+          });
+
+          setSelBoth(newPatIds, newAudIds);
+          commitPlaylist(
+            [...localClipsRef.current, ...addedP],
+            [...localAudioRef.current, ...addedA]
+          );
+          return;
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        const sp = selPatRef.current;
+        const sa = selAudRef.current;
+        if (sp.size > 0 || sa.size > 0) {
+          e.preventDefault();
+          const nextP = localClipsRef.current.filter((c) => !sp.has(c.id));
+          const nextA = localAudioRef.current.filter((a) => !sa.has(a.id));
+          setSelBoth(new Set(), new Set());
+          commitPlaylist(nextP, nextA);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setSelBoth(new Set(), new Set());
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFocused, songAutoLen]);
 
   const activeGhost = externalGhost ?? internalGhost;
 
@@ -226,7 +492,6 @@ export function Playlist({
       const miniTotalBeats = Math.max(64, songAutoLen + 16, viewStartBeat + viewBeats + 12);
       miniMetaRef.current = { totalBeats: miniTotalBeats, viewBeats };
 
-      // === 1. МИНИ-КАРТА С ПОДСВЕЧЕННОЙ РАМКОЙ КАМЕРЫ ===
       mctx.save();
       mctx.scale(dpr, dpr);
       mctx.fillStyle = '#0d1118';
@@ -254,7 +519,6 @@ export function Playlist({
         mctx.fillRect(x, y, w, 2.5);
       }
 
-      // Видимое окно камеры на мини-карте
       const vx = (viewStartBeat / miniTotalBeats) * mw;
       const vw = Math.max(12, (viewBeats / miniTotalBeats) * mw);
       mctx.fillStyle = 'rgba(34, 211, 238, 0.16)';
@@ -274,7 +538,6 @@ export function Playlist({
       }
       mctx.restore();
 
-      // === 2. ТАЙМЛАЙН ===
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.fillStyle = '#11151d';
@@ -323,24 +586,25 @@ export function Playlist({
         const h = laneHeight - 6;
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
 
+        const isSel = selPatIds.has(c.id);
         const pat = patterns.find((p) => p.id === c.pattern_id);
         const color = pat?.color ?? '#22d3ee';
         const patLen = getPatternAutoLengthBeats(pat);
 
-        ctx.fillStyle = 'rgba(26, 33, 46, 0.92)';
+        ctx.fillStyle = isSel ? 'rgba(65, 22, 42, 0.9)' : 'rgba(26, 33, 46, 0.92)';
         ctx.beginPath();
         ctx.roundRect(x, y, w, h, 5);
         ctx.fill();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = isSel ? '#ffffff' : color;
+        ctx.lineWidth = isSel ? 2.1 : 1.4;
         ctx.stroke();
 
-        ctx.fillStyle = color;
+        ctx.fillStyle = isSel ? '#f43f5e' : color;
         ctx.beginPath();
         ctx.roundRect(x, y, w, 13, [5, 5, 0, 0]);
         ctx.fill();
 
-        ctx.fillStyle = '#081018';
+        ctx.fillStyle = isSel ? '#ffffff' : '#081018';
         ctx.font = 'bold 10px Inter, sans-serif';
         ctx.fillText(pat ? pat.name : `Pat ${c.pattern_id + 1}`, x + 6, y + 10);
 
@@ -375,12 +639,14 @@ export function Playlist({
         const h = laneHeight - 6;
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
 
-        ctx.fillStyle = 'rgba(11, 28, 28, 0.92)';
+        const isSel = selAudIds.has(ac.id);
+        const isActiveInspector = ac.id === selectedAudioClipId;
+        ctx.fillStyle = isSel ? 'rgba(55, 22, 38, 0.9)' : 'rgba(11, 28, 28, 0.92)';
         ctx.beginPath();
         ctx.roundRect(x, y, w, h, 5);
         ctx.fill();
-        ctx.strokeStyle = ac.color;
-        ctx.lineWidth = 1.3;
+        ctx.strokeStyle = isSel ? '#ffffff' : isActiveInspector ? '#22d3ee' : ac.color;
+        ctx.lineWidth = isSel || isActiveInspector ? 2 : 1.3;
         ctx.stroke();
 
         ctx.save();
@@ -390,11 +656,13 @@ export function Playlist({
 
         drawDawWaveform(ctx, x, y + 13, w, h - 14, ac.peaks_min, ac.peaks_max, ac.peaks_rms, cw);
 
-        ctx.fillStyle = 'rgba(16, 185, 129, 0.85)';
+        ctx.fillStyle = isSel ? '#f43f5e' : 'rgba(16, 185, 129, 0.85)';
         ctx.fillRect(x, y, w, 13);
-        ctx.fillStyle = '#042f2e';
+        ctx.fillStyle = isSel ? '#ffffff' : '#042f2e';
         ctx.font = 'bold 10px Inter, sans-serif';
-        ctx.fillText(`🎵 ${ac.name}`, x + 5, y + 10);
+        const mixLbl = (ac.mixer_track ?? 0) === 0 ? 'M' : `In${ac.mixer_track}`;
+        const pitchLbl = (ac.pitch_cents ?? 0) !== 0 ? ` ${ac.pitch_cents! > 0 ? '+' : ''}${Math.round(ac.pitch_cents!)}ct` : '';
+        ctx.fillText(`🎵 ${ac.name} [${mixLbl}${pitchLbl}]`, x + 5, y + 10);
         ctx.restore();
       }
 
@@ -421,6 +689,19 @@ export function Playlist({
           gx + 6,
           gy + 22
         );
+      }
+
+      const mq = marqueeRef.current;
+      if (mq) {
+        const mx = Math.min(mq.startX, mq.curX);
+        const my = Math.min(mq.startY, mq.curY);
+        const mw = Math.abs(mq.curX - mq.startX);
+        const mh = Math.abs(mq.curY - mq.startY);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+        ctx.fillRect(mx, my, mw, mh);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(mx, my, mw, mh);
       }
 
       if (songMode) {
@@ -481,7 +762,19 @@ export function Playlist({
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [localClips, localAudioClips, patterns, songAutoLen, songMode, pxPerBeat, laneHeight, activeGhost]);
+  }, [
+    localClips,
+    localAudioClips,
+    selPatIds,
+    selAudIds,
+    selectedAudioClipId,
+    patterns,
+    songAutoLen,
+    songMode,
+    pxPerBeat,
+    laneHeight,
+    activeGhost,
+  ]);
 
   const syncDataset = () => {
     if (canvasRef.current) {
@@ -490,7 +783,19 @@ export function Playlist({
     }
   };
 
-  const snapBeat = (b: number) => Math.max(0, Math.round(b / snapBeats) * snapBeats);
+  const snapBeatVal = (b: number, altKey: boolean) => {
+    if (snapEnabled && !altKey) {
+      return Math.max(0, Math.round(b / snapBeats) * snapBeats);
+    }
+    return Math.max(0, Math.round(b * 20) / 20);
+  };
+
+  const snapFloorVal = (b: number, altKey: boolean) => {
+    if (snapEnabled && !altKey) {
+      return Math.max(0, Math.floor(b / snapBeats) * snapBeats);
+    }
+    return Math.max(0, Math.round(b * 20) / 20);
+  };
 
   const coordsFromClient = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -517,7 +822,86 @@ export function Playlist({
     syncDataset();
   };
 
+  const eraseClipAt = (lane: number, beat: number) => {
+    const hitA = [...localAudioRef.current]
+      .reverse()
+      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
+    if (hitA) {
+      setAudioBoth(localAudioRef.current.filter((c) => c.id !== hitA.id));
+      if (selAudRef.current.has(hitA.id)) {
+        const nextSa = new Set(selAudRef.current);
+        nextSa.delete(hitA.id);
+        setSelBoth(selPatRef.current, nextSa);
+      }
+      erasingRef.current.changed = true;
+      return;
+    }
+
+    const hitP = [...localClipsRef.current]
+      .reverse()
+      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
+    if (hitP) {
+      setClipsBoth(localClipsRef.current.filter((c) => c.id !== hitP.id));
+      if (selPatRef.current.has(hitP.id)) {
+        const nextSp = new Set(selPatRef.current);
+        nextSp.delete(hitP.id);
+        setSelBoth(nextSp, selAudRef.current);
+      }
+      erasingRef.current.changed = true;
+    }
+  };
+
+  const finishInteraction = () => {
+    if (erasingRef.current.active) {
+      const changed = erasingRef.current.changed;
+      erasingRef.current = { active: false, changed: false };
+      if (changed) {
+        commitPlaylist(localClipsRef.current, localAudioRef.current);
+      }
+    }
+    if (marqueeRef.current) {
+      marqueeRef.current = null;
+    }
+    if (dragRef.current) {
+      dragRef.current = null;
+      commitPlaylist(localClipsRef.current, localAudioRef.current);
+    }
+  };
+
+  const attachWindowMouseUp = () => {
+    const onWinUp = () => {
+      window.removeEventListener('mouseup', onWinUp);
+      finishInteraction();
+    };
+    window.addEventListener('mouseup', onWinUp);
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      panRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: scrollRef.current.x,
+        origY: scrollRef.current.y,
+      };
+      const onWinMove = (ev: MouseEvent) => {
+        const p = panRef.current;
+        if (!p) return;
+        scrollRef.current.x = Math.max(0, p.origX - (ev.clientX - p.startX));
+        scrollRef.current.y = Math.max(0, p.origY - (ev.clientY - p.startY));
+        syncDataset();
+      };
+      const onWinUp = () => {
+        panRef.current = null;
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', onWinUp);
+      };
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', onWinUp);
+      return;
+    }
+
     if (activeDrag) return;
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
 
@@ -527,62 +911,139 @@ export function Playlist({
     }
     if (x < HEADER_W || y < RULER_H) return;
 
-    const hitAudio = [...localAudioClips]
-      .reverse()
-      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
-
-    if (hitAudio) {
-      if (e.button === 2 || tool === 'erase') {
-        onDeleteAudioClip(hitAudio.id);
-        return;
-      }
-      const rightEdgeX =
-        HEADER_W + (hitAudio.start_beat + hitAudio.duration_beats) * pxPerBeat - scrollRef.current.x;
-      dragRef.current = {
-        kind: x >= rightEdgeX - 8 && x <= rightEdgeX + 2 ? 'resize' : 'move',
-        clipType: 'audio',
-        clipId: hitAudio.id,
-        beatOffset: beat - hitAudio.start_beat,
-      };
-      return;
-    }
-
-    const hit = [...localClips]
-      .reverse()
-      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
-
     if (e.button === 2 || tool === 'erase') {
-      if (hit) onDeleteClip(hit.id);
+      erasingRef.current = { active: true, changed: false };
+      eraseClipAt(lane, beat);
+      attachWindowMouseUp();
       return;
     }
 
-    if (hit) {
+    if (e.button !== 0) return;
+
+    const hitAudio = [...localAudioRef.current]
+      .reverse()
+      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
+    const hitPat = hitAudio
+      ? null
+      : [...localClipsRef.current]
+          .reverse()
+          .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
+
+    if (e.ctrlKey || e.metaKey) {
+      if (hitAudio) {
+        const nextA = new Set(selAudRef.current);
+        if (nextA.has(hitAudio.id)) nextA.delete(hitAudio.id);
+        else nextA.add(hitAudio.id);
+        setSelBoth(selPatRef.current, nextA);
+        setSelectedAudioClipId(hitAudio.id);
+        setSelectedAudioPath(hitAudio.file_path);
+      } else if (hitPat) {
+        const nextP = new Set(selPatRef.current);
+        if (nextP.has(hitPat.id)) nextP.delete(hitPat.id);
+        else nextP.add(hitPat.id);
+        setSelBoth(nextP, selAudRef.current);
+      } else {
+        marqueeRef.current = { startX: x, startY: y, curX: x, curY: y };
+        setSelBoth(new Set(), new Set());
+        attachWindowMouseUp();
+      }
+      return;
+    }
+
+    if (hitAudio || hitPat) {
+      let sp = selPatRef.current;
+      let sa = selAudRef.current;
+
+      if (hitAudio) {
+        setSelectedAudioClipId(hitAudio.id);
+        setSelectedAudioPath(hitAudio.file_path);
+        setPaintKind('audio');
+        if (!sa.has(hitAudio.id)) {
+          sp = new Set();
+          sa = new Set([hitAudio.id]);
+          setSelBoth(sp, sa);
+        }
+      } else if (hitPat) {
+        onSelectPattern(hitPat.pattern_id);
+        setPaintKind('pattern');
+        if (!sp.has(hitPat.id)) {
+          sp = new Set([hitPat.id]);
+          sa = new Set();
+          setSelBoth(sp, sa);
+        }
+      }
+
+      const anchor = hitAudio ?? hitPat!;
       const rightEdgeX =
-        HEADER_W + (hit.start_beat + hit.duration_beats) * pxPerBeat - scrollRef.current.x;
+        HEADER_W + (anchor.start_beat + anchor.duration_beats) * pxPerBeat - scrollRef.current.x;
+      const isResize = x >= rightEdgeX - 8 && x <= rightEdgeX + 2;
+
+      const patOrig = new Map<number, { lane: number; start_beat: number; duration_beats: number }>();
+      for (const c of localClipsRef.current) {
+        if (sp.has(c.id)) {
+          patOrig.set(c.id, { lane: c.lane, start_beat: c.start_beat, duration_beats: c.duration_beats });
+        }
+      }
+      const audOrig = new Map<number, { lane: number; start_beat: number; duration_beats: number }>();
+      for (const a of localAudioRef.current) {
+        if (sa.has(a.id)) {
+          audOrig.set(a.id, { lane: a.lane, start_beat: a.start_beat, duration_beats: a.duration_beats });
+        }
+      }
+
       dragRef.current = {
-        kind: x >= rightEdgeX - 8 && x <= rightEdgeX + 2 ? 'resize' : 'move',
-        clipType: 'pattern',
-        clipId: hit.id,
-        beatOffset: beat - hit.start_beat,
+        kind: isResize ? 'resize' : 'move',
+        anchorType: hitAudio ? 'audio' : 'pattern',
+        anchorId: anchor.id,
+        anchorStartBeat: anchor.start_beat,
+        anchorLane: anchor.lane,
+        anchorEndBeat: anchor.start_beat + anchor.duration_beats,
+        beatOffset: beat - anchor.start_beat,
+        patOrig,
+        audOrig,
       };
-      onSelectPattern(hit.pattern_id);
+      attachWindowMouseUp();
+      return;
+    }
+
+    // Пустое место -> снимаем выделение и ставим выбранный Pattern или Audio Clip
+    setSelBoth(new Set(), new Set());
+    const startBeat = snapFloorVal(beat, e.altKey);
+
+    if (paintKind === 'audio' && selectedAudioPath) {
+      const preset = audioBank.find((a) => a.file_path === selectedAudioPath);
+      onDropAudioFile(selectedAudioPath, lane, startBeat, {
+        mixerTrack: preset?.mixer_track ?? 0,
+        volume: preset?.volume ?? 0.85,
+        pitchCents: preset?.pitch_cents ?? 0,
+      });
       return;
     }
 
     const pat = patterns.find((p) => p.id === activePatternId);
-    onUpsertClip({
-      id: 0,
+    const newClip: PlaylistClip = {
+      id: nextTempIdRef.current++,
       pattern_id: activePatternId,
       lane,
-      start_beat: Math.floor(beat / snapBeats) * snapBeats,
+      start_beat: startBeat,
       duration_beats: getPatternAutoLengthBeats(pat),
-    });
+    };
+    commitPlaylist([...localClipsRef.current, newClip], localAudioRef.current);
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
     if (x < HEADER_W || y < RULER_H) return;
-    const hit = [...localClips]
+    const hitAudio = [...localAudioRef.current]
+      .reverse()
+      .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
+    if (hitAudio) {
+      setSelectedAudioClipId(hitAudio.id);
+      setSelectedAudioPath(hitAudio.file_path);
+      setPickerTab('audio');
+      return;
+    }
+    const hit = [...localClipsRef.current]
       .reverse()
       .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
     if (hit) onDoubleClickPattern(hit.pattern_id);
@@ -593,57 +1054,142 @@ export function Playlist({
       const { lane, beat } = coordsFromClient(e.clientX, e.clientY);
       setInternalGhost({
         lane,
-        startBeat: Math.floor(beat / snapBeats) * snapBeats,
+        startBeat: snapFloorVal(beat, e.altKey),
         label: activeDrag.label,
       });
       return;
     }
 
+    const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
+
+    if (erasingRef.current.active) {
+      eraseClipAt(lane, beat);
+      return;
+    }
+
+    if (marqueeRef.current) {
+      marqueeRef.current.curX = x;
+      marqueeRef.current.curY = y;
+      const sx = scrollRef.current.x;
+      const sy = scrollRef.current.y;
+      const minX = Math.min(marqueeRef.current.startX, x);
+      const maxX = Math.max(marqueeRef.current.startX, x);
+      const minY = Math.min(marqueeRef.current.startY, y);
+      const maxY = Math.max(marqueeRef.current.startY, y);
+
+      const nextP = new Set<number>();
+      for (const c of localClipsRef.current) {
+        const cx1 = HEADER_W + c.start_beat * pxPerBeat - sx;
+        const cx2 = cx1 + Math.max(12, c.duration_beats * pxPerBeat);
+        const cy1 = RULER_H + c.lane * laneHeight - sy + 3;
+        const cy2 = cy1 + (laneHeight - 6);
+        if (cx2 >= minX && cx1 <= maxX && cy2 >= minY && cy1 <= maxY) nextP.add(c.id);
+      }
+
+      const nextA = new Set<number>();
+      for (const a of localAudioRef.current) {
+        const ax1 = HEADER_W + a.start_beat * pxPerBeat - sx;
+        const ax2 = ax1 + Math.max(14, a.duration_beats * pxPerBeat);
+        const ay1 = RULER_H + a.lane * laneHeight - sy + 3;
+        const ay2 = ay1 + (laneHeight - 6);
+        if (ax2 >= minX && ax1 <= maxX && ay2 >= minY && ay1 <= maxY) nextA.add(a.id);
+      }
+      setSelBoth(nextP, nextA);
+      return;
+    }
+
     const drag = dragRef.current;
     if (!drag) return;
-    const { lane, beat } = coordsFromClient(e.clientX, e.clientY);
 
-    if (drag.clipType === 'audio') {
-      setLocalAudioClips((prev) =>
-        prev.map((c) => {
-          if (c.id !== drag.clipId) return c;
-          if (drag.kind === 'move') return { ...c, lane, start_beat: snapBeat(beat - drag.beatOffset) };
-          return { ...c, duration_beats: Math.max(snapBeats, snapBeat(beat) - c.start_beat) };
+    if (drag.kind === 'move') {
+      const targetBeat = snapBeatVal(beat - drag.beatOffset, e.altKey);
+      const rawDeltaBeat = targetBeat - drag.anchorStartBeat;
+      const rawDeltaLane = lane - drag.anchorLane;
+
+      let minStart = Infinity;
+      let minLane = Infinity;
+      for (const o of drag.patOrig.values()) {
+        if (o.start_beat < minStart) minStart = o.start_beat;
+        if (o.lane < minLane) minLane = o.lane;
+      }
+      for (const o of drag.audOrig.values()) {
+        if (o.start_beat < minStart) minStart = o.start_beat;
+        if (o.lane < minLane) minLane = o.lane;
+      }
+      const deltaBeat = Math.max(-minStart, rawDeltaBeat);
+      const deltaLane = Math.max(-minLane, rawDeltaLane);
+
+      setClipsBoth(
+        localClipsRef.current.map((c) => {
+          const o = drag.patOrig.get(c.id);
+          if (!o) return c;
+          return {
+            ...c,
+            lane: Math.max(0, o.lane + deltaLane),
+            start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+          };
+        })
+      );
+      setAudioBoth(
+        localAudioRef.current.map((a) => {
+          const o = drag.audOrig.get(a.id);
+          if (!o) return a;
+          return {
+            ...a,
+            lane: Math.max(0, o.lane + deltaLane),
+            start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+          };
         })
       );
       return;
     }
 
-    setLocalClips((prev) =>
-      prev.map((c) => {
-        if (c.id !== drag.clipId) return c;
-        if (drag.kind === 'move') return { ...c, lane, start_beat: snapBeat(beat - drag.beatOffset) };
-        return { ...c, duration_beats: Math.max(snapBeats, snapBeat(beat) - c.start_beat) };
+    // Resize
+    const anchorOrig =
+      drag.anchorType === 'audio'
+        ? drag.audOrig.get(drag.anchorId)
+        : drag.patOrig.get(drag.anchorId);
+    if (!anchorOrig) return;
+
+    const minDur = snapEnabled && !e.altKey ? snapBeats : 0.05;
+    const targetEnd = snapBeatVal(beat, e.altKey);
+    const newDur = Math.max(minDur, targetEnd - anchorOrig.start_beat);
+    const deltaDur = newDur - anchorOrig.duration_beats;
+
+    setClipsBoth(
+      localClipsRef.current.map((c) => {
+        const o = drag.patOrig.get(c.id);
+        if (!o) return c;
+        return {
+          ...c,
+          duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
+        };
+      })
+    );
+    setAudioBoth(
+      localAudioRef.current.map((a) => {
+        const o = drag.audOrig.get(a.id);
+        if (!o) return a;
+        return {
+          ...a,
+          duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
+        };
       })
     );
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (activeDrag?.kind === 'audio') {
+    if (e.button === 0 && activeDrag?.kind === 'audio') {
       const { lane, beat } = coordsFromClient(e.clientX, e.clientY);
-      onDropAudioFile(activeDrag.path, lane, Math.floor(beat / snapBeats) * snapBeats);
+      setPaintKind('audio');
+      setSelectedAudioPath(activeDrag.path);
+      onDropAudioFile(activeDrag.path, lane, snapFloorVal(beat, e.altKey));
       setInternalGhost(null);
       return;
     }
-
-    if (!dragRef.current) return;
-    const d = dragRef.current;
-    dragRef.current = null;
-    if (d.clipType === 'audio') {
-      const edited = localAudioClips.find((c) => c.id === d.clipId);
-      if (edited) onUpdateAudioClip(edited);
-    } else {
-      const edited = localClips.find((c) => c.id === d.clipId);
-      if (edited) onUpsertClip(edited);
-    }
+    finishInteraction();
   };
 
-  // Зум строго под курсором (якорим бит под мышью при Ctrl+колесо, и высоту при Alt+колесо!)
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     const canvas = canvasRef.current;
     if (e.ctrlKey && canvas) {
@@ -683,56 +1229,151 @@ export function Playlist({
     syncDataset();
   };
 
+  const editedAudioClip =
+    localAudioClips.find((a) => a.id === selectedAudioClipId) ??
+    (selectedAudioPath ? localAudioClips.find((a) => a.file_path === selectedAudioPath) : undefined);
+
+  const patchEditedAudio = (patch: Partial<AudioClipInfo>) => {
+    if (!editedAudioClip) return;
+    const updated: AudioClipInfo = { ...editedAudioClip, ...patch };
+    setAudioBoth(localAudioClips.map((a) => (a.id === updated.id ? updated : a)));
+    onUpdateAudioClip(updated);
+    setAudioBank((prev) =>
+      prev.map((p) =>
+        p.file_path === updated.file_path
+          ? {
+              ...p,
+              mixer_track: updated.mixer_track ?? 0,
+              volume: updated.volume ?? 0.85,
+              pitch_cents: updated.pitch_cents ?? 0,
+            }
+          : p
+      )
+    );
+  };
+
+  const applyEditedToAllCopies = () => {
+    if (!editedAudioClip) return;
+    const nextAudio = localAudioClips.map((a) =>
+      a.file_path === editedAudioClip.file_path
+        ? {
+            ...a,
+            mixer_track: editedAudioClip.mixer_track ?? 0,
+            volume: editedAudioClip.volume ?? 0.85,
+            pitch_cents: editedAudioClip.pitch_cents ?? 0,
+          }
+        : a
+    );
+    commitPlaylist(localClips, nextAudio);
+  };
+
+  const totalSel = selPatIds.size + selAudIds.size;
+
   return (
     <div className="pl-root">
       <aside className="pl-picker">
-        <div className="pl-picker-hdr">
-          <span>Patterns</span>
+        <div className="pl-picker-tabs">
           <button
-            className="mini-action-btn"
-            onClick={() => onCreatePattern(`Pattern ${patterns.length + 1}`)}
+            className={pickerTab === 'patterns' ? 'active' : ''}
+            onClick={() => setPickerTab('patterns')}
           >
-            +
+            Pat ({patterns.length})
+          </button>
+          <button
+            className={pickerTab === 'audio' ? 'active' : ''}
+            onClick={() => setPickerTab('audio')}
+          >
+            Audio ({audioBank.length})
           </button>
         </div>
 
-        <div className="pl-pat-list">
-          {patterns.map((pat) => (
-            <div
-              key={pat.id}
-              className={`pl-pat-item ${pat.id === activePatternId ? 'active' : ''}`}
-              onClick={() => onSelectPattern(pat.id)}
-              onDoubleClick={() => onDoubleClickPattern(pat.id)}
-              title="2×клик: открыть Pattern Matrix"
-            >
-              <span className="pl-pat-bar" style={{ background: pat.color }} />
-              <span className="pl-pat-name">{pat.name}</span>
-              <span className="pl-pat-len">{getPatternAutoLengthBeats(pat) / 4}b</span>
+        {pickerTab === 'patterns' ? (
+          <>
+            <div className="pl-picker-hdr">
+              <span>Patterns</span>
               <button
-                className="pat-icon-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSplitPattern(pat.id);
+                className="mini-action-btn"
+                onClick={() => {
+                  setPaintKind('pattern');
+                  onCreatePattern(`Pattern ${patterns.length + 1}`);
                 }}
-                title="Split by channel (разделить паттерн по инструментам)"
               >
-                ✂
+                +
               </button>
-              {patterns.length > 1 && (
-                <button
-                  className="pat-icon-btn del"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeletePattern(pat.id);
-                  }}
-                  title="Удалить паттерн"
-                >
-                  ✕
-                </button>
-              )}
             </div>
-          ))}
-        </div>
+
+            <div className="pl-pat-list">
+              {patterns.map((pat) => (
+                <div
+                  key={pat.id}
+                  className={`pl-pat-item ${
+                    paintKind === 'pattern' && pat.id === activePatternId ? 'active' : ''
+                  }`}
+                  onClick={() => {
+                    setPaintKind('pattern');
+                    onSelectPattern(pat.id);
+                  }}
+                  onDoubleClick={() => onDoubleClickPattern(pat.id)}
+                  title="Клик: рисовать паттерн · 2×клик: Pattern Matrix"
+                >
+                  <span className="pl-pat-bar" style={{ background: pat.color }} />
+                  <span className="pl-pat-name">{pat.name}</span>
+                  <span className="pl-pat-len">{getPatternAutoLengthBeats(pat) / 4}b</span>
+                  <button
+                    className="pat-icon-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSplitPattern(pat.id);
+                    }}
+                    title="Split by channel"
+                  >
+                    ✂
+                  </button>
+                  {patterns.length > 1 && (
+                    <button
+                      className="pat-icon-btn del"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeletePattern(pat.id);
+                      }}
+                      title="Удалить паттерн"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          <div className="pl-pat-list">
+            {audioBank.length === 0 ? (
+              <div className="empty-hint">
+                Перетащи звук из Media сюда или на Playlist — он появится здесь для быстрого рисования!
+              </div>
+            ) : (
+              audioBank.map((item) => {
+                const isActive = paintKind === 'audio' && selectedAudioPath === item.file_path;
+                return (
+                  <div
+                    key={item.file_path}
+                    className={`pl-pat-item ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      setPaintKind('audio');
+                      setSelectedAudioPath(item.file_path);
+                      const firstClip = localAudioClips.find((c) => c.file_path === item.file_path);
+                      if (firstClip) setSelectedAudioClipId(firstClip.id);
+                    }}
+                    title="Клик: выбрать звук и рисовать кликами прямо на Playlist"
+                  >
+                    <span className="pl-pat-bar" style={{ background: '#10b981' }} />
+                    <span className="pl-pat-name">🎵 {item.name}</span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
       </aside>
 
       <div className="pl-main">
@@ -746,6 +1387,14 @@ export function Playlist({
                 ⌫ Delete
               </button>
             </div>
+
+            <button
+              className={`pr-lock-btn ${snapEnabled ? 'active' : ''}`}
+              onClick={() => setSnapEnabled((v) => !v)}
+              title="Магнит к сетке (или держи Alt)"
+            >
+              🧲 {snapEnabled ? 'Snap' : 'Free'}
+            </button>
 
             <select
               className="pr-select"
@@ -772,12 +1421,114 @@ export function Playlist({
             >
               ↕+
             </button>
+
+            <span className={`paint-brush-pill ${paintKind}`}>
+              {paintKind === 'audio' && selectedAudioPath
+                ? `🖌 Audio: ${audioBank.find((a) => a.file_path === selectedAudioPath)?.name ?? 'Sample'}`
+                : `🖌 ${patterns.find((p) => p.id === activePatternId)?.name ?? 'Pattern'}`}
+            </span>
+
+            {totalSel > 0 && <span className="pr-sel-badge">{totalSel} sel</span>}
           </div>
 
           <div className="pl-hint">
-            Ctrl+колесо: зум · Alt+колесо: высота · Мини-карта сверху: тяни камеру
+            СКМ: камера · Ctrl+ЛКМ: рамка · ПКМ: ластик · Ctrl+C/V/B/Z
           </div>
         </div>
+
+        {editedAudioClip && (
+          <div className="audio-clip-inspector">
+            <span className="aci-title" title={editedAudioClip.file_path}>
+              🎵 {editedAudioClip.name}
+            </span>
+
+            <label className="aci-ctrl">
+              <span>Канал</span>
+              <select
+                className="pr-select"
+                value={editedAudioClip.mixer_track ?? 0}
+                onChange={(e) => patchEditedAudio({ mixer_track: Number(e.target.value) })}
+              >
+                {mixerTracks.map((mt) => (
+                  <option key={mt.id} value={mt.id}>
+                    {mt.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="aci-ctrl">
+              <span>Vol {Math.round((editedAudioClip.volume ?? 0.85) * 100)}%</span>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.01}
+                value={editedAudioClip.volume ?? 0.85}
+                onDoubleClick={() => patchEditedAudio({ volume: 0.85 })}
+                onChange={(e) => patchEditedAudio({ volume: Number(e.target.value) })}
+              />
+            </label>
+
+            <div className="aci-ctrl">
+              <span>Pitch</span>
+              <button
+                className="pr-mini-btn"
+                onClick={() =>
+                  patchEditedAudio({
+                    pitch_cents: Math.max(-2400, (editedAudioClip.pitch_cents ?? 0) - 100),
+                  })
+                }
+                title="-1 полутон (-100 центов)"
+              >
+                -1st
+              </button>
+              <input
+                type="range"
+                min={-2400}
+                max={2400}
+                step={5}
+                value={editedAudioClip.pitch_cents ?? 0}
+                onDoubleClick={() => patchEditedAudio({ pitch_cents: 0 })}
+                onChange={(e) => patchEditedAudio({ pitch_cents: Number(e.target.value) })}
+                title="Питч в центах (2×клик: сброс в 0)"
+              />
+              <button
+                className="pr-mini-btn"
+                onClick={() =>
+                  patchEditedAudio({
+                    pitch_cents: Math.min(2400, (editedAudioClip.pitch_cents ?? 0) + 100),
+                  })
+                }
+                title="+1 полутон (+100 центов)"
+              >
+                +1st
+              </button>
+              <input
+                type="number"
+                className="aci-cents-num"
+                min={-2400}
+                max={2400}
+                step={1}
+                value={Math.round(editedAudioClip.pitch_cents ?? 0)}
+                onChange={(e) =>
+                  patchEditedAudio({
+                    pitch_cents: Math.min(2400, Math.max(-2400, Number(e.target.value) || 0)),
+                  })
+                }
+              />
+              <span className="aci-unit">ct</span>
+            </div>
+
+            <button
+              className="mini-action-btn"
+              onClick={applyEditedToAllCopies}
+              title="Применить канал, громкость и питч ко всем копиям этого сэмпла на таймлайне"
+            >
+              На все копии
+            </button>
+          </div>
+        )}
 
         <div className="pl-minimap-wrap">
           <canvas
@@ -806,6 +1557,9 @@ export function Playlist({
             data-snap-beats={snapBeats}
             ref={canvasRef}
             onContextMenu={(e) => e.preventDefault()}
+            onAuxClick={(e) => {
+              if (e.button === 1) e.preventDefault();
+            }}
             onMouseDown={handleMouseDown}
             onDoubleClick={handleDoubleClick}
             onMouseMove={handleMouseMove}
