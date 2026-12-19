@@ -1,6 +1,6 @@
 use std::f32::consts::TAU;
 
-use super::protocol::EqBandDto;
+use super::protocol::EqBand;
 
 #[derive(Clone, Copy)]
 pub enum BandKind {
@@ -39,7 +39,7 @@ impl BiquadChannel {
 
 pub struct EqBandDsp {
     kind: BandKind,
-    pub params: EqBandDto,
+    pub params: EqBand,
     b0: f32,
     b1: f32,
     b2: f32,
@@ -50,7 +50,7 @@ pub struct EqBandDsp {
 }
 
 impl EqBandDsp {
-    fn new(kind: BandKind, params: EqBandDto, sample_rate: f32) -> Self {
+    fn new(kind: BandKind, params: EqBand, sample_rate: f32) -> Self {
         let mut band = Self {
             kind,
             params,
@@ -133,7 +133,7 @@ pub struct ParametricEqDsp {
 }
 
 impl ParametricEqDsp {
-    pub fn new(instance_id: u64, bands: [EqBandDto; 4], sample_rate: f32) -> Self {
+    pub fn new(instance_id: u64, bands: [EqBand; 4], sample_rate: f32) -> Self {
         Self {
             instance_id,
             bypass: false,
@@ -147,7 +147,7 @@ impl ParametricEqDsp {
         }
     }
 
-    pub fn set_bands(&mut self, bands: [EqBandDto; 4]) {
+    pub fn set_bands(&mut self, bands: [EqBand; 4]) {
         for i in 0..4 {
             self.bands[i].params = bands[i];
             self.bands[i].update_coeffs(self.sample_rate);
@@ -212,15 +212,16 @@ impl AllpassFilter {
         }
     }
 
-    #[inline]
+#[inline]
     fn process(&mut self, input: f32) -> f32 {
         let buf_out = self.buf[self.idx];
-        let out = -input + buf_out;
-        self.buf[self.idx] = input + buf_out * 0.5;
-        if self.buf[self.idx].abs() < 1e-20 {
-            self.buf[self.idx] = 0.0;
+        let v = input + buf_out * 0.5;
+        let out = buf_out - v * 0.5;
+        self.buf[self.idx] = if v.abs() < 1e-20 { 0.0 } else { v };
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
         }
-        self.idx = (self.idx + 1) % self.buf.len();
         out
     }
 }

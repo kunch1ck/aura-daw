@@ -39,7 +39,7 @@ const PC_KEYS: Record<string, number> = {
 
 const MIN_KEY = 24;
 const MAX_KEY = 95;
-const PIANO_W = 54;
+const PIANO_W = 58;
 const RULER_H = 22;
 
 let sharedClipboard: PianoNote[] = [];
@@ -57,6 +57,74 @@ function snapToScale(midi: number, root: number, scaleName: string): number {
     if (midi - d >= MIN_KEY && isNoteInScale(midi - d, root, scaleName)) return midi - d;
   }
   return midi;
+}
+
+/* Векторные иконки тулбара 1-в-1 со скрином */
+function IconDrawCursor() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M3 2l4.2 11.5 1.8-4.2 4.2-1.8L3 2z"
+        fill="currentColor"
+        stroke="currentColor"
+        strokeWidth="1"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconEraserTool() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M6.5 13h6M4 10.5l5.5-6.5a1.2 1.2 0 0 1 1.7-.1l2.2 1.9a1.2 1.2 0 0 1 .1 1.7L8 13H5l-1-2.5z"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconSnapGrid() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M5.5 2.5v11M10.5 2.5v11M2.5 5.5h11M2.5 10.5h11"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function IconGhostLayers() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M3 5h6M6 8.5h7M3 12h5"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function IconLock() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+      <rect x="3.5" y="7" width="9" height="6.5" rx="1.4" stroke="currentColor" strokeWidth="1.35" />
+      <path
+        d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
 }
 
 export function PianoRoll({
@@ -89,10 +157,15 @@ export function PianoRoll({
   const scrollRef = useRef({ x: 0, y: (MAX_KEY - 68) * 16 });
   const playheadBeatsRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(false);
+  const dirtyRef = useRef<boolean>(true);
+  const lastSizeRef = useRef({ w: 0, h: 0, dpr: 1 });
+  const lastPlayheadDrawnRef = useRef<number>(-1);
+
   const lastDurationRef = useRef<number>(0.5);
   const auditionKeyRef = useRef<number | null>(null);
   const nextNoteIdRef = useRef<number>(5000);
   const heldPcKeysRef = useRef<Set<number>>(new Set());
+  const velDraggingRef = useRef<boolean>(false);
 
   const localNotesRef = useRef<PianoNote[]>([]);
   const committedNotesRef = useRef<PianoNote[]>([]);
@@ -132,11 +205,13 @@ export function PianoRoll({
 
   const updateLocalNotes = (notes: PianoNote[]) => {
     localNotesRef.current = notes;
+    dirtyRef.current = true;
     setLocalNotes(notes);
   };
 
   const updateSelectedIds = (next: Set<number>) => {
     selectedIdsRef.current = next;
+    dirtyRef.current = true;
     setSelectedIds(next);
   };
 
@@ -342,10 +417,14 @@ export function PianoRoll({
     if (key !== null && auditionKeyRef.current !== key) {
       void invoke('send_note', { channelId: channel.id, key, velocity: 0.82, isOn: true });
     }
+    if (auditionKeyRef.current !== key) {
+      dirtyRef.current = true;
+    }
     auditionKeyRef.current = key;
   };
 
   useEffect(() => {
+    dirtyRef.current = true;
     let raf = 0;
 
     const draw = () => {
@@ -360,7 +439,29 @@ export function PianoRoll({
       const dpr = window.devicePixelRatio || 1;
       const cw = Math.max(300, wrap.clientWidth);
       const ch = Math.max(150, wrap.clientHeight);
-      const vh = 54;
+      const vh = 66;
+
+      const sizeChanged =
+        cw !== lastSizeRef.current.w ||
+        ch !== lastSizeRef.current.h ||
+        dpr !== lastSizeRef.current.dpr;
+      const playheadChanged = playheadBeatsRef.current !== lastPlayheadDrawnRef.current;
+      const interacting =
+        isPlayingRef.current ||
+        velDraggingRef.current ||
+        dragRef.current !== null ||
+        marqueeRef.current !== null ||
+        erasingRef.current.active ||
+        panRef.current !== null ||
+        auditionKeyRef.current !== null;
+
+      if (!dirtyRef.current && !sizeChanged && !playheadChanged && !interacting) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+      dirtyRef.current = false;
+      lastSizeRef.current = { w: cw, h: ch, dpr };
+      lastPlayheadDrawnRef.current = playheadBeatsRef.current;
 
       if (gridCanvas.width !== Math.floor(cw * dpr) || gridCanvas.height !== Math.floor(ch * dpr)) {
         gridCanvas.width = Math.floor(cw * dpr);
@@ -384,12 +485,32 @@ export function PianoRoll({
 
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
-      const chColor = channel?.color ?? '#22d3ee';
       const litUntilBeat = Math.max(16, autoLenBeats);
 
+      const activeBeats: number[] = [];
+      if (pattern && (isPlayingRef.current || playheadBeatsRef.current > 0)) {
+        if (!songMode) {
+          activeBeats.push(
+            ((playheadBeatsRef.current % autoLenBeats) + autoLenBeats) % autoLenBeats
+          );
+        } else {
+          const songBeat = ((playheadBeatsRef.current % songAutoLen) + songAutoLen) % songAutoLen;
+          for (const c of clips) {
+            if (
+              c.pattern_id === pattern.id &&
+              songBeat >= c.start_beat &&
+              songBeat < c.start_beat + c.duration_beats
+            ) {
+              activeBeats.push((songBeat - c.start_beat) % autoLenBeats);
+            }
+          }
+        }
+      }
+
+      // === ОСНОВНАЯ СЕТКА PIANO ROLL ===
       ctx.save();
       ctx.scale(dpr, dpr);
-      ctx.fillStyle = '#10141d';
+      ctx.fillStyle = '#141820';
       ctx.fillRect(0, 0, cw, ch);
 
       ctx.save();
@@ -408,16 +529,17 @@ export function PianoRoll({
         const inScale = !scaleLock || isNoteInScale(midi, scaleRoot, scaleName);
 
         if (litXEnd > PIANO_W) {
-          ctx.fillStyle = !inScale ? '#0c0f16' : isBlack ? '#151a24' : '#1b2230';
+          ctx.fillStyle = !inScale ? '#11141a' : isBlack ? '#171b23' : '#1e232d';
           ctx.fillRect(PIANO_W, rowY, litXEnd - PIANO_W, keyHeight);
         }
         if (litXEnd < cw) {
           const dimStart = Math.max(PIANO_W, litXEnd);
-          ctx.fillStyle = isBlack ? '#0d1017' : '#11151f';
+          ctx.fillStyle = isBlack ? '#11141a' : '#151921';
           ctx.fillRect(dimStart, rowY, cw - dimStart, keyHeight);
         }
 
-        ctx.strokeStyle = semi === 0 ? 'rgba(34, 211, 238, 0.2)' : 'rgba(255, 255, 255, 0.04)';
+        ctx.strokeStyle =
+          semi === 0 ? 'rgba(255, 255, 255, 0.085)' : 'rgba(255, 255, 255, 0.032)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(PIANO_W, rowY + keyHeight);
@@ -434,15 +556,19 @@ export function PianoRoll({
         const isBar = b % 4 === 0;
         const dimmed = b >= litUntilBeat;
         ctx.strokeStyle = isBar
-          ? dimmed ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.22)'
-          : dimmed ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.08)';
+          ? dimmed
+            ? 'rgba(255,255,255,0.08)'
+            : 'rgba(255,255,255,0.18)'
+          : dimmed
+            ? 'rgba(255,255,255,0.025)'
+            : 'rgba(255,255,255,0.065)';
         ctx.lineWidth = isBar ? 1.2 : 1;
         ctx.beginPath();
         ctx.moveTo(bx, RULER_H);
         ctx.lineTo(bx, ch);
         ctx.stroke();
 
-        ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+        ctx.strokeStyle = 'rgba(255,255,255,0.028)';
         ctx.lineWidth = 1;
         for (let sub = 1; sub < stepPerBeat; sub++) {
           const subX = bx + (sub / stepPerBeat) * pxPerBeat;
@@ -455,7 +581,7 @@ export function PianoRoll({
 
       const autoEndX = PIANO_W + autoLenBeats * pxPerBeat - sx;
       if (autoEndX >= PIANO_W && autoEndX <= cw) {
-        ctx.strokeStyle = 'rgba(249, 115, 22, 0.6)';
+        ctx.strokeStyle = 'rgba(249, 115, 22, 0.45)';
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         ctx.moveTo(autoEndX, RULER_H);
@@ -464,6 +590,7 @@ export function PianoRoll({
         ctx.setLineDash([]);
       }
 
+      // Теневые ноты (Ghost Notes)
       if (ghostNotes && pattern && channel) {
         for (const otherCh of channels) {
           if (otherCh.id === channel.id) continue;
@@ -477,20 +604,18 @@ export function PianoRoll({
             const gh = Math.max(3, keyHeight - 2);
             if (gx + gw < PIANO_W || gx > cw || gy + gh < RULER_H || gy > ch) continue;
 
-            ctx.globalAlpha = 0.16;
-            ctx.fillStyle = otherCh.color || '#94a3b8';
+            ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
             ctx.beginPath();
             ctx.roundRect(gx, gy, gw, gh, 2);
             ctx.fill();
-            ctx.globalAlpha = 0.25;
-            ctx.strokeStyle = '#cbd5e1';
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
             ctx.lineWidth = 0.8;
             ctx.stroke();
           }
         }
-        ctx.globalAlpha = 1;
       }
 
+      // Основные ноты (стильные стальные капсулы 1-в-1 со скрином)
       for (const n of localNotes) {
         const nx = PIANO_W + n.start_beat * pxPerBeat - sx;
         const nw = Math.max(6, n.duration * pxPerBeat);
@@ -499,24 +624,30 @@ export function PianoRoll({
         if (nx + nw < PIANO_W || nx > cw || ny + nh < RULER_H || ny > ch) continue;
 
         const isSel = selectedIds.has(n.id);
-        ctx.globalAlpha = 0.55 + n.velocity * 0.45;
-        ctx.fillStyle = isSel ? '#f43f5e' : chColor;
+        const lum = Math.round(72 + n.velocity * 38);
+        ctx.fillStyle = isSel ? '#ea580c' : `rgb(${lum - 8}, ${lum}, ${lum + 14})`;
         ctx.beginPath();
-        ctx.roundRect(nx, ny, nw, nh, 3);
+        ctx.roundRect(nx, ny, nw, nh, 2.5);
         ctx.fill();
-        ctx.globalAlpha = 1;
 
-        ctx.strokeStyle = isSel ? '#ffffff' : 'rgba(255,255,255,0.45)';
-        ctx.lineWidth = isSel ? 1.8 : 1;
+        // Верхний лёгкий блик + тёмная рамка
+        ctx.fillStyle = isSel ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.12)';
+        ctx.fillRect(nx + 1, ny + 1, Math.max(0, nw - 2), 1.5);
+
+        ctx.strokeStyle = isSel ? '#fed7aa' : '#0f1218';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(nx + 0.5, ny + 0.5, nw - 1, nh - 1, 2.5);
         ctx.stroke();
 
-        ctx.fillStyle = 'rgba(255,255,255,0.5)';
-        ctx.fillRect(nx + nw - 3, ny + 2, 2, nh - 4);
-
-        if (nw > 24 && keyHeight >= 13) {
-          ctx.fillStyle = isSel ? '#fff' : '#081018';
-          ctx.font = 'bold 9px Inter, sans-serif';
-          ctx.fillText(`${NOTE_NAMES[n.key % 12]}${Math.floor(n.key / 12) - 1}`, nx + 4, ny + nh - 3);
+        if (nw > 26 && keyHeight >= 13) {
+          ctx.fillStyle = isSel ? '#ffffff' : '#d1d5db';
+          ctx.font = '600 9px Inter, sans-serif';
+          ctx.fillText(
+            `${NOTE_NAMES[n.key % 12]}${Math.floor(n.key / 12) - 1}`,
+            nx + 4,
+            ny + nh - 3
+          );
         }
       }
 
@@ -526,121 +657,256 @@ export function PianoRoll({
         const my = Math.min(mq.startY, mq.curY);
         const mw = Math.abs(mq.curX - mq.startX);
         const mh = Math.abs(mq.curY - mq.startY);
-        ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+        ctx.fillStyle = 'rgba(249, 115, 22, 0.14)';
         ctx.fillRect(mx, my, mw, mh);
-        ctx.strokeStyle = '#22d3ee';
+        ctx.strokeStyle = '#f97316';
         ctx.lineWidth = 1.3;
         ctx.strokeRect(mx, my, mw, mh);
       }
 
-      if (pattern && (isPlayingRef.current || playheadBeatsRef.current > 0)) {
-        const activeBeats: number[] = [];
-        if (!songMode) {
-          activeBeats.push(((playheadBeatsRef.current % autoLenBeats) + autoLenBeats) % autoLenBeats);
-        } else {
-          const songBeat = ((playheadBeatsRef.current % songAutoLen) + songAutoLen) % songAutoLen;
-          for (const c of clips) {
-            if (
-              c.pattern_id === pattern.id &&
-              songBeat >= c.start_beat &&
-              songBeat < c.start_beat + c.duration_beats
-            ) {
-              activeBeats.push((songBeat - c.start_beat) % autoLenBeats);
-            }
-          }
-        }
-
-        for (const localBeat of activeBeats) {
-          const px = PIANO_W + localBeat * pxPerBeat - sx;
-          if (px >= PIANO_W && px <= cw) {
-            ctx.strokeStyle = '#22d3ee';
-            ctx.lineWidth = 2;
-            ctx.beginPath();
-            ctx.moveTo(px, RULER_H);
-            ctx.lineTo(px, ch);
-            ctx.stroke();
-          }
+      for (const localBeat of activeBeats) {
+        const px = PIANO_W + localBeat * pxPerBeat - sx;
+        if (px >= PIANO_W && px <= cw) {
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(px, RULER_H);
+          ctx.lineTo(px, ch);
+          ctx.stroke();
         }
       }
       ctx.restore();
 
-      ctx.fillStyle = '#181d28';
+      // === ВЕРХНЯЯ ЛИНЕЙКА С РИСКАМИ (1, 2, 3...) ===
+      ctx.fillStyle = '#171a21';
       ctx.fillRect(PIANO_W, 0, cw - PIANO_W, RULER_H);
-      ctx.strokeStyle = '#2b3346';
+      ctx.strokeStyle = '#292f3b';
       ctx.beginPath();
       ctx.moveTo(0, RULER_H);
       ctx.lineTo(cw, RULER_H);
       ctx.stroke();
 
-      ctx.font = 'bold 10px Inter, sans-serif';
-      const firstBar = Math.floor(startBeat / 4) * 4;
-      for (let b = firstBar; b <= endBeat; b += 4) {
+      for (let b = startBeat; b <= endBeat; b++) {
         const bx = PIANO_W + b * pxPerBeat - sx;
-        if (bx >= PIANO_W - 20 && bx <= cw) {
-          ctx.fillStyle = b >= litUntilBeat ? '#475569' : '#94a3b8';
-          ctx.fillText(`${b / 4 + 1}`, bx + 4, 15);
+        if (bx < PIANO_W || bx > cw) continue;
+        const isBar = b % 4 === 0;
+        ctx.strokeStyle = isBar ? '#6b7280' : '#3a414f';
+        ctx.beginPath();
+        ctx.moveTo(bx, isBar ? 10 : 15);
+        ctx.lineTo(bx, RULER_H);
+        ctx.stroke();
+
+        if (isBar) {
+          ctx.fillStyle = b >= litUntilBeat ? '#4b5563' : '#9ca3af';
+          ctx.font = '600 10px Inter, sans-serif';
+          ctx.fillText(`${b / 4 + 1}`, bx + 4, 12);
         }
       }
 
+      for (const localBeat of activeBeats) {
+        const px = PIANO_W + localBeat * pxPerBeat - sx;
+        if (px >= PIANO_W - 6 && px <= cw + 6) {
+          ctx.fillStyle = '#e2e8f0';
+          ctx.beginPath();
+          ctx.moveTo(px, 13);
+          ctx.lineTo(px + 6, 17);
+          ctx.lineTo(px, 22);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // === НАСТОЯЩАЯ 3D-КЛАВИАТУРА ПИАНИНО СЛЕВА ===
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, RULER_H, PIANO_W, ch - RULER_H);
       ctx.clip();
-      for (let midi = MIN_KEY; midi <= MAX_KEY; midi++) {
-        const rowY = RULER_H + (MAX_KEY - midi) * keyHeight - sy;
-        if (rowY + keyHeight < RULER_H || rowY > ch) continue;
 
-        const semi = midi % 12;
-        const isBlack = BLACK_SEMIS.has(semi);
-        const isAudition = auditionKeyRef.current === midi;
+      const minOct = Math.floor(MIN_KEY / 12);
+      const maxOct = Math.floor(MAX_KEY / 12);
 
-        ctx.fillStyle = isAudition ? '#22d3ee' : isBlack ? '#141822' : '#e2e8f0';
-        ctx.fillRect(0, rowY, PIANO_W, keyHeight - 1);
+      // 1) Белые клавиши (C..E делят 5 строк на 3 части, F..B делят 7 строк на 4 части)
+      for (let oct = minOct; oct <= maxOct; oct++) {
+        const base = oct * 12;
 
-        if (semi === 0) {
-          ctx.fillStyle = isAudition ? '#082f49' : '#475569';
-          ctx.font = 'bold 9px Inter, sans-serif';
-          ctx.fillText(`C${Math.floor(midi / 12) - 1}`, 4, rowY + keyHeight - 3);
+        // C, D, E (5 semitones)
+        const cBot = RULER_H + (MAX_KEY - base + 1) * keyHeight - sy;
+        const eTop = cBot - 5 * keyHeight;
+        const h3 = (5 * keyHeight) / 3;
+        const cdeSemis = [0, 2, 4];
+        for (let k = 0; k < 3; k++) {
+          const midi = base + cdeSemis[k];
+          const ky = cBot - (k + 1) * h3;
+          if (ky + h3 < RULER_H || ky > ch) continue;
+          const isAud = auditionKeyRef.current === midi;
+          const wGrad = ctx.createLinearGradient(0, ky, PIANO_W, ky);
+          wGrad.addColorStop(0, isAud ? '#fb923c' : '#cbd2dc');
+          wGrad.addColorStop(1, isAud ? '#f97316' : '#e6ebf2');
+          ctx.fillStyle = wGrad;
+          ctx.fillRect(0, ky, PIANO_W - 1, h3 - 0.5);
+          ctx.fillStyle = '#252a34';
+          ctx.fillRect(0, ky + h3 - 1, PIANO_W - 1, 1);
+
+          if (k === 0) {
+            ctx.fillStyle = isAud ? '#ffffff' : '#4b5563';
+            ctx.font = '700 9px Inter, sans-serif';
+            ctx.fillText(`C${oct - 1}`, PIANO_W - 17, ky + h3 - 3);
+          }
+        }
+        void eTop;
+
+        // F, G, A, B (7 semitones)
+        const fBot = RULER_H + (MAX_KEY - (base + 5) + 1) * keyHeight - sy;
+        const h4 = (7 * keyHeight) / 4;
+        const fgabSemis = [5, 7, 9, 11];
+        for (let k = 0; k < 4; k++) {
+          const midi = base + fgabSemis[k];
+          const ky = fBot - (k + 1) * h4;
+          if (ky + h4 < RULER_H || ky > ch) continue;
+          const isAud = auditionKeyRef.current === midi;
+          const wGrad = ctx.createLinearGradient(0, ky, PIANO_W, ky);
+          wGrad.addColorStop(0, isAud ? '#fb923c' : '#cbd2dc');
+          wGrad.addColorStop(1, isAud ? '#f97316' : '#e6ebf2');
+          ctx.fillStyle = wGrad;
+          ctx.fillRect(0, ky, PIANO_W - 1, h4 - 0.5);
+          ctx.fillStyle = '#252a34';
+          ctx.fillRect(0, ky + h4 - 1, PIANO_W - 1, 1);
         }
       }
+
+      // 2) Чёрные клавиши поверх слева (62% ширины)
+      const blackW = Math.round(PIANO_W * 0.62);
+      for (let midi = MIN_KEY; midi <= MAX_KEY; midi++) {
+        if (!BLACK_SEMIS.has(midi % 12)) continue;
+        const rowY = RULER_H + (MAX_KEY - midi) * keyHeight - sy;
+        if (rowY + keyHeight < RULER_H || rowY > ch) continue;
+        const isAud = auditionKeyRef.current === midi;
+
+        ctx.fillStyle = isAud ? '#ea580c' : '#141820';
+        ctx.beginPath();
+        ctx.roundRect(0, rowY + 1, blackW, Math.max(4, keyHeight - 2), [0, 2, 2, 0]);
+        ctx.fill();
+
+        ctx.fillStyle = isAud ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.12)';
+        ctx.fillRect(1, rowY + 2, blackW - 3, 1.5);
+      }
+
+      // Правая граница клавиатуры
+      ctx.fillStyle = '#0f1218';
+      ctx.fillRect(PIANO_W - 2, RULER_H, 2, ch - RULER_H);
       ctx.restore();
 
-      ctx.fillStyle = '#1d2230';
+      ctx.fillStyle = '#181c24';
       ctx.fillRect(0, 0, PIANO_W, RULER_H);
+      ctx.strokeStyle = '#292f3b';
+      ctx.beginPath();
+      ctx.moveTo(PIANO_W, 0);
+      ctx.lineTo(PIANO_W, RULER_H);
+      ctx.stroke();
       ctx.restore();
 
+      // === ПАНЕЛЬ VELOCITY СНИЗУ (1-в-1 со скрином: Vel / 0, ступенчатая линия + полые кружки) ===
       vctx.save();
       vctx.scale(dpr, dpr);
-      vctx.fillStyle = '#0f131b';
+      vctx.fillStyle = '#161a22';
       vctx.fillRect(0, 0, cw, vh);
-      vctx.fillStyle = '#181d28';
+
+      vctx.fillStyle = '#181c24';
       vctx.fillRect(0, 0, PIANO_W, vh);
-      vctx.fillStyle = '#64748b';
-      vctx.font = 'bold 10px Inter, sans-serif';
-      vctx.fillText('VEL', 14, 30);
+      vctx.strokeStyle = '#262b36';
+      vctx.beginPath();
+      vctx.moveTo(PIANO_W, 0);
+      vctx.lineTo(PIANO_W, vh);
+      vctx.moveTo(0, 0.5);
+      vctx.lineTo(cw, 0.5);
+      vctx.stroke();
+
+      vctx.fillStyle = '#8b94a3';
+      vctx.font = '600 10px Inter, sans-serif';
+      vctx.fillText('Vel', PIANO_W - 24, 15);
+      vctx.fillText('0', PIANO_W - 16, vh - 6);
 
       vctx.save();
       vctx.beginPath();
       vctx.rect(PIANO_W, 0, cw - PIANO_W, vh);
       vctx.clip();
-      for (const n of localNotes) {
-        const nx = PIANO_W + n.start_beat * pxPerBeat - sx + 5;
-        if (nx < PIANO_W || nx > cw) continue;
-        const barH = n.velocity * (vh - 12);
-        const topY = vh - 4 - barH;
+
+      const baseLineY = vh - 5;
+      const topPad = 10;
+      const availH = Math.max(10, baseLineY - topPad);
+
+      // Тактовые линии на панели Velocity
+      for (let b = startBeat; b <= endBeat; b++) {
+        const bx = PIANO_W + b * pxPerBeat - sx;
+        const isBar = b % 4 === 0;
+        vctx.strokeStyle = isBar ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.04)';
+        vctx.lineWidth = 1;
+        vctx.beginPath();
+        vctx.moveTo(bx, 0);
+        vctx.lineTo(bx, vh);
+        vctx.stroke();
+      }
+
+      const sorted = [...localNotes].sort((a, b) => a.start_beat - b.start_beat);
+
+      // Ступенчатая соединительная линия между нотами
+      if (sorted.length > 0) {
+        vctx.strokeStyle = 'rgba(156, 163, 175, 0.55)';
+        vctx.lineWidth = 1.4;
+        vctx.beginPath();
+        for (let i = 0; i < sorted.length; i++) {
+          const n = sorted[i];
+          const nx = PIANO_W + n.start_beat * pxPerBeat - sx;
+          const nw = Math.max(6, n.duration * pxPerBeat);
+          const ny = baseLineY - n.velocity * availH;
+          if (i === 0) {
+            vctx.moveTo(nx, ny);
+          } else {
+            const prev = sorted[i - 1];
+            const prevY = baseLineY - prev.velocity * availH;
+            vctx.lineTo(nx, prevY);
+            vctx.lineTo(nx, ny);
+          }
+          if (i === sorted.length - 1) {
+            vctx.lineTo(nx + nw, ny);
+          }
+        }
+        vctx.stroke();
+      }
+
+      // Вертикальные стебли + полые кружки
+      for (const n of sorted) {
+        const nx = PIANO_W + n.start_beat * pxPerBeat - sx;
+        if (nx < PIANO_W - 8 || nx > cw + 8) continue;
+        const ny = baseLineY - n.velocity * availH;
         const isSel = selectedIds.has(n.id);
 
-        vctx.strokeStyle = isSel ? '#f43f5e' : chColor;
-        vctx.lineWidth = 2;
+        vctx.strokeStyle = isSel ? '#f97316' : '#9ca3af';
+        vctx.lineWidth = 1.5;
         vctx.beginPath();
-        vctx.moveTo(nx, vh - 4);
-        vctx.lineTo(nx, topY);
+        vctx.moveTo(nx, baseLineY);
+        vctx.lineTo(nx, ny + 3.2);
         vctx.stroke();
 
-        vctx.fillStyle = '#f8fafc';
+        vctx.fillStyle = '#161a22';
+        vctx.strokeStyle = isSel ? '#fb923c' : '#d1d5db';
+        vctx.lineWidth = 1.5;
         vctx.beginPath();
-        vctx.arc(nx, topY, 3.2, 0, Math.PI * 2);
+        vctx.arc(nx, ny, 3.2, 0, Math.PI * 2);
         vctx.fill();
+        vctx.stroke();
+      }
+
+      for (const localBeat of activeBeats) {
+        const px = PIANO_W + localBeat * pxPerBeat - sx;
+        if (px >= PIANO_W && px <= cw) {
+          vctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
+          vctx.lineWidth = 1.5;
+          vctx.beginPath();
+          vctx.moveTo(px, 0);
+          vctx.lineTo(px, vh);
+          vctx.stroke();
+        }
       }
       vctx.restore();
       vctx.restore();
@@ -674,8 +940,10 @@ export function PianoRoll({
     const canvas = gridCanvasRef.current;
     if (!canvas) return { x: 0, y: 0, beat: 0, key: 60 };
     const rect = canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
+    const scaleX = rect.width / Math.max(1, canvas.clientWidth);
+    const scaleY = rect.height / Math.max(1, canvas.clientHeight);
+    const x = (clientX - rect.left) / scaleX;
+    const y = (clientY - rect.top) / scaleY;
     const beat = Math.max(0, (x - PIANO_W + scrollRef.current.x) / pxPerBeat);
     const rawKey = MAX_KEY - Math.floor((y - RULER_H + scrollRef.current.y) / keyHeight);
     const key = Math.min(MAX_KEY, Math.max(MIN_KEY, rawKey));
@@ -731,6 +999,7 @@ export function PianoRoll({
 
     if (marqueeRef.current) {
       marqueeRef.current = null;
+      dirtyRef.current = true;
     }
 
     if (dragRef.current) {
@@ -762,9 +1031,11 @@ export function PianoRoll({
         const maxScrollY = Math.max(0, (MAX_KEY - MIN_KEY + 1) * keyHeight - 150);
         scrollRef.current.x = Math.max(0, p.origX - (ev.clientX - p.startX));
         scrollRef.current.y = Math.min(maxScrollY, Math.max(0, p.origY - (ev.clientY - p.startY)));
+        dirtyRef.current = true;
       };
       const onWinUp = () => {
         panRef.current = null;
+        dirtyRef.current = true;
         window.removeEventListener('mousemove', onWinMove);
         window.removeEventListener('mouseup', onWinUp);
       };
@@ -778,6 +1049,7 @@ export function PianoRoll({
 
     if (x < PIANO_W && y > RULER_H) {
       audition(key);
+      attachWindowMouseUp();
       return;
     }
     if (x < PIANO_W || y < RULER_H) return;
@@ -793,7 +1065,9 @@ export function PianoRoll({
 
     const hit = [...localNotesRef.current]
       .reverse()
-      .find((n) => n.key === key && beat >= n.start_beat && beat < n.start_beat + n.duration - 0.002);
+      .find(
+        (n) => n.key === key && beat >= n.start_beat && beat < n.start_beat + n.duration - 0.002
+      );
 
     if (e.ctrlKey || e.metaKey) {
       if (hit) {
@@ -816,7 +1090,8 @@ export function PianoRoll({
         updateSelectedIds(activeSel);
       }
 
-      const noteRightPx = PIANO_W + (hit.start_beat + hit.duration) * pxPerBeat - scrollRef.current.x;
+      const noteRightPx =
+        PIANO_W + (hit.start_beat + hit.duration) * pxPerBeat - scrollRef.current.x;
       const isResize = x >= noteRightPx - 7 && x <= noteRightPx + 1;
 
       const originals = new Map<number, { start_beat: number; duration: number; key: number }>();
@@ -849,7 +1124,10 @@ export function PianoRoll({
     updateSelectedIds(new Set());
     const targetKey = scaleLock ? snapToScale(key, scaleRoot, scaleName) : key;
     const start = snapFloorBeat(beat, e.altKey);
-    const dur = snapEnabled && !e.altKey ? Math.max(snapDiv, lastDurationRef.current) : Math.max(0.25, lastDurationRef.current);
+    const dur =
+      snapEnabled && !e.altKey
+        ? Math.max(snapDiv, lastDurationRef.current)
+        : Math.max(0.25, lastDurationRef.current);
     const newId = nextNoteIdRef.current++;
     const created: PianoNote = {
       id: newId,
@@ -882,7 +1160,13 @@ export function PianoRoll({
   const handleGridMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y, beat, key } = coordsFromClient(e.clientX, e.clientY);
 
-    if (auditionKeyRef.current !== null && !dragRef.current && !erasingRef.current.active && x < PIANO_W && y > RULER_H) {
+    if (
+      auditionKeyRef.current !== null &&
+      !dragRef.current &&
+      !erasingRef.current.active &&
+      x < PIANO_W &&
+      y > RULER_H
+    ) {
       audition(key);
       return;
     }
@@ -895,6 +1179,7 @@ export function PianoRoll({
     if (marqueeRef.current) {
       marqueeRef.current.curX = x;
       marqueeRef.current.curY = y;
+      dirtyRef.current = true;
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
       const minX = Math.min(marqueeRef.current.startX, x);
@@ -987,45 +1272,53 @@ export function PianoRoll({
     const canvas = gridCanvasRef.current;
     if (e.ctrlKey && canvas) {
       const rect = canvas.getBoundingClientRect();
-      const localX = e.clientX - rect.left;
+      const scaleX = rect.width / Math.max(1, canvas.clientWidth);
+      const localX = (e.clientX - rect.left) / scaleX;
       const anchorX = Math.max(0, localX - PIANO_W);
       const beatAtMouse = (anchorX + scrollRef.current.x) / pxPerBeat;
 
       const factor = e.deltaY < 0 ? 1.14 : 0.88;
       const nextPx = Math.min(240, Math.max(20, pxPerBeat * factor));
       scrollRef.current.x = Math.max(0, beatAtMouse * nextPx - anchorX);
+      dirtyRef.current = true;
       setPxPerBeat(nextPx);
       return;
     }
     if (e.altKey && canvas) {
       const rect = canvas.getBoundingClientRect();
-      const localY = e.clientY - rect.top;
+      const scaleY = rect.height / Math.max(1, canvas.clientHeight);
+      const localY = (e.clientY - rect.top) / scaleY;
       const anchorY = Math.max(0, localY - RULER_H);
       const rowAtMouse = (anchorY + scrollRef.current.y) / keyHeight;
 
       const nextH = Math.min(32, Math.max(9, keyHeight + (e.deltaY < 0 ? 2 : -2)));
       const maxScrollY = Math.max(0, (MAX_KEY - MIN_KEY + 1) * nextH - 150);
       scrollRef.current.y = Math.min(maxScrollY, Math.max(0, rowAtMouse * nextH - anchorY));
+      dirtyRef.current = true;
       setKeyHeight(nextH);
       return;
     }
     if (e.shiftKey) {
       scrollRef.current.x = Math.max(0, scrollRef.current.x + e.deltaY * 0.65);
+      dirtyRef.current = true;
       return;
     }
     const maxScrollY = Math.max(0, (MAX_KEY - MIN_KEY + 1) * keyHeight - 150);
     scrollRef.current.y = Math.min(maxScrollY, Math.max(0, scrollRef.current.y + e.deltaY * 0.45));
+    dirtyRef.current = true;
   };
 
-  const handleVelMouseDownOrMove = (e: React.MouseEvent<HTMLCanvasElement>, isDown: boolean) => {
-    if (!isDown && e.buttons !== 1) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+  const applyVelAtClient = (canvas: HTMLCanvasElement, clientX: number, clientY: number) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width / Math.max(1, canvas.clientWidth);
+    const scaleY = rect.height / Math.max(1, canvas.clientHeight);
+    const x = (clientX - rect.left) / scaleX;
+    const y = (clientY - rect.top) / scaleY;
+    const chH = Math.max(1, canvas.clientHeight);
     if (x < PIANO_W) return;
 
     const beat = (x - PIANO_W + scrollRef.current.x) / pxPerBeat;
-    const vel = Math.min(1, Math.max(0.08, 1 - (y - 6) / (rect.height - 12)));
+    const vel = Math.min(1, Math.max(0.08, 1 - (y - 10) / Math.max(10, chH - 15)));
 
     let best: PianoNote | null = null;
     let bestDist = 0.35;
@@ -1040,7 +1333,26 @@ export function PianoRoll({
     const targetId = best.id;
     const next = localNotesRef.current.map((n) => (n.id === targetId ? { ...n, velocity: vel } : n));
     updateLocalNotes(next);
-    if (isDown) commitNotes(next);
+  };
+
+  const handleVelMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    const canvas = e.currentTarget;
+    velDraggingRef.current = true;
+    applyVelAtClient(canvas, e.clientX, e.clientY);
+
+    const onWinMove = (ev: MouseEvent) => {
+      if (!velDraggingRef.current) return;
+      applyVelAtClient(canvas, ev.clientX, ev.clientY);
+    };
+    const onWinUp = () => {
+      velDraggingRef.current = false;
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+      commitNotes(localNotesRef.current);
+    };
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
   };
 
   if (!channel || !pattern) {
@@ -1048,112 +1360,138 @@ export function PianoRoll({
   }
 
   return (
-    <div className="pr-root">
-      <div className="pr-toolbar">
-        <div className="pr-group">
-          <span className="track-dot" style={{ background: channel.color }} />
+    <div className="prx-root" onContextMenu={(e) => e.preventDefault()}>
+      {/* Тулбар 1-в-1 со скрином */}
+      <div className="prx-toolbar">
+        <div className="prx-group">
+          <button
+            className={`prx-tool-btn draw ${tool === 'draw' ? 'active' : ''}`}
+            onClick={() => setTool('draw')}
+            title="Рисовать и двигать ноты (ЛКМ)"
+          >
+            <IconDrawCursor />
+          </button>
+          <button
+            className={`prx-tool-btn erase ${tool === 'erase' ? 'active' : ''}`}
+            onClick={() => setTool('erase')}
+            title="Ластик (или ПКМ)"
+          >
+            <IconEraserTool />
+          </button>
 
+          <span className="prx-sep" />
+
+          <span className="track-dot" style={{ background: channel.color }} />
           <select
-            className="pr-channel-select"
+            className="prx-channel-select"
             value={channel.id}
             onChange={(e) => onSelectChannel(Number(e.target.value))}
-            title="Переключить инструмент в этом паттерне"
+            title="Переключить инструмент"
           >
             {channels.map((ch) => {
               const count = pattern.channel_notes[ch.id]?.length ?? 0;
               return (
                 <option key={ch.id} value={ch.id}>
-                  {count > 0 ? `● ${ch.name} (${count} notes)` : `○ ${ch.name}`}
+                  {count > 0 ? `● ${ch.name} (${count})` : `○ ${ch.name}`}
                 </option>
               );
             })}
           </select>
 
-          <div className="pr-seg">
-            <button className={tool === 'draw' ? 'active' : ''} onClick={() => setTool('draw')}>
-              ✏ Draw
-            </button>
-            <button className={tool === 'erase' ? 'active' : ''} onClick={() => setTool('erase')}>
-              ⌫ Erase
-            </button>
-          </div>
+          <span className="prx-sep" />
 
           <button
-            className={`pr-lock-btn ${snapEnabled ? 'active' : ''}`}
+            className={`prx-tool-btn ${snapEnabled ? 'active-blue' : ''}`}
             onClick={() => setSnapEnabled((v) => !v)}
-            title="Магнит к сетке (или держи Alt при движении)"
+            title="Магнит к сетке (или держи Alt)"
           >
-            🧲 {snapEnabled ? 'Snap' : 'Free'}
+            <IconSnapGrid />
           </button>
-
           <select
-            className="pr-select"
+            className="prx-select"
             value={snapDiv}
             onChange={(e) => setSnapDiv(Number(e.target.value))}
           >
-            <option value={1}>1/4 Beat</option>
+            <option value={1}>1/4</option>
             <option value={0.5}>1/8</option>
             <option value={0.25}>1/16</option>
             <option value={0.125}>1/32</option>
           </select>
 
           <button
-            className={`pr-lock-btn ${ghostNotes ? 'active' : ''}`}
+            className={`prx-tool-btn ${ghostNotes ? 'active-blue' : ''}`}
             onClick={() => setGhostNotes((v) => !v)}
-            title="Теневые ноты остальных инструментов в этом паттерне"
+            title="Ghost Notes (тени нот других каналов)"
           >
-            👻 Ghost
+            <IconGhostLayers />
           </button>
 
-          <span className="auto-bars-pill">
-            Auto: {autoLenBeats / 4} bar{autoLenBeats > 4 ? 's' : ''}
+          <span className="prx-bars-tag">
+            {autoLenBeats / 4}b
           </span>
-
-          {selectedIds.size > 0 && (
-            <span className="pr-sel-badge">{selectedIds.size} sel</span>
-          )}
+          {selectedIds.size > 0 && <span className="pr-sel-badge">{selectedIds.size} sel</span>}
         </div>
 
-        <div className="pr-group">
+        <div className="prx-group">
           <button
-            className={`pr-lock-btn ${scaleLock ? 'active' : ''}`}
+            className={`prx-scale-pill ${scaleLock ? 'active' : ''}`}
             onClick={() => setScaleLock((v) => !v)}
+            title="Привязка к ладу (Scale Lock)"
           >
-            🔒 Scale
+            <IconLock />
+            <span>Scale Lock</span>
           </button>
           <select
-            className="pr-select"
+            className="prx-select"
             value={scaleRoot}
             onChange={(e) => setScaleRoot(Number(e.target.value))}
           >
             {NOTE_NAMES.map((n, idx) => (
-              <option key={n} value={idx}>{n}</option>
+              <option key={n} value={idx}>
+                {n}
+              </option>
             ))}
           </select>
           <select
-            className="pr-select"
+            className="prx-select"
             value={scaleName}
             onChange={(e) => setScaleName(e.target.value)}
           >
             {Object.keys(SCALES).map((s) => (
-              <option key={s} value={s}>{s}</option>
+              <option key={s} value={s}>
+                {s}
+              </option>
             ))}
           </select>
-          <button className="pr-mini-btn" onClick={() => setKeyHeight((v) => Math.max(10, v - 2))}>↕-</button>
-          <button className="pr-mini-btn" onClick={() => setKeyHeight((v) => Math.min(28, v + 2))}>↕+</button>
+
           <button
-            className="pr-mini-btn danger"
+            className="prx-tool-btn"
+            onClick={() => setKeyHeight((v) => Math.max(10, v - 2))}
+            title="Высота клавиш меньше"
+          >
+            ↕-
+          </button>
+          <button
+            className="prx-tool-btn"
+            onClick={() => setKeyHeight((v) => Math.min(28, v + 2))}
+            title="Высота клавиш больше"
+          >
+            ↕+
+          </button>
+          <button
+            className="prx-tool-btn danger"
             onClick={() => {
               updateSelectedIds(new Set());
               commitNotes([]);
             }}
+            title="Очистить ноты"
           >
-            Clear
+            🗑
           </button>
         </div>
       </div>
 
-      <div className="pr-grid-wrap" ref={gridWrapRef} onWheel={handleWheel}>
+      <div className="prx-grid-wrap" ref={gridWrapRef} onWheel={handleWheel}>
         <canvas
           ref={gridCanvasRef}
           onContextMenu={(e) => e.preventDefault()}
@@ -1166,13 +1504,8 @@ export function PianoRoll({
         />
       </div>
 
-      <div className="pr-vel-wrap">
-        <canvas
-          ref={velCanvasRef}
-          onMouseDown={(e) => handleVelMouseDownOrMove(e, true)}
-          onMouseMove={(e) => handleVelMouseDownOrMove(e, false)}
-          onMouseUp={() => commitNotes(localNotesRef.current)}
-        />
+      <div className="prx-vel-wrap">
+        <canvas ref={velCanvasRef} onMouseDown={handleVelMouseDown} />
       </div>
     </div>
   );

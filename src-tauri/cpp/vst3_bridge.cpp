@@ -1,6 +1,8 @@
 #include "vst3_bridge.h"
 
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -15,7 +17,6 @@
 #include <objbase.h>
 #endif
 
-#include <cstdlib>
 #include "public.sdk/source/common/memorystream.h"
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/gui/iplugview.h"
@@ -33,6 +34,8 @@
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
+
+static thread_local bool g_auraInHostParamSync = false;
 
 static void ensureComInitialized() {
 #ifdef _WIN32
@@ -90,6 +93,9 @@ public:
     tresult PLUGIN_API beginEdit(ParamID /*id*/) override { return kResultOk; }
 
     tresult PLUGIN_API performEdit(ParamID id, ParamValue valueNormalized) override {
+        if (g_auraInHostParamSync) {
+            return kResultOk;
+        }
         uint32_t w = writeIdx.load(std::memory_order_relaxed);
         uint32_t next = (w + 1) % CAP;
         if (next != readIdx.load(std::memory_order_acquire)) {
@@ -161,11 +167,17 @@ struct AuraVst3Handle {
     ParameterChanges outputParamChanges;
     ProcessContext processContext{};
 
-    // Lock-free очередь модулируемых параметров от Modulation Matrix к аудиопотоку
+    // Lock-free очередь модулируемых параметров от Modulation Matrix / Automation к аудиопотоку
     PendingParam modRing[AuraComponentHandler::CAP]{};
     std::atomic<uint32_t> modWriteIdx{0};
     std::atomic<uint32_t> modReadIdx{0};
 
+    // Lock-free очередь обратной синхронизации параметров в GUI (чтобы крутились ручки в Serum и др.)
+    PendingParam guiSyncRing[AuraComponentHandler::CAP]{};
+    std::atomic<uint32_t> guiSyncWriteIdx{0};
+    std::atomic<uint32_t> guiSyncReadIdx{0};
+
+    int64 continousSamples = 0;
     int32 maxFrames = 0;
     int32 inBuses = 0;
     int32 outBuses = 0;
@@ -368,7 +380,7 @@ void aura_vst3_process(
         handle->compHandler->readIdx.store(r, std::memory_order_release);
     }
 
-    // Дренируем модулируемые параметры из Modulation Matrix
+    // Дренируем модулируемые параметры из Modulation Matrix / Automation Clips
     {
         uint32_t mr = handle->modReadIdx.load(std::memory_order_relaxed);
         uint32_t mw = handle->modWriteIdx.load(std::memory_order_acquire);
@@ -387,12 +399,17 @@ void aura_vst3_process(
     handle->processContext.state = ProcessContext::kTempoValid
         | ProcessContext::kTimeSigValid
         | ProcessContext::kProjectTimeMusicValid
+        | ProcessContext::kBarPositionValid
+        | ProcessContext::kContTimeValid
         | (is_playing ? ProcessContext::kPlaying : 0);
     handle->processContext.sampleRate = sample_rate;
     handle->processContext.tempo = bpm;
     handle->processContext.timeSigNumerator = 4;
     handle->processContext.timeSigDenominator = 4;
     handle->processContext.projectTimeMusic = beat_pos;
+    handle->processContext.barPositionMusic = std::floor(beat_pos / 4.0) * 4.0;
+    handle->processContext.continousTimeSamples = handle->continousSamples;
+    handle->continousSamples += safeFrames;
 
     handle->processData.numSamples = safeFrames;
     handle->processData.symbolicSampleSize = kSample32;
@@ -640,6 +657,7 @@ bool aura_vst3_set_sample_rate(AuraVst3Handle* handle, double sample_rate) {
 
 bool aura_vst3_poll_last_touched(
     AuraVst3Handle* handle,
+    uint32_t last_seen_seq,
     uint32_t* out_seq,
     uint32_t* out_param_id,
     double* out_val,
@@ -648,7 +666,7 @@ bool aura_vst3_poll_last_touched(
 ) {
     if (!handle || !handle->compHandler) return false;
     uint32_t seq = handle->compHandler->lastTouchedSeq.load(std::memory_order_acquire);
-    if (seq == 0) return false;
+    if (seq == 0 || seq == last_seen_seq) return false;
 
     ParamID pid = handle->compHandler->lastTouchedId.load(std::memory_order_relaxed);
     double val = handle->compHandler->lastTouchedVal.load(std::memory_order_relaxed);
@@ -688,4 +706,43 @@ void aura_vst3_set_param_rt(AuraVst3Handle* handle, uint32_t param_id, double va
         handle->modRing[w] = { param_id, clamped };
         handle->modWriteIdx.store(next, std::memory_order_release);
     }
+
+    uint32_t gw = handle->guiSyncWriteIdx.load(std::memory_order_relaxed);
+    uint32_t gnext = (gw + 1) % AuraComponentHandler::CAP;
+    if (gnext != handle->guiSyncReadIdx.load(std::memory_order_acquire)) {
+        handle->guiSyncRing[gw] = { param_id, clamped };
+        handle->guiSyncWriteIdx.store(gnext, std::memory_order_release);
+    }
+}
+
+void aura_vst3_sync_gui_params(AuraVst3Handle* handle) {
+    if (!handle || !handle->controller) return;
+    uint32_t r = handle->guiSyncReadIdx.load(std::memory_order_relaxed);
+    uint32_t w = handle->guiSyncWriteIdx.load(std::memory_order_acquire);
+    if (r == w) return;
+
+    PendingParam latest[32]{};
+    int32_t count = 0;
+    while (r != w) {
+        const auto& p = handle->guiSyncRing[r];
+        bool found = false;
+        for (int32_t i = 0; i < count; i++) {
+            if (latest[i].id == p.id) {
+                latest[i].value = p.value;
+                found = true;
+                break;
+            }
+        }
+        if (!found && count < 32) {
+            latest[count++] = p;
+        }
+        r = (r + 1) % AuraComponentHandler::CAP;
+    }
+    handle->guiSyncReadIdx.store(r, std::memory_order_release);
+
+    g_auraInHostParamSync = true;
+    for (int32_t i = 0; i < count; i++) {
+        handle->controller->setParamNormalized(latest[i].id, latest[i].value);
+    }
+    g_auraInHostParamSync = false;
 }

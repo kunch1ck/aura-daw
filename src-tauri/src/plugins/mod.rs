@@ -166,8 +166,9 @@ impl AnyMainPlugin {
     }
 
     pub fn tick_main_thread(&mut self) {
-        if let AnyMainPlugin::Clap(m) = self {
-            m.tick_main_thread();
+        match self {
+            AnyMainPlugin::Clap(m) => m.tick_main_thread(),
+            AnyMainPlugin::Vst3(m) => m.tick_main_thread(),
         }
     }
 

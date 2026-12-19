@@ -5,6 +5,7 @@ import type { PanelConfig, PanelId } from '../types/audio';
 interface WorkspaceWindowProps {
   config: PanelConfig;
   isFocused: boolean;
+  uiScale?: number;
   children: ReactNode;
   onFocus: (id: PanelId) => void;
   onMinimize: (id: PanelId) => void;
@@ -17,6 +18,7 @@ interface WorkspaceWindowProps {
 export function WorkspaceWindow({
   config,
   isFocused,
+  uiScale = 1,
   children,
   onFocus,
   onMinimize,
@@ -47,8 +49,8 @@ export function WorkspaceWindow({
 
     const onMouseMove = (ev: MouseEvent) => {
       if (!dragStartRef.current) return;
-      const dx = ev.clientX - dragStartRef.current.mx;
-      const dy = ev.clientY - dragStartRef.current.my;
+      const dx = (ev.clientX - dragStartRef.current.mx) / uiScale;
+      const dy = (ev.clientY - dragStartRef.current.my) / uiScale;
       onMove(
         config.id,
         Math.max(0, dragStartRef.current.x + dx),
@@ -81,8 +83,8 @@ export function WorkspaceWindow({
 
     const onMouseMove = (ev: MouseEvent) => {
       if (!resizeStartRef.current) return;
-      const dw = ev.clientX - resizeStartRef.current.mx;
-      const dh = ev.clientY - resizeStartRef.current.my;
+      const dw = (ev.clientX - resizeStartRef.current.mx) / uiScale;
+      const dh = (ev.clientY - resizeStartRef.current.my) / uiScale;
       onResize(
         config.id,
         Math.max(300, resizeStartRef.current.w + dw),

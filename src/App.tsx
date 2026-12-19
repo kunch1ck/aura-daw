@@ -11,6 +11,9 @@ import { Playlist, type PlaylistDropGhost } from './components/Playlist';
 import { WorkspaceWindow } from './components/WorkspaceWindow';
 import {
   defaultChannelStrip,
+  defaultSidechainConfig,
+  defaultTremoloConfig,
+  defaultMasterPolishConfig,
   type ChannelStripConfig,
   type LastTouchedParam,
   type ModSourceKind,
@@ -20,6 +23,8 @@ import {
 import type {
   AudioClipInfo,
   AudioConfigStatus,
+  AutomationClipInfo,
+  AutomationTarget,
   BuiltinSource,
   DiscoveredPlugin,
   DragPayload,
@@ -177,11 +182,11 @@ export function App() {
   const uiScaleRef = useRef(uiScale);
   uiScaleRef.current = uiScale;
 
-  // Состояние Advanced Inspector (на каждый канал микшера)
   const [stripsByMixer, setStripsByMixer] = useState<Record<number, ChannelStripConfig>>({});
   const [modWires, setModWires] = useState<ModWire[]>([]);
   const [lastTouched, setLastTouched] = useState<LastTouchedParam | null>(null);
   const nextWireIdRef = useRef(1);
+  const nextAutoIdRef = useRef(950000);
 
   const currentStrip = stripsByMixer[selectedMixerId] ?? defaultChannelStrip();
   const currentMixerWires = modWires.filter((w) => w.mixer_id === selectedMixerId);
@@ -214,8 +219,14 @@ export function App() {
     setProject(snap);
     const nextStrips: Record<number, ChannelStripConfig> = {};
     for (const mt of snap.mixer_tracks) {
-      if ((mt as unknown as { strip?: ChannelStripConfig }).strip) {
-        nextStrips[mt.id] = (mt as unknown as { strip?: ChannelStripConfig }).strip!;
+      const s = (mt as unknown as { strip?: ChannelStripConfig }).strip;
+      if (s) {
+        nextStrips[mt.id] = {
+          ...s,
+          sidechain: s.sidechain ?? defaultSidechainConfig(),
+          tremolo: s.tremolo ?? defaultTremoloConfig(),
+          master_polish: s.master_polish ?? defaultMasterPolishConfig(),
+        };
       }
     }
     setStripsByMixer(nextStrips);
@@ -263,7 +274,6 @@ export function App() {
     void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
   }, [selectedMixerId]);
 
-  // Опрос Last Touched параметра VST3/CLAP (подхватится сразу после привязки команды на бэке)
   useEffect(() => {
     const timer = window.setInterval(() => {
       invoke<LastTouchedParam | null>('poll_last_touched_param')
@@ -521,7 +531,9 @@ export function App() {
     const startX = e.clientX;
     const startW = browserWidth;
     const onMove = (ev: MouseEvent) => {
-      setBrowserWidth(Math.min(440, Math.max(190, startW + (ev.clientX - startX))));
+      setBrowserWidth(
+        Math.min(440, Math.max(190, startW + (ev.clientX - startX) / uiScaleRef.current))
+      );
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -536,7 +548,9 @@ export function App() {
     const startX = e.clientX;
     const startW = inspectorWidth;
     const onMove = (ev: MouseEvent) => {
-      setInspectorWidth(Math.min(480, Math.max(250, startW - (ev.clientX - startX))));
+      setInspectorWidth(
+        Math.min(480, Math.max(250, startW - (ev.clientX - startX) / uiScaleRef.current))
+      );
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -578,22 +592,64 @@ export function App() {
   };
 
   const handleAutoDuck = (sourceMixerId: number) => {
-    const nextStrip = { ...currentStrip, peak_source_mixer: sourceMixerId };
+    const nextStrip: ChannelStripConfig = {
+      ...currentStrip,
+      peak_source_mixer: sourceMixerId,
+      sidechain: {
+        ...(currentStrip.sidechain ?? defaultSidechainConfig()),
+        enabled: true,
+        source_mixer: sourceMixerId,
+        mode: 'AutoFreqCarve',
+        depth: 0.45,
+        aggressiveness: 0.45,
+      },
+    };
     handleUpdateStrip(nextStrip);
-    handleAddWire('PeakFollower', { kind: 'StripVolume' }, -0.78);
   };
 
-  const applyAudioConfig = async (
+  const handleCreateAutomation = (
+    name: string,
+    target: AutomationTarget,
+    initialValue = 0.5
+  ) => {
+    if (!project) return;
+    const v = Math.min(1, Math.max(0, initialValue));
+    const existingAuto = project.automation_clips ?? [];
+    const newClip: AutomationClipInfo = {
+      id: nextAutoIdRef.current++,
+      name,
+      color: '#f59e0b',
+      lane: Math.min(7, existingAuto.length + 2),
+      start_beat: 0,
+      duration_beats: 8,
+      target,
+      min_val: 0,
+      max_val: 1,
+      points: [
+        { x: 0, y: v, tension: 0 },
+        { x: 1, y: v, tension: 0 },
+      ],
+    };
+    const nextAuto = [...existingAuto, newClip];
+    openPanel('playlist');
+    void invoke<ProjectSnapshot>('set_playlist_state', {
+      clips: project.clips,
+      audioClips: project.audio_clips,
+      automationClips: nextAuto,
+    }).then(setProject);
+  };
+
+const applyAudioConfig = async (
     driverName: string,
     deviceName: string | null,
-    bufferSize: number
+    bufferSize: number | null
   ) => {
     setSelectedDriver(driverName);
     const status = await runWithLoading('Переключение аудио...', () =>
       invoke<AudioConfigStatus>('configure_audio', {
         driverName,
         deviceName,
-        bufferSize,
+        bufferSize: bufferSize && bufferSize > 0 ? bufferSize : null,
       })
     );
     setAudioStatus(status);
@@ -749,7 +805,10 @@ export function App() {
             patterns={patterns}
             clips={project?.clips ?? []}
             audioClips={project?.audio_clips ?? []}
+            automationClips={project?.automation_clips ?? []}
             mixerTracks={mixerTracks}
+            selectedMixerTrackId={selectedMixerId}
+            lastTouched={lastTouched}
             activePatternId={project?.active_pattern_id ?? 0}
             songMode={project?.song_mode ?? true}
             activeDrag={activeDrag}
@@ -772,10 +831,11 @@ export function App() {
                 setProject
               )
             }
-            onSetPlaylistState={(nextClips, nextAudio) =>
+            onSetPlaylistState={(nextClips, nextAudio, nextAuto) =>
               void invoke<ProjectSnapshot>('set_playlist_state', {
                 clips: nextClips,
                 audioClips: nextAudio,
+                automationClips: nextAuto,
               }).then(setProject)
             }
             onUpdateAudioClip={(clip: AudioClipInfo) =>
@@ -840,13 +900,17 @@ export function App() {
             onDeleteChannel={(chId) =>
               void invoke<ProjectSnapshot>('delete_channel', { channelId: chId })
                 .then((snap) => {
-                  setProject(snap);
-                  if (selectedChannelId === chId || selectedChannelId >= snap.channels.length) {
-                    const fallback = snap.channels[Math.max(0, snap.channels.length - 1)];
-                    if (fallback) {
-                      setSelectedChannelId(fallback.id);
-                      setSelectedMixerId(fallback.mixer_track);
-                    }
+                  applyProjectSnapshot(snap);
+                  const nextChId =
+                    selectedChannelId === chId || selectedChannelId >= snap.channels.length
+                      ? Math.max(0, snap.channels.length - 1)
+                      : selectedChannelId > chId
+                        ? selectedChannelId - 1
+                        : selectedChannelId;
+                  const nextCh = snap.channels[nextChId];
+                  if (nextCh) {
+                    setSelectedChannelId(nextCh.id);
+                    setSelectedMixerId(nextCh.mixer_track);
                   }
                 })
                 .catch((err) => setStatusError(String(err)))
@@ -914,7 +978,7 @@ export function App() {
             onAddMixerTrack={(isSend) =>
               void invoke<ProjectSnapshot>('add_mixer_track', { isSend, name: null })
                 .then((snap) => {
-                  setProject(snap);
+                  applyProjectSnapshot(snap);
                   const added = snap.mixer_tracks[snap.mixer_tracks.length - 1];
                   if (added) setSelectedMixerId(added.id);
                 })
@@ -923,9 +987,11 @@ export function App() {
             onDeleteMixerTrack={(mixerId) =>
               void invoke<ProjectSnapshot>('delete_mixer_track', { mixerId })
                 .then((snap) => {
-                  setProject(snap);
+                  applyProjectSnapshot(snap);
                   if (selectedMixerId === mixerId || selectedMixerId >= snap.mixer_tracks.length) {
                     setSelectedMixerId(0);
+                  } else if (selectedMixerId > mixerId) {
+                    setSelectedMixerId((id) => id - 1);
                   }
                 })
                 .catch((err) => setStatusError(String(err)))
@@ -981,7 +1047,11 @@ export function App() {
             }
           />
         );
-      case 'audio':
+case 'audio': {
+        const isAsio = selectedDriver.toUpperCase() === 'ASIO';
+        const bufOpts = isAsio
+          ? [64, 128, 256, 512, 1024]
+          : BUFFER_OPTIONS;
         return (
           <div className="audio-panel-inner">
             <div className="settings-grid">
@@ -989,7 +1059,7 @@ export function App() {
                 <span>Драйвер</span>
                 <select
                   value={selectedDriver}
-                  onChange={(e) => void applyAudioConfig(e.target.value, null, selectedBuffer)}
+                  onChange={(e) => void applyAudioConfig(e.target.value, null, null)}
                 >
                   {(audioStatus?.available_drivers ?? ['WASAPI']).map((drv) => (
                     <option key={drv} value={drv}>
@@ -1004,7 +1074,11 @@ export function App() {
                 <select
                   value={selectedDevice}
                   onChange={(e) =>
-                    void applyAudioConfig(selectedDriver, e.target.value, selectedBuffer)
+                    void applyAudioConfig(
+                      selectedDriver,
+                      e.target.value,
+                      isAsio ? null : selectedBuffer
+                    )
                   }
                 >
                   {audioStatus?.available_devices.map((dev) => (
@@ -1016,14 +1090,16 @@ export function App() {
               </label>
 
               <label className="field">
-                <span>Размер буфера (&lt;128 нужен ASIO)</span>
+                <span>Размер буфера</span>
                 <select
-                  value={selectedBuffer}
-                  onChange={(e) =>
-                    void applyAudioConfig(selectedDriver, selectedDevice, Number(e.target.value))
-                  }
+                  value={bufOpts.includes(selectedBuffer) ? selectedBuffer : 0}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    void applyAudioConfig(selectedDriver, selectedDevice, v > 0 ? v : null);
+                  }}
                 >
-                  {BUFFER_OPTIONS.map((buf) => (
+                  <option value={0}>Auto (ASIO Panel / Default)</option>
+                  {bufOpts.map((buf) => (
                     <option key={buf} value={buf}>
                       {buf} samples
                     </option>
@@ -1048,6 +1124,7 @@ export function App() {
             {audioStatus?.error && <div className="error-box">{audioStatus.error}</div>}
           </div>
         );
+      }
     }
   };
 
@@ -1171,6 +1248,7 @@ export function App() {
               key={id}
               config={panels[id]}
               isFocused={focusedPanelId === id}
+              uiScale={uiScale}
               onFocus={focusPanel}
               onMinimize={minimizePanel}
               onClose={closePanel}
@@ -1206,6 +1284,7 @@ export function App() {
           onUpdateWire={handleUpdateWire}
           onRemoveWire={handleRemoveWire}
           onAutoDuck={handleAutoDuck}
+          onCreateAutomation={handleCreateAutomation}
         />
       </div>
 

@@ -17,6 +17,108 @@ interface PluginBrowserProps {
   onStartDrag: (payload: DragPayload, x: number, y: number) => void;
 }
 
+/* === Векторные студийные иконки 1-в-1 со скрина === */
+function IconSearch() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M10.7 10.7L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconPlusCircle() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <circle cx="8" cy="8" r="6.2" stroke="currentColor" strokeWidth="1.35" />
+      <path d="M8 5v6M5 8h6" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconSamples() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <path
+        d="M2.5 6.5v3M5 4v8M7.5 2.5v11M10 4.5v7M12.5 6v4"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function IconGrid() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <rect x="2.5" y="2.5" width="4.3" height="4.3" rx="1" stroke="currentColor" strokeWidth="1.35" />
+      <rect x="9.2" y="2.5" width="4.3" height="4.3" rx="1" stroke="currentColor" strokeWidth="1.35" />
+      <rect x="2.5" y="9.2" width="4.3" height="4.3" rx="1" stroke="currentColor" strokeWidth="1.35" />
+      <rect x="9.2" y="9.2" width="4.3" height="4.3" rx="1" stroke="currentColor" strokeWidth="1.35" />
+    </svg>
+  );
+}
+
+function IconKeys() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <rect x="2" y="3" width="12" height="10" rx="1.4" stroke="currentColor" strokeWidth="1.35" />
+      <path d="M6 3v10M10 3v10" stroke="currentColor" strokeWidth="1.1" />
+      <rect x="4.8" y="3" width="2.4" height="5.5" rx="0.5" fill="currentColor" />
+      <rect x="8.8" y="3" width="2.4" height="5.5" rx="0.5" fill="currentColor" />
+    </svg>
+  );
+}
+
+function IconEffects() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" className="br-svg">
+      <path
+        d="M1.5 8h2l1.6-4 2.2 8 2-5.5 1.4 3.5 1.3-2h2.5"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconChevron({ open }: { open: boolean }) {
+  return (
+    <svg
+      width="10"
+      height="10"
+      viewBox="0 0 12 12"
+      fill="none"
+      className={`br-chevron ${open ? 'open' : ''}`}
+    >
+      <path
+        d="M4.2 2.5L7.8 6L4.2 9.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconFolder({ open }: { open: boolean }) {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" className="br-folder-svg">
+      <path
+        d="M2 4.2C2 3.4 2.6 2.8 3.4 2.8H6.2L7.5 4.2H12.6C13.4 4.2 14 4.8 14 5.6V11.8C14 12.6 13.4 13.2 12.6 13.2H3.4C2.6 13.2 2 12.6 2 11.8V4.2Z"
+        fill={open ? 'rgba(148, 163, 184, 0.25)' : 'rgba(148, 163, 184, 0.14)'}
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function beginPointerDrag(
   e: React.MouseEvent,
   payload: DragPayload,
@@ -82,16 +184,18 @@ function FolderNode({
   return (
     <div className="tree-node">
       <div
-        className="tree-folder-row"
-        style={{ paddingLeft: 6 + depth * 12 }}
+        className={`br-tree-folder ${expanded ? 'open' : ''}`}
+        style={{ paddingLeft: 6 + depth * 13 }}
         onClick={() => void toggle()}
       >
-        <span className="tree-arrow">{expanded ? '▾' : '▸'}</span>
-        <span className="tree-folder-icon">📁</span>
-        <span className="tree-label" title={path}>{name}</span>
+        <IconChevron open={expanded} />
+        <IconFolder open={expanded} />
+        <span className="br-tree-label" title={path}>
+          {name}
+        </span>
         {onRemoveRoot && (
           <button
-            className="tree-remove-btn"
+            className="br-hover-btn danger"
             onClick={(e) => {
               e.stopPropagation();
               onRemoveRoot();
@@ -104,9 +208,9 @@ function FolderNode({
       </div>
 
       {expanded && children && (
-        <div className="tree-children">
+        <div className="br-tree-children">
           {children.length === 0 ? (
-            <div className="tree-empty" style={{ paddingLeft: 22 + depth * 12 }}>
+            <div className="br-tree-empty" style={{ paddingLeft: 24 + depth * 13 }}>
               Пусто
             </div>
           ) : (
@@ -133,16 +237,16 @@ function FolderNode({
                       onStartDrag
                     )
                   }
-                  className={`tree-file-row ${selectedFile === entry.path ? 'active' : ''}`}
-                  style={{ paddingLeft: 18 + depth * 12 }}
+                  className={`br-tree-file ${selectedFile === entry.path ? 'active' : ''}`}
+                  style={{ paddingLeft: 16 + depth * 13 }}
                   onClick={() => onSelectFile(entry.path)}
                   onDoubleClick={() => onAddToPlaylist(entry.path)}
-                  title="Клик: прослушать · Потяни на Playlist или Pattern Matrix"
+                  title="Клик: прослушать · 2×клик или потяни: на Playlist / Pattern Matrix"
                 >
-                  <span className="audio-ext">{entry.ext}</span>
-                  <span className="tree-label">{entry.name}</span>
+                  <span className="br-audio-badge">{entry.ext}</span>
+                  <span className="br-tree-label">{entry.name}</span>
                   <button
-                    className="mini-file-btn"
+                    className="br-hover-btn ch"
                     onClick={(e) => {
                       e.stopPropagation();
                       onLoadToChannel(entry.path);
@@ -181,7 +285,6 @@ export function PluginBrowser({
   const [formatFilter, setFormatFilter] = useState<'all' | 'CLAP' | 'VST3'>('all');
 
   const [mediaFolders, setMediaFolders] = useState<string[]>([]);
-  const [mediaQuery, setMediaQuery] = useState('');
   const [searchResults, setSearchResults] = useState<MediaEntry[] | null>(null);
   const [preview, setPreview] = useState<AudioPreview | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
@@ -192,7 +295,11 @@ export function PluginBrowser({
   }, []);
 
   useEffect(() => {
-    const q = mediaQuery.trim();
+    if (browserTab !== 'media') {
+      setSearchResults(null);
+      return;
+    }
+    const q = query.trim();
     if (!q) {
       setSearchResults(null);
       return;
@@ -203,7 +310,7 @@ export function PluginBrowser({
       );
     }, 180);
     return () => clearTimeout(timer);
-  }, [mediaQuery, mediaFolders]);
+  }, [query, mediaFolders, browserTab]);
 
   useEffect(() => {
     const canvas = waveCanvasRef.current;
@@ -213,14 +320,15 @@ export function PluginBrowser({
 
     const w = canvas.width;
     const h = canvas.height;
-    ctx.fillStyle = '#0c1018';
+    ctx.fillStyle = '#12151c';
     ctx.fillRect(0, 0, w, h);
 
     if (!preview || preview.peaks_max.length === 0) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(0, h / 2);
-      ctx.lineTo(w, h / 2);
+      ctx.moveTo(6, h / 2);
+      ctx.lineTo(w - 6, h / 2);
       ctx.stroke();
       return;
     }
@@ -230,9 +338,9 @@ export function PluginBrowser({
     const rms = preview.peaks_rms;
     const n = maxs.length;
     const midY = h / 2;
-    const halfH = h * 0.45;
+    const halfH = h * 0.44;
 
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
     ctx.fillRect(0, midY, w, 1);
 
     for (let px = 0; px < w; px++) {
@@ -250,12 +358,12 @@ export function PluginBrowser({
       const topY = midY - Math.pow(Math.min(1, hi), 0.78) * halfH;
       const botY = midY + Math.pow(Math.min(1, -lo), 0.78) * halfH;
 
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(px, topY, 1, Math.max(1.5, botY - topY));
+      ctx.fillStyle = '#6290c3';
+      ctx.fillRect(px, topY, 1, Math.max(1.2, botY - topY));
 
       if (rMax > 0.01) {
         const rAmp = Math.pow(Math.min(1, rMax), 0.78) * halfH;
-        ctx.fillStyle = 'rgba(224, 242, 254, 0.6)';
+        ctx.fillStyle = 'rgba(155, 198, 242, 0.65)';
         ctx.fillRect(px, midY - rAmp, 1, Math.max(1, rAmp * 2));
       }
     }
@@ -293,55 +401,133 @@ export function PluginBrowser({
     return true;
   });
 
+  const activeCategory =
+    browserTab === 'media'
+      ? 'samples'
+      : filter === 'inst'
+        ? 'inst'
+        : filter === 'fx'
+          ? 'fx'
+          : 'all';
+
   return (
-    <aside className="browser-panel" style={{ width }}>
-      <div className="browser-header">
-        <div className="browser-mode-tabs">
+    <aside className="br-panel" style={{ width }}>
+      {/* Верхние вкладки 1-в-1 со скрином */}
+      <div className="br-top-tabs">
+        <div className="br-tab-list">
           <button
-            className={browserTab === 'media' ? 'active' : ''}
+            className={`br-tab ${browserTab === 'media' ? 'active' : ''}`}
             onClick={() => setBrowserTab('media')}
           >
             Media
           </button>
           <button
-            className={browserTab === 'plugins' ? 'active' : ''}
+            className={`br-tab ${browserTab === 'plugins' ? 'active' : ''}`}
             onClick={() => setBrowserTab('plugins')}
           >
             Plugins
           </button>
         </div>
 
-        <button className="collapse-btn" onClick={onToggleCollapse} title="Свернуть (Alt+B)">
+        <button className="br-collapse-btn" onClick={onToggleCollapse} title="Свернуть (Alt+B)">
           ◀
         </button>
       </div>
 
-      {browserTab === 'media' ? (
-        <>
-          <div className="media-actions-row">
-            <button
-              className="scan-btn"
-              onClick={() => void invoke<string[]>('pick_and_add_media_folder').then(setMediaFolders)}
-            >
-              + Папка сэмплов
-            </button>
-            <button
-              className="mini-action-btn"
-              onClick={() => void invoke('stop_audio_preview')}
-            >
-              ■ Stop
-            </button>
-          </div>
-
+      {/* Поиск + круглая кнопка "+" */}
+      <div className="br-search-row">
+        <div className="br-search-box">
+          <IconSearch />
           <input
             type="text"
-            className="browser-search"
-            placeholder="Поиск WAV / MP3 / OGG / FLAC..."
-            value={mediaQuery}
-            onChange={(e) => setMediaQuery(e.target.value)}
+            placeholder="Search browser"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
           />
+          {query && (
+            <button className="br-clear-q" onClick={() => setQuery('')} title="Очистить">
+              ✕
+            </button>
+          )}
+        </div>
 
-          <div className="plugin-list">
+        {browserTab === 'media' ? (
+          <button
+            className="br-circle-btn"
+            onClick={() => void invoke<string[]>('pick_and_add_media_folder').then(setMediaFolders)}
+            title="Добавить папку сэмплов"
+          >
+            <IconPlusCircle />
+          </button>
+        ) : (
+          <button
+            className="br-circle-btn"
+            onClick={onScan}
+            disabled={scanning}
+            title="Сканировать CLAP / VST3 плагины"
+          >
+            {scanning ? '…' : '↻'}
+          </button>
+        )}
+      </div>
+
+      {/* Секция Categories */}
+      <div className="br-section">
+        <div className="br-sec-title">Categories</div>
+        <div className="br-cat-list">
+          <button
+            className={`br-cat-item ${activeCategory === 'samples' ? 'active' : ''}`}
+            onClick={() => setBrowserTab('media')}
+          >
+            <IconSamples />
+            <span>Samples</span>
+          </button>
+          <button
+            className={`br-cat-item ${activeCategory === 'all' ? 'active' : ''}`}
+            onClick={() => {
+              setBrowserTab('plugins');
+              setFilter('all');
+            }}
+          >
+            <IconGrid />
+            <span>All Plugins</span>
+          </button>
+          <button
+            className={`br-cat-item ${activeCategory === 'inst' ? 'active' : ''}`}
+            onClick={() => {
+              setBrowserTab('plugins');
+              setFilter('inst');
+            }}
+          >
+            <IconKeys />
+            <span>Instruments</span>
+          </button>
+          <button
+            className={`br-cat-item ${activeCategory === 'fx' ? 'active' : ''}`}
+            onClick={() => {
+              setBrowserTab('plugins');
+              setFilter('fx');
+            }}
+          >
+            <IconEffects />
+            <span>Effects</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="br-divider" />
+
+      {/* Нижняя секция: Дерево папок или Список плагинов */}
+      {browserTab === 'media' ? (
+        <>
+          <div className="br-sec-hdr-row">
+            <span className="br-sec-title">Folders</span>
+            {mediaFolders.length > 0 && (
+              <span className="br-count-muted">{mediaFolders.length}</span>
+            )}
+          </div>
+
+          <div className="br-scroll-list">
             {searchResults ? (
               searchResults.length === 0 ? (
                 <div className="empty-hint">Ничего не найдено</div>
@@ -356,14 +542,14 @@ export function PluginBrowser({
                         onStartDrag
                       )
                     }
-                    className={`tree-file-row ${selectedFile === entry.path ? 'active' : ''}`}
+                    className={`br-tree-file ${selectedFile === entry.path ? 'active' : ''}`}
                     onClick={() => void handleSelectAudioFile(entry.path)}
                     onDoubleClick={() => onAddSampleToPlaylist(entry.path)}
                   >
-                    <span className="audio-ext">{entry.ext}</span>
-                    <span className="tree-label">{entry.name}</span>
+                    <span className="br-audio-badge">{entry.ext}</span>
+                    <span className="br-tree-label">{entry.name}</span>
                     <button
-                      className="mini-file-btn"
+                      className="br-hover-btn ch"
                       onClick={(e) => {
                         e.stopPropagation();
                         onLoadSampleToChannel(entry.path);
@@ -376,7 +562,7 @@ export function PluginBrowser({
               )
             ) : mediaFolders.length === 0 ? (
               <div className="empty-hint">
-                Нажми <b>«+ Папка сэмплов»</b>, чтобы подключить библиотеку звуков.
+                Нажми <b>⊕</b> сверху, чтобы добавить папку сэмплов.
               </div>
             ) : (
               mediaFolders.map((folder) => {
@@ -402,70 +588,34 @@ export function PluginBrowser({
               })
             )}
           </div>
-
-          <div className="wave-preview-box">
-            <div className="wave-preview-meta">
-              <span className="wave-preview-name">
-                {preview ? preview.name : 'Кликни файл для прослушки'}
-              </span>
-              {preview && (
-                <span className="wave-preview-dur">{preview.duration_secs.toFixed(2)}s</span>
-              )}
-            </div>
-            <canvas ref={waveCanvasRef} width={220} height={46} className="wave-preview-canvas" />
-          </div>
         </>
       ) : (
         <>
-          <div className="media-actions-row">
+          <div className="br-plugin-meta-bar">
             <span className="target-mini">
               INST→<b>{selectedChannelName}</b> · FX→<b>{selectedMixerName}</b>
             </span>
-            <button className="scan-btn" onClick={onScan} disabled={scanning}>
-              {scanning ? '...' : '↻ Scan'}
-            </button>
+            <div className="br-fmt-pills">
+              {(['all', 'CLAP', 'VST3'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  className={formatFilter === fmt ? 'active' : ''}
+                  onClick={() => setFormatFilter(fmt)}
+                >
+                  {fmt === 'all' ? 'All' : fmt}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <input
-            type="text"
-            className="browser-search"
-            placeholder="Поиск CLAP / VST3..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-
-          <div className="filter-pills">
-            <button className={formatFilter === 'all' ? 'active' : ''} onClick={() => setFormatFilter('all')}>
-              All Formats
-            </button>
-            <button className={formatFilter === 'CLAP' ? 'active' : ''} onClick={() => setFormatFilter('CLAP')}>
-              CLAP
-            </button>
-            <button className={formatFilter === 'VST3' ? 'active' : ''} onClick={() => setFormatFilter('VST3')}>
-              VST3
-            </button>
-          </div>
-
-          <div className="filter-pills">
-            <button className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>
-              All ({plugins.length})
-            </button>
-            <button className={filter === 'inst' ? 'active' : ''} onClick={() => setFilter('inst')}>
-              Synths
-            </button>
-            <button className={filter === 'fx' ? 'active' : ''} onClick={() => setFilter('fx')}>
-              Effects
-            </button>
-          </div>
-
-          <div className="plugin-list">
+          <div className="br-scroll-list">
             {filteredPlugins.length === 0 ? (
-              <div className="empty-hint">Нажми "Scan" для поиска CLAP и VST3 плагинов</div>
+              <div className="empty-hint">Нажми «↻» для сканирования CLAP и VST3</div>
             ) : (
               filteredPlugins.map((plug) => (
                 <div
                   key={`${plug.format}:${plug.path}:${plug.id}`}
-                  className="plugin-item draggable-item"
+                  className="br-plugin-row draggable-item"
                   onMouseDown={(e) =>
                     beginPointerDrag(
                       e,
@@ -480,11 +630,8 @@ export function PluginBrowser({
                       onStartDrag
                     )
                   }
-                  title={
-                    plug.is_instrument
-                      ? 'Потяни в Pattern Matrix или нажми +'
-                      : 'Потяни на любой канал Микшера (Insert/Master) или нажми +'
-                  }
+                  onDoubleClick={() => onLoadPlugin(plug)}
+                  title="2×клик или потяни на Pattern Matrix / Mixer"
                 >
                   <div className="plugin-meta">
                     <div className="plugin-name">{plug.name}</div>
@@ -498,7 +645,7 @@ export function PluginBrowser({
                       {plug.vendor || plug.format}
                     </div>
                   </div>
-                  <button className="add-btn" onClick={() => onLoadPlugin(plug)}>
+                  <button className="br-plugin-add" onClick={() => onLoadPlugin(plug)}>
                     +
                   </button>
                 </div>
@@ -507,6 +654,35 @@ export function PluginBrowser({
           </div>
         </>
       )}
+
+      {/* Нижнее окно волны превью 1-в-1 со скрином */}
+      <div
+        className="br-wave-card"
+        onClick={() => {
+          if (selectedFile) void handleSelectAudioFile(selectedFile);
+        }}
+        title={preview ? `${preview.name} (Клик: прослушать ещё раз)` : 'Кликни на файл для прослушки'}
+      >
+        <div className="br-wave-overlay">
+          <span className="br-wave-name">{preview ? preview.name : ''}</span>
+          {preview && (
+            <div className="br-wave-actions">
+              <span className="br-wave-dur">{preview.duration_secs.toFixed(2)}s</span>
+              <button
+                className="br-stop-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void invoke('stop_audio_preview');
+                }}
+                title="Остановить превью"
+              >
+                ■
+              </button>
+            </div>
+          )}
+        </div>
+        <canvas ref={waveCanvasRef} width={240} height={60} className="br-wave-canvas" />
+      </div>
     </aside>
   );
 }

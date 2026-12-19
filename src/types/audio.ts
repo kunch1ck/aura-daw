@@ -52,6 +52,39 @@ export interface AudioClipInfo {
   peaks_rms: number[];
 }
 
+export interface AutomationPoint {
+  x: number; // 0..1
+  y: number; // 0..1
+  tension: number; // -1..1
+}
+
+export type AutomationTarget =
+  | { kind: 'MixerVolume'; mixer_id: number }
+  | { kind: 'MixerPan'; mixer_id: number }
+  | { kind: 'StripFilterCutoff'; mixer_id: number }
+  | { kind: 'StripFilterReso'; mixer_id: number }
+  | { kind: 'StripWidth'; mixer_id: number }
+  | { kind: 'StripDrive'; mixer_id: number }
+  | { kind: 'SidechainDepth'; mixer_id: number }
+  | { kind: 'TremoloDepth'; mixer_id: number }
+  | { kind: 'TremoloPan'; mixer_id: number }
+  | { kind: 'SendAmount'; mixer_id: number; send_index: number }
+  | { kind: 'MasterBpm' }
+  | { kind: 'PluginParam'; instance_id: number; param_id: number; param_name: string };
+
+export interface AutomationClipInfo {
+  id: number;
+  name: string;
+  color: string;
+  lane: number;
+  start_beat: number;
+  duration_beats: number;
+  target: AutomationTarget;
+  min_val: number;
+  max_val: number;
+  points: AutomationPoint[];
+}
+
 export interface EqBand {
   freq: number;
   gain_db: number;
@@ -116,7 +149,6 @@ export interface MixerTrackInfo {
   fx_chain: FxDevice[];
 }
 
-
 export interface ProjectSnapshot {
   bpm: number;
   channels: ChannelInfo[];
@@ -124,6 +156,7 @@ export interface ProjectSnapshot {
   patterns: PatternData[];
   clips: PlaylistClip[];
   audio_clips: AudioClipInfo[];
+  automation_clips?: AutomationClipInfo[];
   active_pattern_id: number;
   song_mode: boolean;
 }
@@ -166,7 +199,9 @@ export interface AudioPreview {
   name: string;
   sample_rate: number;
   duration_secs: number;
-  peaks: number[];
+  peaks_min: number[];
+  peaks_max: number[];
+  peaks_rms: number[];
 }
 
 export type PanelId = 'playlist' | 'matrix' | 'pianoroll' | 'mixer' | 'audio';

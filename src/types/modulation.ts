@@ -1,6 +1,92 @@
+export type SidechainMode = 'AutoFreqCarve' | 'SpectralBands' | 'BroadPump';
+
+export interface SidechainDuckConfig {
+  enabled: boolean;
+  source_mixer: number;
+  mode: SidechainMode;
+  depth: number;
+  aggressiveness: number;
+  threshold_db: number;
+  attack_ms: number;
+  hold_ms: number;
+  release_ms: number;
+  min_hz: number;
+  max_hz: number;
+  q: number;
+  mid_only: number;
+  broad_mix: number;
+}
+
+export function defaultSidechainConfig(): SidechainDuckConfig {
+  return {
+    enabled: false,
+    source_mixer: 1,
+    mode: 'AutoFreqCarve',
+    depth: 0.45,
+    aggressiveness: 0.45,
+    threshold_db: -28.0,
+    attack_ms: 0.6,
+    hold_ms: 24.0,
+    release_ms: 115.0,
+    min_hz: 30.0,
+    max_hz: 380.0,
+    q: 1.15,
+    mid_only: 0.35,
+    broad_mix: 0.15,
+  };
+}
+
+export type TremoloShape = 'Sine' | 'Triangle' | 'Square' | 'Shaper1' | 'Shaper2';
+
+export interface TremoloConfig {
+  enabled: boolean;
+  sync_bpm: boolean;
+  sync_beats: number;
+  rate_hz: number;
+  depth: number;
+  pan_depth: number;
+  stereo_phase: number;
+  smooth: number;
+  shape: TremoloShape;
+}
+
+export function defaultTremoloConfig(): TremoloConfig {
+  return {
+    enabled: false,
+    sync_bpm: true,
+    sync_beats: 0.5,
+    rate_hz: 6.0,
+    depth: 0.65,
+    pan_depth: 0.4,
+    stereo_phase: 0.0,
+    smooth: 0.15,
+    shape: 'Sine',
+  };
+}
+
+export interface MasterPolishConfig {
+  enabled: boolean;
+  input_gain_db: number;
+  air_amount: number;
+  soft_clip: number;
+  limiter_enabled: boolean;
+  ceiling_db: number;
+}
+
+export function defaultMasterPolishConfig(): MasterPolishConfig {
+  return {
+    enabled: true,
+    input_gain_db: 0.0,
+    air_amount: 0.0,
+    soft_clip: 0.0,
+    limiter_enabled: true,
+    ceiling_db: -0.1,
+  };
+}
+
 export interface ShaperPoint {
-  x: number; // 0..1
-  y: number; // 0..1
+  x: number;
+  y: number;
 }
 
 export interface ShaperConfig {
@@ -28,14 +114,20 @@ export type ModTargetKind =
   | { kind: 'StereoWidth' }
   | { kind: 'Drive' }
   | { kind: 'SendAmount'; send_index: number }
-  | { kind: 'PluginParam'; instance_id: number; param_id: number; param_name: string };
+  | {
+      kind: 'PluginParam';
+      instance_id: number;
+      param_id: number;
+      param_name: string;
+      base_value?: number;
+    };
 
 export interface ModWire {
   id: number;
   mixer_id: number;
   source: ModSourceKind;
   target: ModTargetKind;
-  amount: number; // -1..+1
+  amount: number;
   enabled: boolean;
 }
 
@@ -55,6 +147,9 @@ export interface ChannelStripConfig {
   midi_release_ms: number;
   macro1: number;
   macro2: number;
+  sidechain: SidechainDuckConfig;
+  tremolo: TremoloConfig;
+  master_polish: MasterPolishConfig;
   shaper1: ShaperConfig;
   shaper2: ShaperConfig;
 }
@@ -74,6 +169,13 @@ export const SHAPER_PRESETS: Record<string, ShaperPoint[]> = {
     { x: 0.48, y: 0.72 },
     { x: 0.85, y: 1 },
     { x: 1, y: 1 },
+  ],
+  Tremolo: [
+    { x: 0, y: 0.15 },
+    { x: 0.25, y: 0.65 },
+    { x: 0.5, y: 1 },
+    { x: 0.75, y: 0.65 },
+    { x: 1, y: 0.15 },
   ],
   Sine: [
     { x: 0, y: 0.5 },
@@ -118,6 +220,9 @@ export function defaultChannelStrip(): ChannelStripConfig {
     midi_release_ms: 160,
     macro1: 0.0,
     macro2: 0.0,
+    sidechain: defaultSidechainConfig(),
+    tremolo: defaultTremoloConfig(),
+    master_polish: defaultMasterPolishConfig(),
     shaper1: {
       sync_bpm: true,
       sync_beats: 1.0,

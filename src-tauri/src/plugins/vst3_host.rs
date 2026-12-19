@@ -80,6 +80,7 @@ unsafe extern "C" {
     fn aura_vst3_set_sample_rate(handle: *mut AuraVst3Handle, sample_rate: f64) -> bool;
     fn aura_vst3_poll_last_touched(
         handle: *mut AuraVst3Handle,
+        last_seen_seq: u32,
         out_seq: *mut u32,
         out_param_id: *mut u32,
         out_val: *mut f64,
@@ -87,6 +88,7 @@ unsafe extern "C" {
         name_buf_cap: i32,
     ) -> bool;
     fn aura_vst3_set_param_rt(handle: *mut AuraVst3Handle, param_id: u32, value: f64);
+    fn aura_vst3_sync_gui_params(handle: *mut AuraVst3Handle);
 }
 
 struct ScanCtx {
@@ -304,6 +306,13 @@ pub struct Vst3MainPlugin {
 }
 
 impl Vst3MainPlugin {
+    pub fn tick_main_thread(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                aura_vst3_sync_gui_params(self.handle);
+            }
+        }
+    }
     pub fn load_on_main_thread(
         instance_id: u64,
         path: &str,
@@ -380,6 +389,7 @@ impl Vst3MainPlugin {
         let ok = unsafe {
             aura_vst3_poll_last_touched(
                 self.handle,
+                self.last_polled_seq,
                 &mut seq,
                 &mut param_id,
                 &mut val,

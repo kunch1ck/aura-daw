@@ -15,9 +15,9 @@ use audio::engine::{build_starter_arrangement, AudioEngine};
 use audio::modulation::{ChannelStripConfig, ModTargetKind, ModWireDto};
 use audio::protocol::{
     ArrangementSnapshot, AudioClipDto, AudioCommand, AudioConfigStatus, AudioPreviewDto,
-    BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto, LastTouchedDto, MediaEntryDto,
-    MixerRouteDto, MixerTrackDto, PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto,
-    RtAudioClip, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
+    AutomationClipDto, AutomationTarget, BuiltinSource, ChannelDto, DeviceConfigDto, FxDeviceDto,
+    LastTouchedDto, MediaEntryDto, MixerRouteDto, MixerTrackDto, PatternData, PianoNote,
+    PlaylistClip, ProjectSnapshotDto, RtAudioClip, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
 };
 
 pub fn run_scan_worker() {
@@ -219,6 +219,10 @@ impl ProjectState {
         let mut mixer_tracks = Vec::with_capacity(19);
         for id in 0..19 {
             let is_send = id == 17 || id == 18;
+            let mut strip = ChannelStripConfig::default();
+            if id == 1 {
+                strip.sidechain.source_mixer = 2;
+            }
             mixer_tracks.push(MixerTrackDto {
                 id,
                 name: if id == 0 {
@@ -248,7 +252,7 @@ impl ProjectState {
                     }]
                 },
                 fx_chain: vec![],
-                strip: ChannelStripConfig::default(),
+                strip,
             });
         }
 
@@ -260,6 +264,7 @@ impl ProjectState {
                 patterns: arr.patterns,
                 clips: arr.clips,
                 audio_clips: vec![],
+                automation_clips: vec![],
                 active_pattern_id: 0,
                 song_mode: true,
                 mod_wires: vec![],
@@ -299,6 +304,7 @@ impl ProjectState {
             patterns: snap.patterns.clone(),
             clips: snap.clips.clone(),
             audio_clips: rt_audio_clips,
+            automation_clips: snap.automation_clips.clone(),
         })));
     }
 }
@@ -528,6 +534,7 @@ fn split_pattern_by_channel(
                     cid = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
                     if !proj.clips.iter().any(|c| c.id == cid)
                         && !proj.audio_clips.iter().any(|ac| ac.id == cid)
+                        && !proj.automation_clips.iter().any(|auc| auc.id == cid)
                     {
                         break;
                     }
@@ -561,12 +568,16 @@ fn set_playlist_state(
     state: tauri::State<'_, AppState>,
     mut clips: Vec<PlaylistClip>,
     mut audio_clips: Vec<AudioClipDto>,
+    automation_clips: Option<Vec<AutomationClipDto>>,
 ) -> ProjectSnapshotDto {
     let mut proj = state.project.inner.lock().unwrap();
+    let mut auto_clips = automation_clips.unwrap_or_else(|| proj.automation_clips.clone());
+
     let max_existing = clips
         .iter()
         .map(|c| c.id)
         .chain(audio_clips.iter().map(|ac| ac.id))
+        .chain(auto_clips.iter().map(|auc| auc.id))
         .max()
         .unwrap_or(99);
     state
@@ -584,9 +595,15 @@ fn set_playlist_state(
             ac.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
         }
     }
+    for auc in &mut auto_clips {
+        if auc.id == 0 {
+            auc.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     proj.clips = clips;
     proj.audio_clips = audio_clips;
+    proj.automation_clips = auto_clips;
     state
         .project
         .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
@@ -604,6 +621,7 @@ fn upsert_playlist_clip(
             let cand = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
             if !proj.clips.iter().any(|c| c.id == cand)
                 && !proj.audio_clips.iter().any(|ac| ac.id == cand)
+                && !proj.automation_clips.iter().any(|auc| auc.id == cand)
             {
                 clip.id = cand;
                 break;
@@ -673,7 +691,7 @@ async fn add_audio_clip_to_playlist(
     let duration_beats = (decoded.duration_secs * (proj.bpm as f64) / 60.0).max(0.25);
     let max_mix = proj.mixer_tracks.len().saturating_sub(1);
     let mix = mixer_track.unwrap_or(0).min(max_mix);
-    let vol = volume.unwrap_or(0.85).clamp(0.0, 1.5);
+    let vol = volume.unwrap_or(1.0).clamp(0.0, 1.5);
     let pitch = pitch_cents.unwrap_or(0.0).clamp(-2400.0, 2400.0);
 
     let mut id;
@@ -681,6 +699,7 @@ async fn add_audio_clip_to_playlist(
         id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
         if !proj.clips.iter().any(|c| c.id == id)
             && !proj.audio_clips.iter().any(|ac| ac.id == id)
+            && !proj.automation_clips.iter().any(|auc| auc.id == id)
         {
             break;
         }
@@ -1234,9 +1253,15 @@ async fn open_project_file(
             }
         }
 
-        // Ремапим ID плагинов в проводах модуляции после перезагрузки
         for w in &mut loaded.mod_wires {
             if let ModTargetKind::PluginParam { instance_id, .. } = &mut w.target {
+                if let Some(&mapped) = id_remap.get(instance_id) {
+                    *instance_id = mapped;
+                }
+            }
+        }
+        for auc in &mut loaded.automation_clips {
+            if let AutomationTarget::PluginParam { instance_id, .. } = &mut auc.target {
                 if let Some(&mapped) = id_remap.get(instance_id) {
                     *instance_id = mapped;
                 }
@@ -1259,6 +1284,7 @@ async fn open_project_file(
         .iter()
         .map(|c| c.id)
         .chain(loaded.audio_clips.iter().map(|ac| ac.id))
+        .chain(loaded.automation_clips.iter().map(|auc| auc.id))
         .max()
         .unwrap_or(99);
     state
@@ -1386,6 +1412,13 @@ fn delete_channel(
             pat.channel_notes.push(Vec::new());
         }
     }
+    for mt in &mut proj.mixer_tracks {
+        if mt.strip.midi_trigger_channel == pos {
+            mt.strip.midi_trigger_channel = 0;
+        } else if mt.strip.midi_trigger_channel > pos {
+            mt.strip.midi_trigger_channel -= 1;
+        }
+    }
 
     state
         .audio
@@ -1495,6 +1528,7 @@ fn delete_mixer_track(
     }
 
     proj.mixer_tracks.remove(mixer_id);
+    let max_after = proj.mixer_tracks.len().saturating_sub(1);
     for (idx, mt) in proj.mixer_tracks.iter_mut().enumerate() {
         mt.id = idx;
         mt.routes.retain(|r| r.target_id != mixer_id);
@@ -1502,6 +1536,17 @@ fn delete_mixer_track(
             if r.target_id > mixer_id {
                 r.target_id -= 1;
             }
+        }
+        if mt.strip.peak_source_mixer == mixer_id {
+            mt.strip.peak_source_mixer = 0;
+        } else if mt.strip.peak_source_mixer > mixer_id {
+            mt.strip.peak_source_mixer -= 1;
+        }
+        if mt.strip.sidechain.source_mixer == mixer_id {
+            mt.strip.sidechain.source_mixer = 1.min(max_after);
+            mt.strip.sidechain.enabled = false;
+        } else if mt.strip.sidechain.source_mixer > mixer_id {
+            mt.strip.sidechain.source_mixer -= 1;
         }
     }
     for ch in &mut proj.channels {
@@ -1522,6 +1567,41 @@ fn delete_mixer_track(
     for w in &mut proj.mod_wires {
         if w.mixer_id > mixer_id {
             w.mixer_id -= 1;
+        }
+    }
+    proj.automation_clips.retain(|auc| {
+        !matches!(
+            auc.target,
+            AutomationTarget::MixerVolume { mixer_id: m }
+                | AutomationTarget::MixerPan { mixer_id: m }
+                | AutomationTarget::StripFilterCutoff { mixer_id: m }
+                | AutomationTarget::StripFilterReso { mixer_id: m }
+                | AutomationTarget::StripWidth { mixer_id: m }
+                | AutomationTarget::StripDrive { mixer_id: m }
+                | AutomationTarget::SidechainDepth { mixer_id: m }
+                | AutomationTarget::TremoloDepth { mixer_id: m }
+                | AutomationTarget::TremoloPan { mixer_id: m }
+                | AutomationTarget::SendAmount { mixer_id: m, .. }
+                if m == mixer_id
+        )
+    });
+    for auc in &mut proj.automation_clips {
+        match &mut auc.target {
+            AutomationTarget::MixerVolume { mixer_id: m }
+            | AutomationTarget::MixerPan { mixer_id: m }
+            | AutomationTarget::StripFilterCutoff { mixer_id: m }
+            | AutomationTarget::StripFilterReso { mixer_id: m }
+            | AutomationTarget::StripWidth { mixer_id: m }
+            | AutomationTarget::StripDrive { mixer_id: m }
+            | AutomationTarget::SidechainDepth { mixer_id: m }
+            | AutomationTarget::TremoloDepth { mixer_id: m }
+            | AutomationTarget::TremoloPan { mixer_id: m }
+            | AutomationTarget::SendAmount { mixer_id: m, .. }
+                if *m > mixer_id =>
+            {
+                *m -= 1;
+            }
+            _ => {}
         }
     }
 
@@ -1953,13 +2033,18 @@ pub fn run() {
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            let pump_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             std::thread::Builder::new()
                 .name("aura-plugin-pump".into())
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(16));
+                    if pump_in_flight.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let flag_done = Arc::clone(&pump_in_flight);
                     let audio_ref = Arc::clone(&audio_for_pump);
                     let reg_ref = Arc::clone(&plugins_for_pump);
-                    let _ = app_handle.run_on_main_thread(move || {
+                    let scheduled = app_handle.run_on_main_thread(move || {
                         let retired = audio_ref.pop_retired_resources();
                         if let Ok(mut map) = reg_ref.loaded.lock() {
                             for (&id, plug) in map.iter_mut() {
@@ -1993,7 +2078,11 @@ pub fn run() {
                                 }
                             }
                         }
+                        flag_done.store(false, Ordering::Release);
                     });
+                    if scheduled.is_err() {
+                        pump_in_flight.store(false, Ordering::Release);
+                    }
                 })
                 .ok();
             Ok(())

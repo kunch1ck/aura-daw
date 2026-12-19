@@ -74,6 +74,7 @@ bool aura_vst3_set_sample_rate(AuraVst3Handle* handle, double sample_rate);
 // Last Touched параметр + RT-модуляция из Modulation Matrix
 bool aura_vst3_poll_last_touched(
     AuraVst3Handle* handle,
+    uint32_t last_seen_seq,
     uint32_t* out_seq,
     uint32_t* out_param_id,
     double* out_val,
@@ -81,6 +82,7 @@ bool aura_vst3_poll_last_touched(
     int32_t name_buf_cap
 );
 void aura_vst3_set_param_rt(AuraVst3Handle* handle, uint32_t param_id, double value);
+void aura_vst3_sync_gui_params(AuraVst3Handle* handle);
 
 #ifdef __cplusplus
 }

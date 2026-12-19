@@ -11,6 +11,9 @@ export interface LiveTelemetry {
   mixerPeaks: Float32Array;
   fftBins: Float32Array;
   waveform: Float32Array;
+  scTrackedHz: number;
+  scTotalGrDb: number;
+  scBandCuts: Float32Array;
 }
 
 type Listener = (data: LiveTelemetry) => void;
