@@ -23,18 +23,48 @@ use super::modulation::{
 };
 use super::protocol::{
     eval_automation_points, ArrangementSnapshot, AudioCommand, AudioConfigStatus, AudioDeviceInfo,
-    AutomationTarget, BuiltinSource, MixerRouteDto, PatternData, PianoNote, PlaylistClip,
-    TelemetryAtomics, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS, MAX_STEPS,
+    AudioLiveMeters, AutomationTarget, BuiltinSource, MixerRouteDto, PatternData, PianoNote,
+    PlaylistClip, TelemetryAtomics, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS, MAX_STEPS,
+};
+use super::wasapi_custom::{
+    list_wasapi_endpoints, DriftPuller, RawCaptureStream, RawRenderStream,
 };
 
 const INITIAL_MIXER_COUNT: usize = 19;
 const SCRATCH_SIZE: usize = 4096;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct SavedAudioPrefs {
     driver_name: Option<String>,
     device_name: Option<String>,
+    device_id: Option<String>,
     buffer_size: Option<u32>,
+    input_enabled: bool,
+    input_device_id: Option<String>,
+    input_loopback: bool,
+    input_exclusive: bool,
+    input_channel_mode: usize,
+    input_monitor_mixer: Option<usize>,
+    input_gain: Option<f32>,
+    mirror_enabled: bool,
+    mirror_device_id: Option<String>,
+    mirror_volume: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfigRequest {
+    pub driver_name: Option<String>,
+    pub device_id: Option<String>,
+    pub device_name: Option<String>,
+    pub buffer_size: Option<u32>,
+    pub input_enabled: Option<bool>,
+    pub input_device_id: Option<String>,
+    pub input_loopback: Option<bool>,
+    pub input_exclusive: Option<bool>,
+    pub mirror_enabled: Option<bool>,
+    pub mirror_device_id: Option<String>,
 }
 
 fn audio_prefs_path() -> Option<PathBuf> {
@@ -44,33 +74,20 @@ fn audio_prefs_path() -> Option<PathBuf> {
 
 fn load_audio_prefs() -> SavedAudioPrefs {
     let Some(p) = audio_prefs_path() else {
-        return SavedAudioPrefs {
-            driver_name: None,
-            device_name: None,
-            buffer_size: None,
-        };
+        return SavedAudioPrefs::default();
     };
     std::fs::read_to_string(p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(SavedAudioPrefs {
-            driver_name: None,
-            device_name: None,
-            buffer_size: None,
-        })
+        .unwrap_or_default()
 }
 
-fn save_audio_prefs(driver: &str, device: &str, buffer_size: u32) {
+fn save_audio_prefs(prefs: &SavedAudioPrefs) {
     let Some(p) = audio_prefs_path() else { return };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let prefs = SavedAudioPrefs {
-        driver_name: Some(driver.to_string()),
-        device_name: Some(device.to_string()),
-        buffer_size: Some(buffer_size),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = std::fs::write(p, json);
     }
 }
@@ -221,7 +238,6 @@ impl ChannelSlot {
     }
 }
 
-/* === МНОГОЯДЕРНЫЙ ПУЛ ОБРАБОТКИ ИНСТРУМЕНТОВ === */
 #[derive(Clone, Copy)]
 struct ChannelJob {
     ch_ptr: *mut ChannelSlot,
@@ -231,6 +247,7 @@ struct ChannelJob {
     eff_bpm: f32,
     is_playing: bool,
     beat_phase: f64,
+    loop_range: Option<(f64, f64)>,
 }
 
 unsafe impl Send for ChannelJob {}
@@ -245,6 +262,7 @@ impl ChannelJob {
             eff_bpm: 128.0,
             is_playing: false,
             beat_phase: 0.0,
+            loop_range: None,
         }
     }
 }
@@ -288,6 +306,18 @@ impl ChannelPool {
             if let Ok(h) = std::thread::Builder::new()
                 .name(format!("aura-dsp-worker-{w_id}"))
                 .spawn(move || {
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        #[link(name = "kernel32")]
+                        unsafe extern "system" {
+                            fn GetCurrentThread() -> *mut std::ffi::c_void;
+                            fn SetThreadPriority(
+                                h_thread: *mut std::ffi::c_void,
+                                n_priority: i32,
+                            ) -> i32;
+                        }
+                        SetThreadPriority(GetCurrentThread(), 2);
+                    }
                     let mut local_epoch = 0u64;
                     loop {
                         if sh.shutdown.load(Ordering::Acquire) {
@@ -319,6 +349,7 @@ impl ChannelPool {
                                             job.is_playing,
                                             job.beat_phase,
                                             true,
+                                            job.loop_range,
                                         );
                                     }
                                 }
@@ -372,6 +403,7 @@ impl ChannelPool {
                             job.is_playing,
                             job.beat_phase,
                             true,
+                            job.loop_range,
                         );
                     }
                 }
@@ -413,6 +445,11 @@ pub struct MixerTrackSlot {
     pub buf_l: Vec<f32>,
     pub buf_r: Vec<f32>,
     pub env_peak: f32,
+    pub idle_samples: u32,
+    pub arm: bool,
+    pub monitor_mode: u8,
+    pub input_source: u8,
+    pub rec_prod: Option<rtrb::Producer<f32>>,
 }
 
 impl MixerTrackSlot {
@@ -447,6 +484,11 @@ impl MixerTrackSlot {
             buf_l: vec![0.0; SCRATCH_SIZE],
             buf_r: vec![0.0; SCRATCH_SIZE],
             env_peak: 0.0,
+            idle_samples: 0,
+            arm: false,
+            monitor_mode: 0,
+            input_source: 0,
+            rec_prod: None,
         }
     }
 }
@@ -590,8 +632,22 @@ pub fn build_starter_arrangement() -> ArrangementSnapshot {
             },
         ],
         clips: vec![
-            PlaylistClip { id: 1, pattern_id: 0, lane: 0, start_beat: 0.0, duration_beats: 16.0 },
-            PlaylistClip { id: 2, pattern_id: 1, lane: 1, start_beat: 4.0, duration_beats: 8.0 },
+            PlaylistClip {
+                id: 1,
+                pattern_id: 0,
+                lane: 0,
+                start_beat: 0.0,
+                duration_beats: 16.0,
+                offset_beats: 0.0,
+            },
+            PlaylistClip {
+                id: 2,
+                pattern_id: 1,
+                lane: 1,
+                start_beat: 4.0,
+                duration_beats: 8.0,
+                offset_beats: 0.0,
+            },
         ],
         audio_clips: vec![],
         automation_clips: vec![],
@@ -606,6 +662,9 @@ pub struct DawAudioState {
     pub master_gain: f32,
     pub smoothed_gain: f32,
     pub beat_phase: f64,
+    pub loop_enabled: bool,
+    pub loop_start: f64,
+    pub loop_end: f64,
     pub preview_audio: Option<Arc<DecodedAudio>>,
     pub preview_pos: f64,
     pub channels: Vec<ChannelSlot>,
@@ -615,6 +674,16 @@ pub struct DawAudioState {
     pub mod_wires: Option<Box<Vec<ModWireDto>>>,
     pub arrangement: Option<Box<ArrangementSnapshot>>,
     pub pool: ChannelPool,
+    pub is_recording: bool,
+    pub count_in_beats_left: f64,
+    pub metronome_enabled: bool,
+    pub count_in_bars: u8,
+    pub low_latency_monitor: bool,
+    pub rec_post_fx: bool,
+    pub metro_phase: f32,
+    pub metro_env: f32,
+    pub metro_freq: f32,
+    pub last_metro_beat: i64,
 }
 
 impl DawAudioState {
@@ -655,6 +724,9 @@ impl DawAudioState {
             master_gain: 1.0,
             smoothed_gain: 1.0,
             beat_phase: 0.0,
+            loop_enabled: false,
+            loop_start: 0.0,
+            loop_end: 4.0,
             preview_audio: None,
             preview_pos: 0.0,
             channels,
@@ -664,20 +736,43 @@ impl DawAudioState {
             mod_wires: Some(Box::new(Vec::with_capacity(64))),
             arrangement: Some(Box::new(build_starter_arrangement())),
             pool: ChannelPool::new(),
+            is_recording: false,
+            count_in_beats_left: 0.0,
+            metronome_enabled: false,
+            count_in_bars: 1,
+            low_latency_monitor: true,
+            rec_post_fx: false,
+            metro_phase: 0.0,
+            metro_env: 0.0,
+            metro_freq: 1050.0,
+            last_metro_beat: -1,
         }
     }
 }
 
 enum SupervisorMsg {
     SwitchConfig {
-        driver_name: Option<String>,
-        device_name: Option<String>,
-        buffer_size: Option<u32>,
+        req: AudioConfigRequest,
         save_prefs: bool,
         reply: mpsc::SyncSender<AudioConfigStatus>,
     },
+    UpdateLivePrefs {
+        input_monitor_mixer: Option<usize>,
+        input_channel_mode: usize,
+        input_gain: f32,
+        mirror_volume: f32,
+    },
     ListStatus {
         reply: mpsc::SyncSender<AudioConfigStatus>,
+    },
+}
+
+enum ActiveBackend {
+    Cpal(cpal::Stream),
+    AuraWasapi {
+        _capture: Option<RawCaptureStream>,
+        _mirror_render: Option<RawRenderStream>,
+        _main_render: RawRenderStream,
     },
 }
 
@@ -752,11 +847,34 @@ impl AudioEngine {
         };
 
         let prefs = load_audio_prefs();
+        TelemetryAtomics::store_f32(&engine.atomics.input_gain_bits, prefs.input_gain.unwrap_or(1.0));
+        engine
+            .atomics
+            .input_channel_mode
+            .store(prefs.input_channel_mode.min(2), Ordering::Relaxed);
+        engine.atomics.input_monitor_mixer.store(
+            prefs.input_monitor_mixer.unwrap_or(usize::MAX),
+            Ordering::Relaxed,
+        );
+        TelemetryAtomics::store_f32(
+            &engine.atomics.mirror_gain_bits,
+            prefs.mirror_volume.unwrap_or(1.0),
+        );
+
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let _ = engine.supervisor_tx.send(SupervisorMsg::SwitchConfig {
-            driver_name: prefs.driver_name,
-            device_name: prefs.device_name,
-            buffer_size: prefs.buffer_size,
+            req: AudioConfigRequest {
+                driver_name: prefs.driver_name.or_else(|| Some("Aura WASAPI (Shared)".into())),
+                device_id: prefs.device_id,
+                device_name: prefs.device_name,
+                buffer_size: prefs.buffer_size,
+                input_enabled: Some(prefs.input_enabled),
+                input_device_id: prefs.input_device_id,
+                input_loopback: Some(prefs.input_loopback),
+                input_exclusive: Some(prefs.input_exclusive),
+                mirror_enabled: Some(prefs.mirror_enabled),
+                mirror_device_id: prefs.mirror_device_id,
+            },
             save_prefs: false,
             reply: reply_tx,
         });
@@ -769,6 +887,42 @@ impl AudioEngine {
         self.atomics
             .inspected_mixer_id
             .store(mixer_id.min(MAX_MIXER_TRACKS - 1), Ordering::Relaxed);
+    }
+
+    pub fn set_audio_live_routing(
+        &self,
+        input_monitor_mixer: Option<usize>,
+        input_channel_mode: usize,
+        input_gain: f32,
+        mirror_volume: f32,
+    ) {
+        let mon = input_monitor_mixer
+            .filter(|&m| m < MAX_MIXER_TRACKS)
+            .unwrap_or(usize::MAX);
+        let ch_m = input_channel_mode.min(2);
+        let in_g = input_gain.clamp(0.0, 4.0);
+        let mir_v = mirror_volume.clamp(0.0, 1.5);
+
+        self.atomics.input_monitor_mixer.store(mon, Ordering::Relaxed);
+        self.atomics.input_channel_mode.store(ch_m, Ordering::Relaxed);
+        TelemetryAtomics::store_f32(&self.atomics.input_gain_bits, in_g);
+        TelemetryAtomics::store_f32(&self.atomics.mirror_gain_bits, mir_v);
+
+        let _ = self.supervisor_tx.send(SupervisorMsg::UpdateLivePrefs {
+            input_monitor_mixer,
+            input_channel_mode: ch_m,
+            input_gain: in_g,
+            mirror_volume: mir_v,
+        });
+    }
+
+    pub fn get_live_meters(&self) -> AudioLiveMeters {
+        AudioLiveMeters {
+            input_peak_l: TelemetryAtomics::load_f32(&self.atomics.input_peak_l_bits),
+            input_peak_r: TelemetryAtomics::load_f32(&self.atomics.input_peak_r_bits),
+            input_drift_ppm: TelemetryAtomics::load_f32(&self.atomics.input_drift_ppm_bits),
+            mirror_drift_ppm: TelemetryAtomics::load_f32(&self.atomics.mirror_drift_ppm_bits),
+        }
     }
 
     pub fn set_plugins_suspended(&self, suspended: bool) {
@@ -835,21 +989,22 @@ impl AudioEngine {
         plug_out
     }
 
+    pub fn recording_metrics(&self) -> (f64, u32, u32, f32) {
+        let beat = TelemetryAtomics::load_f64(&self.atomics.playhead_beats_bits);
+        let sr = self.atomics.sample_rate.load(Ordering::Relaxed).max(44100);
+        let buf = self.atomics.buffer_size.load(Ordering::Relaxed).max(64);
+        let ci = TelemetryAtomics::load_f32(&self.atomics.count_in_beats_bits);
+        (beat, sr, buf, ci)
+    }
+
     pub fn current_sample_rate(&self) -> u32 {
         self.atomics.sample_rate.load(Ordering::Relaxed).max(44100)
     }
 
-    pub fn configure_audio(
-        &self,
-        driver_name: Option<String>,
-        device_name: Option<String>,
-        buffer_size: Option<u32>,
-    ) -> AudioConfigStatus {
+    pub fn configure_audio(&self, req: AudioConfigRequest) -> AudioConfigStatus {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let _ = self.supervisor_tx.send(SupervisorMsg::SwitchConfig {
-            driver_name,
-            device_name,
-            buffer_size,
+            req,
             save_prefs: true,
             reply: reply_tx,
         });
@@ -982,9 +1137,39 @@ impl AudioEngine {
 }
 
 fn available_driver_names() -> Vec<String> {
-    cpal::available_hosts()
+    let mut drivers = vec![
+        "Aura WASAPI (Shared)".to_string(),
+        "Aura WASAPI (Exclusive)".to_string(),
+    ];
+    for h in cpal::available_hosts() {
+        drivers.push(h.name().to_string());
+    }
+    drivers
+}
+
+fn wasapi_render_devices_dto() -> Vec<AudioDeviceInfo> {
+    list_wasapi_endpoints(false)
         .into_iter()
-        .map(|h| h.name().to_string())
+        .map(|e| AudioDeviceInfo {
+            id: e.id,
+            name: e.name,
+            is_default: e.is_default,
+            sample_rate: e.sample_rate,
+            min_shared_frames: e.min_shared_frames,
+        })
+        .collect()
+}
+
+fn wasapi_capture_devices_dto() -> Vec<AudioDeviceInfo> {
+    list_wasapi_endpoints(true)
+        .into_iter()
+        .map(|e| AudioDeviceInfo {
+            id: e.id,
+            name: e.name,
+            is_default: e.is_default,
+            sample_rate: e.sample_rate,
+            min_shared_frames: e.min_shared_frames,
+        })
         .collect()
 }
 
@@ -992,14 +1177,45 @@ fn fallback_status(err: &str) -> AudioConfigStatus {
     AudioConfigStatus {
         available_drivers: available_driver_names(),
         asio_compiled: cfg!(feature = "asio"),
-        driver_name: "WASAPI".into(),
+        driver_name: "Aura WASAPI (Shared)".into(),
+        device_id: String::new(),
         device_name: "Unavailable".into(),
         sample_rate: 48000,
         buffer_size: 480,
+        min_hw_frames: 480,
         latency_ms: 10.0,
         available_devices: vec![],
+        available_inputs: vec![],
+        input_enabled: false,
+        input_device_id: String::new(),
+        input_device_name: String::new(),
+        input_loopback: false,
+        input_exclusive: false,
+        input_sample_rate: 48000,
+        input_buffer_size: 0,
+        input_channel_mode: 0,
+        input_monitor_mixer: None,
+        input_gain: 1.0,
+        mirror_enabled: false,
+        mirror_device_id: String::new(),
+        mirror_device_name: String::new(),
+        mirror_volume: 1.0,
+        mirror_sample_rate: 48000,
+        mirror_buffer_size: 0,
         error: Some(err.into()),
     }
+}
+
+fn enrich_status_live(st: &mut AudioConfigStatus, prefs: &SavedAudioPrefs) {
+    st.available_drivers = available_driver_names();
+    st.input_enabled = prefs.input_enabled;
+    st.input_loopback = prefs.input_loopback;
+    st.input_exclusive = prefs.input_exclusive;
+    st.input_channel_mode = prefs.input_channel_mode;
+    st.input_monitor_mixer = prefs.input_monitor_mixer;
+    st.input_gain = prefs.input_gain.unwrap_or(1.0);
+    st.mirror_enabled = prefs.mirror_enabled;
+    st.mirror_volume = prefs.mirror_volume.unwrap_or(1.0);
 }
 
 fn supervisor_loop(
@@ -1014,33 +1230,80 @@ fn supervisor_loop(
     retired_strip_slot: Arc<Mutex<Option<rtrb::Consumer<Box<ChannelStripConfig>>>>>,
     retired_wires_slot: Arc<Mutex<Option<rtrb::Consumer<Box<Vec<ModWireDto>>>>>>,
 ) {
-    let mut _active_stream: Option<cpal::Stream> = None;
+    let mut _active_backend: Option<ActiveBackend> = None;
     let mut active_ret_rx: Option<mpsc::Receiver<DawAudioState>> = None;
     let mut held_state: Option<DawAudioState> = Some(DawAudioState::new());
+    let mut cur_prefs = load_audio_prefs();
     let mut last_status = fallback_status("Initializing");
     last_status.error = None;
 
     while let Ok(msg) = rx.recv() {
         match msg {
+            SupervisorMsg::UpdateLivePrefs {
+                input_monitor_mixer,
+                input_channel_mode,
+                input_gain,
+                mirror_volume,
+            } => {
+                cur_prefs.input_monitor_mixer = input_monitor_mixer;
+                cur_prefs.input_channel_mode = input_channel_mode;
+                cur_prefs.input_gain = Some(input_gain);
+                cur_prefs.mirror_volume = Some(mirror_volume);
+                save_audio_prefs(&cur_prefs);
+                enrich_status_live(&mut last_status, &cur_prefs);
+            }
             SupervisorMsg::ListStatus { reply } => {
                 let mut status = last_status.clone();
-                status.available_drivers = available_driver_names();
+                enrich_status_live(&mut status, &cur_prefs);
                 status.sample_rate = atomics.sample_rate.load(Ordering::Relaxed);
                 status.buffer_size = atomics.buffer_size.load(Ordering::Relaxed);
                 status.latency_ms = TelemetryAtomics::load_f32(&atomics.latency_ms_bits);
                 let _ = reply.send(status);
             }
             SupervisorMsg::SwitchConfig {
-                driver_name,
-                device_name,
-                buffer_size,
+                req,
                 save_prefs,
                 reply,
             } => {
-                let had_stream = _active_stream.is_some();
-                _active_stream = None;
+                if let Some(d) = req.driver_name.clone() {
+                    cur_prefs.driver_name = Some(d);
+                }
+                if req.device_id.is_some() {
+                    cur_prefs.device_id = req.device_id.clone();
+                }
+                if req.device_name.is_some() {
+                    cur_prefs.device_name = req.device_name.clone();
+                }
+                if req.buffer_size.is_some() {
+                    cur_prefs.buffer_size = req.buffer_size;
+                }
+                if let Some(ie) = req.input_enabled {
+                    cur_prefs.input_enabled = ie;
+                }
+                if req.input_device_id.is_some() {
+                    cur_prefs.input_device_id = req.input_device_id.clone();
+                }
+                if let Some(il) = req.input_loopback {
+                    cur_prefs.input_loopback = il;
+                }
+                if let Some(ix) = req.input_exclusive {
+                    cur_prefs.input_exclusive = ix;
+                }
+                if let Some(me) = req.mirror_enabled {
+                    cur_prefs.mirror_enabled = me;
+                }
+                if req.mirror_device_id.is_some() {
+                    cur_prefs.mirror_device_id = req.mirror_device_id.clone();
+                }
 
-                // Ждём до 5 секунд возврат реального проекта из старого стрима
+                let driver_str = cur_prefs
+                    .driver_name
+                    .clone()
+                    .unwrap_or_else(|| "Aura WASAPI (Shared)".into());
+
+                let had_stream = _active_backend.is_some();
+                _active_backend = None;
+
                 let recovered_from_stream = active_ret_rx
                     .take()
                     .and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok());
@@ -1048,21 +1311,166 @@ fn supervisor_loop(
                     .or_else(|| held_state.take())
                     .unwrap_or_else(DawAudioState::new);
 
-                if had_stream
-                    && driver_name
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case("ASIO"))
-                {
+                if had_stream && driver_str.eq_ignore_ascii_case("ASIO") {
                     std::thread::sleep(Duration::from_millis(80));
                 }
 
-                let selected_host_id = driver_name
-                    .as_deref()
-                    .and_then(|name| {
-                        cpal::available_hosts()
-                            .into_iter()
-                            .find(|id| id.name().eq_ignore_ascii_case(name))
-                    })
+                if driver_str.starts_with("Aura WASAPI") {
+                    let exclusive = driver_str.contains("Exclusive");
+                    let renders = wasapi_render_devices_dto();
+                    let captures = wasapi_capture_devices_dto();
+
+                    let main_ep = cur_prefs
+                        .device_id
+                        .as_deref()
+                        .and_then(|id| renders.iter().find(|d| d.id == id))
+                        .or_else(|| {
+                            cur_prefs
+                                .device_name
+                                .as_deref()
+                                .and_then(|n| renders.iter().find(|d| d.name == n))
+                        })
+                        .or_else(|| renders.iter().find(|d| d.is_default))
+                        .or_else(|| renders.first())
+                        .cloned();
+
+                    let Some(main_ep) = main_ep else {
+                        held_state = Some(current_state);
+                        last_status = fallback_status("No WASAPI output device found");
+                        last_status.available_devices = renders;
+                        last_status.available_inputs = captures;
+                        enrich_status_live(&mut last_status, &cur_prefs);
+                        let _ = reply.send(last_status.clone());
+                        continue;
+                    };
+
+                    let in_list = if cur_prefs.input_loopback { &renders } else { &captures };
+                    let in_ep = cur_prefs
+                        .input_device_id
+                        .as_deref()
+                        .and_then(|id| in_list.iter().find(|d| d.id == id))
+                        .or_else(|| in_list.iter().find(|d| d.is_default))
+                        .or_else(|| in_list.first())
+                        .cloned();
+
+                    let mir_ep = cur_prefs
+                        .mirror_device_id
+                        .as_deref()
+                        .and_then(|id| renders.iter().find(|d| d.id == id))
+                        .or_else(|| renders.iter().find(|d| d.id != main_ep.id))
+                        .or_else(|| renders.first())
+                        .cloned();
+
+                    match start_aura_wasapi_backend(
+                        &main_ep,
+                        exclusive,
+                        cur_prefs.buffer_size.unwrap_or(0),
+                        cur_prefs.input_enabled,
+                        in_ep.as_ref(),
+                        cur_prefs.input_loopback,
+                        cur_prefs.input_exclusive,
+                        cur_prefs.mirror_enabled,
+                        mir_ep.as_ref(),
+                        Arc::clone(&atomics),
+                        current_state,
+                    ) {
+                        Ok(res) => {
+                            if let Ok(mut g) = cmd_prod_slot.lock() {
+                                *g = Some(res.cmd_prod);
+                            }
+                            if let Ok(mut g) = scope_cons_slot.lock() {
+                                *g = Some(res.scope_cons);
+                            }
+                            if let Ok(mut g) = fft_cons_slot.lock() {
+                                *g = Some(res.fft_cons);
+                            }
+                            if let Ok(mut g) = retired_dev_slot.lock() {
+                                *g = Some(res.ret_dev);
+                            }
+                            if let Ok(mut g) = retired_arr_slot.lock() {
+                                *g = Some(res.ret_arr);
+                            }
+                            if let Ok(mut g) = retired_aud_slot.lock() {
+                                *g = Some(res.ret_aud);
+                            }
+                            if let Ok(mut g) = retired_strip_slot.lock() {
+                                *g = Some(res.ret_strip);
+                            }
+                            if let Ok(mut g) = retired_wires_slot.lock() {
+                                *g = Some(res.ret_wires);
+                            }
+
+                            _active_backend = Some(res.backend);
+                            active_ret_rx = Some(res.ret_rx);
+
+                            cur_prefs.device_id = Some(main_ep.id.clone());
+                            cur_prefs.device_name = Some(main_ep.name.clone());
+                            if let Some(ref ie) = in_ep {
+                                cur_prefs.input_device_id = Some(ie.id.clone());
+                            }
+                            if let Some(ref me) = mir_ep {
+                                cur_prefs.mirror_device_id = Some(me.id.clone());
+                            }
+                            if save_prefs {
+                                save_audio_prefs(&cur_prefs);
+                            }
+
+                            let latency_ms = (res.buffer_size as f32 / res.sample_rate as f32) * 1000.0;
+                            atomics.sample_rate.store(res.sample_rate, Ordering::Relaxed);
+                            atomics.buffer_size.store(res.buffer_size, Ordering::Relaxed);
+                            TelemetryAtomics::store_f32(&atomics.latency_ms_bits, latency_ms);
+
+                            last_status = AudioConfigStatus {
+                                available_drivers: available_driver_names(),
+                                asio_compiled: cfg!(feature = "asio"),
+                                driver_name: driver_str,
+                                device_id: main_ep.id,
+                                device_name: main_ep.name,
+                                sample_rate: res.sample_rate,
+                                buffer_size: res.buffer_size,
+                                min_hw_frames: res.min_hw_frames,
+                                latency_ms,
+                                available_devices: renders,
+                                available_inputs: captures,
+                                input_enabled: cur_prefs.input_enabled,
+                                input_device_id: in_ep.as_ref().map(|e| e.id.clone()).unwrap_or_default(),
+                                input_device_name: in_ep.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+                                input_loopback: cur_prefs.input_loopback,
+                                input_exclusive: cur_prefs.input_exclusive,
+                                input_sample_rate: res.in_sr,
+                                input_buffer_size: res.in_buf,
+                                input_channel_mode: cur_prefs.input_channel_mode,
+                                input_monitor_mixer: cur_prefs.input_monitor_mixer,
+                                input_gain: cur_prefs.input_gain.unwrap_or(1.0),
+                                mirror_enabled: cur_prefs.mirror_enabled,
+                                mirror_device_id: mir_ep.as_ref().map(|e| e.id.clone()).unwrap_or_default(),
+                                mirror_device_name: mir_ep.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
+                                mirror_volume: cur_prefs.mirror_volume.unwrap_or(1.0),
+                                mirror_sample_rate: res.mir_sr,
+                                mirror_buffer_size: res.mir_buf,
+                                error: res.soft_warn,
+                            };
+                        }
+                        Err((err, recovered)) => {
+                            held_state = Some(recovered);
+                            last_status = fallback_status(&err);
+                            last_status.driver_name = driver_str;
+                            last_status.device_id = main_ep.id;
+                            last_status.device_name = main_ep.name;
+                            last_status.available_devices = renders;
+                            last_status.available_inputs = captures;
+                            enrich_status_live(&mut last_status, &cur_prefs);
+                        }
+                    }
+
+                    let _ = reply.send(last_status.clone());
+                    continue;
+                }
+
+                // === CPAL (ASIO или Legacy WASAPI) ===
+                let selected_host_id = cpal::available_hosts()
+                    .into_iter()
+                    .find(|id| id.name().eq_ignore_ascii_case(&driver_str))
                     .unwrap_or_else(|| cpal::default_host().id());
 
                 let host = match cpal::host_from_id(selected_host_id) {
@@ -1076,8 +1484,9 @@ fn supervisor_loop(
                 };
 
                 let actual_driver = host.id().name().to_string();
-                let available_devices = list_devices(&host);
-                let target_device = match &device_name {
+                let available_devices = list_cpal_devices(&host);
+                let captures = wasapi_capture_devices_dto();
+                let target_device = match &cur_prefs.device_name {
                     Some(name) => {
                         find_device_by_name(&host, name).or_else(|| host.default_output_device())
                     }
@@ -1086,27 +1495,21 @@ fn supervisor_loop(
 
                 let Some(device) = target_device else {
                     held_state = Some(current_state);
-                    last_status = AudioConfigStatus {
-                        available_drivers: available_driver_names(),
-                        asio_compiled: cfg!(feature = "asio"),
-                        driver_name: actual_driver,
-                        device_name: "No output device".into(),
-                        sample_rate: 48000,
-                        buffer_size: 480,
-                        latency_ms: 0.0,
-                        available_devices,
-                        error: Some("No output audio device found".into()),
-                    };
+                    last_status = fallback_status("No output audio device found");
+                    last_status.driver_name = actual_driver;
+                    last_status.available_devices = available_devices;
+                    last_status.available_inputs = captures;
+                    enrich_status_live(&mut last_status, &cur_prefs);
                     let _ = reply.send(last_status.clone());
                     continue;
                 };
 
                 let dev_name = device.name().unwrap_or_else(|_| "Unknown Device".into());
 
-                match start_stream_on_device(
+                match start_cpal_stream_on_device(
                     &device,
                     actual_driver.eq_ignore_ascii_case("ASIO"),
-                    buffer_size,
+                    cur_prefs.buffer_size,
                     Arc::clone(&atomics),
                     current_state,
                 ) {
@@ -1148,11 +1551,12 @@ fn supervisor_loop(
                         if let Ok(mut g) = retired_wires_slot.lock() {
                             *g = Some(ret_wires);
                         }
-                        _active_stream = Some(stream);
+                        _active_backend = Some(ActiveBackend::Cpal(stream));
                         active_ret_rx = Some(ret_rx);
 
+                        cur_prefs.device_name = Some(dev_name.clone());
                         if save_prefs {
-                            save_audio_prefs(&actual_driver, &dev_name, buf_size);
+                            save_audio_prefs(&cur_prefs);
                         }
 
                         let latency_ms = (buf_size as f32 / sr as f32) * 1000.0;
@@ -1164,27 +1568,41 @@ fn supervisor_loop(
                             available_drivers: available_driver_names(),
                             asio_compiled: cfg!(feature = "asio"),
                             driver_name: actual_driver,
+                            device_id: dev_name.clone(),
                             device_name: dev_name,
                             sample_rate: sr,
                             buffer_size: buf_size,
+                            min_hw_frames: buf_size,
                             latency_ms,
                             available_devices,
+                            available_inputs: captures,
+                            input_enabled: false,
+                            input_device_id: String::new(),
+                            input_device_name: String::new(),
+                            input_loopback: cur_prefs.input_loopback,
+                            input_exclusive: cur_prefs.input_exclusive,
+                            input_sample_rate: 48000,
+                            input_buffer_size: 0,
+                            input_channel_mode: cur_prefs.input_channel_mode,
+                            input_monitor_mixer: cur_prefs.input_monitor_mixer,
+                            input_gain: cur_prefs.input_gain.unwrap_or(1.0),
+                            mirror_enabled: false,
+                            mirror_device_id: String::new(),
+                            mirror_device_name: String::new(),
+                            mirror_volume: cur_prefs.mirror_volume.unwrap_or(1.0),
+                            mirror_sample_rate: 48000,
+                            mirror_buffer_size: 0,
                             error: None,
                         };
                     }
                     Err((err, recovered_state)) => {
                         held_state = Some(recovered_state);
-                        last_status = AudioConfigStatus {
-                            available_drivers: available_driver_names(),
-                            asio_compiled: cfg!(feature = "asio"),
-                            driver_name: actual_driver,
-                            device_name: dev_name,
-                            sample_rate: 48000,
-                            buffer_size: 480,
-                            latency_ms: 0.0,
-                            available_devices,
-                            error: Some(err),
-                        };
+                        last_status = fallback_status(&err);
+                        last_status.driver_name = actual_driver;
+                        last_status.device_name = dev_name;
+                        last_status.available_devices = available_devices;
+                        last_status.available_inputs = captures;
+                        enrich_status_live(&mut last_status, &cur_prefs);
                     }
                 }
 
@@ -1194,14 +1612,286 @@ fn supervisor_loop(
     }
 }
 
-fn list_devices(host: &cpal::Host) -> Vec<AudioDeviceInfo> {
+struct AuraStartedResult {
+    backend: ActiveBackend,
+    ret_rx: mpsc::Receiver<DawAudioState>,
+    cmd_prod: rtrb::Producer<AudioCommand>,
+    scope_cons: rtrb::Consumer<f32>,
+    fft_cons: rtrb::Consumer<f32>,
+    ret_dev: rtrb::Consumer<TrackDevice>,
+    ret_arr: rtrb::Consumer<Box<ArrangementSnapshot>>,
+    ret_aud: rtrb::Consumer<Arc<DecodedAudio>>,
+    ret_strip: rtrb::Consumer<Box<ChannelStripConfig>>,
+    ret_wires: rtrb::Consumer<Box<Vec<ModWireDto>>>,
+    sample_rate: u32,
+    buffer_size: u32,
+    min_hw_frames: u32,
+    in_sr: u32,
+    in_buf: u32,
+    mir_sr: u32,
+    mir_buf: u32,
+    soft_warn: Option<String>,
+}
+
+fn start_aura_wasapi_backend(
+    main_ep: &AudioDeviceInfo,
+    exclusive_main: bool,
+    requested_frames: u32,
+    input_enabled: bool,
+    in_ep: Option<&AudioDeviceInfo>,
+    input_loopback: bool,
+    input_exclusive: bool,
+    mirror_enabled: bool,
+    mir_ep: Option<&AudioDeviceInfo>,
+    atomics: Arc<TelemetryAtomics>,
+    state: DawAudioState,
+) -> Result<AuraStartedResult, (String, DawAudioState)> {
+    let (ret_tx, ret_rx) = mpsc::sync_channel::<DawAudioState>(1);
+    let (cmd_prod, mut cmd_cons) = RingBuffer::<AudioCommand>::new(4096);
+    let (mut scope_prod, scope_cons) = RingBuffer::<f32>::new(4096);
+    let (mut fft_prod, fft_cons) = RingBuffer::<f32>::new(4096);
+    let (mut ret_dev_prod, ret_dev) = RingBuffer::<TrackDevice>::new(256);
+    let (mut ret_arr_prod, ret_arr) = RingBuffer::<Box<ArrangementSnapshot>>::new(128);
+    let (mut ret_aud_prod, ret_aud) = RingBuffer::<Arc<DecodedAudio>>::new(128);
+    let (mut ret_strip_prod, ret_strip) = RingBuffer::<Box<ChannelStripConfig>>::new(256);
+    let (mut ret_wires_prod, ret_wires) = RingBuffer::<Box<Vec<ModWireDto>>>::new(128);
+
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Вход (Capture)
+    let mut capture_stream: Option<RawCaptureStream> = None;
+    let mut in_puller: Option<DriftPuller> = None;
+    let mut in_shared_opt = None;
+    let mut in_sr = 48000u32;
+    let mut in_buf = 0u32;
+
+    if input_enabled {
+        if let Some(iep) = in_ep {
+            let (mut in_prod, puller, in_shared) =
+                DriftPuller::new(16384, iep.sample_rate.max(44100), 512);
+            let in_sr_ref = Arc::clone(&in_shared.src_sr);
+            match RawCaptureStream::start(
+                &iep.id,
+                input_exclusive,
+                input_loopback,
+                requested_frames,
+                0,
+                move |l, r, sr| {
+                    in_sr_ref.store(sr, Ordering::Relaxed);
+                    for i in 0..l.len() {
+                        if in_prod.slots() >= 2 {
+                            let _ = in_prod.push(l[i]);
+                            let _ = in_prod.push(r[i]);
+                        } else {
+                            break;
+                        }
+                    }
+                },
+            ) {
+                Ok(cap) => {
+                    in_sr = cap.sample_rate;
+                    in_buf = cap.buffer_frames;
+                    in_shared.src_sr.store(in_sr, Ordering::Relaxed);
+                    capture_stream = Some(cap);
+                    in_puller = Some(puller);
+                    in_shared_opt = Some(in_shared);
+                }
+                Err(e) => {
+                    warnings.push(format!("Input ({}) не запущен: {e}", iep.name));
+                }
+            }
+        }
+    }
+
+    // 2. Буфер для 2-го параллельного выхода (Mirror Output)
+    let mut mirror_prod_opt = None;
+    let mut mirror_puller_opt = None;
+    let mut mirror_shared_opt = None;
+    if mirror_enabled && mir_ep.is_some() {
+        let (mprod, mpuller, mshared) = DriftPuller::new(16384, 48000, 512);
+        mirror_prod_opt = Some(mprod);
+        mirror_puller_opt = Some(mpuller);
+        mirror_shared_opt = Some(mshared);
+    }
+
+    // 3. Главный выход (Output 1 — Master Clock)
+    let shared_guard = Arc::new(Mutex::new(Some(StateDropGuard {
+        state: Some(state),
+        return_tx: ret_tx,
+    })));
+    let cb_guard = Arc::clone(&shared_guard);
+    let atomics_main = Arc::clone(&atomics);
+    let in_shared_for_main = in_shared_opt.clone();
+
+    let mut env_peak_l = 0.0_f32;
+    let mut env_peak_r = 0.0_f32;
+    let mut smoothed_cpu = 0.0_f32;
+    let mut in_buf_l = vec![0.0_f32; SCRATCH_SIZE];
+    let mut in_buf_r = vec![0.0_f32; SCRATCH_SIZE];
+
+    let main_res = RawRenderStream::start(
+        &main_ep.id,
+        exclusive_main,
+        requested_frames,
+        0,
+        move |out_l, out_r, sr_u32| {
+            let frames = out_l.len().min(SCRATCH_SIZE);
+            if frames == 0 {
+                return;
+            }
+            let (in_slice_l, in_slice_r) = if let Some(ref mut puller) = in_puller {
+                puller.pull_stereo(&mut in_buf_l[..frames], &mut in_buf_r[..frames], sr_u32, 1.0);
+                if let Some(ref sh) = in_shared_for_main {
+                    atomics_main
+                        .input_drift_ppm_bits
+                        .store(sh.drift_ppm_bits.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                (&in_buf_l[..frames], &in_buf_r[..frames])
+            } else {
+                atomics_main.input_peak_l_bits.store(0, Ordering::Relaxed);
+                atomics_main.input_peak_r_bits.store(0, Ordering::Relaxed);
+                atomics_main.input_drift_ppm_bits.store(0, Ordering::Relaxed);
+                (&in_buf_l[..0], &in_buf_r[..0])
+            };
+
+            run_audio_callback(
+                &cb_guard,
+                &atomics_main,
+                &mut cmd_cons,
+                &mut scope_prod,
+                &mut fft_prod,
+                &mut ret_dev_prod,
+                &mut ret_arr_prod,
+                &mut ret_aud_prod,
+                &mut ret_strip_prod,
+                &mut ret_wires_prod,
+                in_slice_l,
+                in_slice_r,
+                &mut out_l[..frames],
+                &mut out_r[..frames],
+                sr_u32 as f32,
+                &mut env_peak_l,
+                &mut env_peak_r,
+                &mut smoothed_cpu,
+            );
+
+            if let Some(ref mut mprod) = mirror_prod_opt {
+                for i in 0..frames {
+                    if mprod.slots() >= 2 {
+                        let _ = mprod.push(out_l[i]);
+                        let _ = mprod.push(out_r[i]);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        },
+    );
+
+    let main_render = match main_res {
+        Ok(r) => r,
+        Err(e) => {
+            drop(capture_stream);
+            let recovered = shared_guard
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|rg| rg.state.take()))
+                .unwrap_or_else(DawAudioState::new);
+            return Err((e, recovered));
+        }
+    };
+
+    let main_sr = main_render.sample_rate;
+    let main_buf = main_render.buffer_frames;
+    let min_hw = main_render.min_hw_frames;
+
+    if let Some(ref sh) = in_shared_opt {
+        let tgt = (in_buf + main_buf).max(256);
+        sh.target_fill.store(tgt, Ordering::Relaxed);
+    }
+
+    // 4. Запускаем 2-й параллельный выход (если включён)
+    let mut mirror_render: Option<RawRenderStream> = None;
+    let mut mir_sr = 48000u32;
+    let mut mir_buf = 0u32;
+    if mirror_enabled {
+        if let (Some(mep), Some(mut mpuller), Some(mshared)) =
+            (mir_ep, mirror_puller_opt, mirror_shared_opt)
+        {
+            mshared.src_sr.store(main_sr, Ordering::Relaxed);
+            mshared.target_fill.store((main_buf * 2).max(256), Ordering::Relaxed);
+            let atomics_mir = Arc::clone(&atomics);
+            let mshared_ref = mshared.clone();
+            match RawRenderStream::start(&mep.id, false, main_buf, 0, move |out_l, out_r, sr| {
+                let g = TelemetryAtomics::load_f32(&atomics_mir.mirror_gain_bits);
+                mpuller.pull_stereo(out_l, out_r, sr, g);
+                atomics_mir
+                    .mirror_drift_ppm_bits
+                    .store(mshared_ref.drift_ppm_bits.load(Ordering::Relaxed), Ordering::Relaxed);
+            }) {
+                Ok(mr) => {
+                    mir_sr = mr.sample_rate;
+                    mir_buf = mr.buffer_frames;
+                    mshared
+                        .target_fill
+                        .store((main_buf + mir_buf).max(256), Ordering::Relaxed);
+                    mirror_render = Some(mr);
+                }
+                Err(e) => {
+                    warnings.push(format!("Выход 2 ({}) не запущен: {e}", mep.name));
+                }
+            }
+        }
+    } else {
+        atomics.mirror_drift_ppm_bits.store(0, Ordering::Relaxed);
+    }
+
+    let soft_warn = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" | "))
+    };
+
+    Ok(AuraStartedResult {
+        backend: ActiveBackend::AuraWasapi {
+            _capture: capture_stream,
+            _mirror_render: mirror_render,
+            _main_render: main_render,
+        },
+        ret_rx,
+        cmd_prod,
+        scope_cons,
+        fft_cons,
+        ret_dev,
+        ret_arr,
+        ret_aud,
+        ret_strip,
+        ret_wires,
+        sample_rate: main_sr,
+        buffer_size: main_buf,
+        min_hw_frames: min_hw,
+        in_sr,
+        in_buf,
+        mir_sr,
+        mir_buf,
+        soft_warn,
+    })
+}
+
+fn list_cpal_devices(host: &cpal::Host) -> Vec<AudioDeviceInfo> {
     let default_name = host.default_output_device().and_then(|d| d.name().ok());
     let mut result = Vec::new();
     if let Ok(devices) = host.output_devices() {
         for dev in devices {
             if let Ok(name) = dev.name() {
                 let is_default = default_name.as_deref() == Some(name.as_str());
-                result.push(AudioDeviceInfo { name, is_default });
+                result.push(AudioDeviceInfo {
+                    id: name.clone(),
+                    name,
+                    is_default,
+                    sample_rate: 48000,
+                    min_shared_frames: 480,
+                });
             }
         }
     }
@@ -1214,7 +1904,7 @@ fn find_device_by_name(host: &cpal::Host, target: &str) -> Option<cpal::Device> 
         .find(|d| d.name().ok().as_deref() == Some(target))
 }
 
-fn start_stream_on_device(
+fn start_cpal_stream_on_device(
     device: &cpal::Device,
     is_asio: bool,
     requested_buffer_size: Option<u32>,
@@ -1283,7 +1973,7 @@ fn start_stream_on_device(
         }
     }
 
-    match build_and_play(
+    match build_cpal_and_play(
         device,
         &stream_config,
         sample_format,
@@ -1317,7 +2007,7 @@ fn start_stream_on_device(
         )),
         Err((first_err, recovered)) if safe_req.is_some() => {
             stream_config.buffer_size = cpal::BufferSize::Default;
-            match build_and_play(device, &stream_config, sample_format, atomics, recovered) {
+            match build_cpal_and_play(device, &stream_config, sample_format, atomics, recovered) {
                 Ok((
                     stream,
                     ret_rx,
@@ -1350,7 +2040,7 @@ fn start_stream_on_device(
     }
 }
 
-fn build_and_play(
+fn build_cpal_and_play(
     device: &cpal::Device,
     stream_config: &cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
@@ -1383,64 +2073,20 @@ fn build_and_play(
 
     let stream_res = match sample_format {
         cpal::SampleFormat::F32 => build_typed_stream::<f32>(
-            device,
-            stream_config,
-            cmd_cons,
-            scope_prod,
-            fft_prod,
-            ret_dev_prod,
-            ret_arr_prod,
-            ret_aud_prod,
-            ret_strip_prod,
-            ret_wires_prod,
-            atomics,
-            state,
-            ret_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, ret_tx,
         ),
         cpal::SampleFormat::I16 => build_typed_stream::<i16>(
-            device,
-            stream_config,
-            cmd_cons,
-            scope_prod,
-            fft_prod,
-            ret_dev_prod,
-            ret_arr_prod,
-            ret_aud_prod,
-            ret_strip_prod,
-            ret_wires_prod,
-            atomics,
-            state,
-            ret_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, ret_tx,
         ),
         cpal::SampleFormat::U16 => build_typed_stream::<u16>(
-            device,
-            stream_config,
-            cmd_cons,
-            scope_prod,
-            fft_prod,
-            ret_dev_prod,
-            ret_arr_prod,
-            ret_aud_prod,
-            ret_strip_prod,
-            ret_wires_prod,
-            atomics,
-            state,
-            ret_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, ret_tx,
         ),
         cpal::SampleFormat::I32 => build_typed_stream::<i32>(
-            device,
-            stream_config,
-            cmd_cons,
-            scope_prod,
-            fft_prod,
-            ret_dev_prod,
-            ret_arr_prod,
-            ret_aud_prod,
-            ret_strip_prod,
-            ret_wires_prod,
-            atomics,
-            state,
-            ret_tx,
+            device, stream_config, cmd_cons, scope_prod, fft_prod, ret_dev_prod, ret_arr_prod,
+            ret_aud_prod, ret_strip_prod, ret_wires_prod, atomics, state, ret_tx,
         ),
         other => return Err((format!("Unsupported sample format: {other:?}"), state)),
     };
@@ -1455,16 +2101,8 @@ fn build_and_play(
     }
 
     Ok((
-        stream,
-        ret_rx,
-        cmd_prod,
-        scope_cons,
-        fft_cons,
-        ret_dev_cons,
-        ret_arr_cons,
-        ret_aud_cons,
-        ret_strip_cons,
-        ret_wires_cons,
+        stream, ret_rx, cmd_prod, scope_cons, fft_cons, ret_dev_cons, ret_arr_cons, ret_aud_cons,
+        ret_strip_cons, ret_wires_cons,
     ))
 }
 
@@ -1496,6 +2134,7 @@ fn schedule_notes_segment(
     notes: &[PianoNote],
     seg_a: f64,
     seg_b: f64,
+    max_local_end: f64,
     seg_offset: usize,
     chunk_u32: u32,
     max_sample: usize,
@@ -1505,12 +2144,14 @@ fn schedule_notes_segment(
         if n.start_beat >= seg_a && n.start_beat < seg_b {
             let raw_off = seg_offset + ((n.start_beat - seg_a) / beats_per_sample).floor() as usize;
             let sample_off = raw_off.min(max_sample.saturating_sub(1)) as u32;
+            let max_dur = (max_local_end - n.start_beat).max(0.005);
+            let eff_dur = n.duration.min(max_dur);
             ch.trigger_timed_note(
                 sample_off,
                 chunk_u32,
                 n.key,
                 n.velocity.clamp(0.05, 1.0),
-                n.duration,
+                eff_dur,
                 beats_per_sample,
             );
         }
@@ -1523,6 +2164,7 @@ fn schedule_pattern_on_channel(
     ch_idx: usize,
     b0: f64,
     b1: f64,
+    clip_end_local: f64,
     seg_offset: usize,
     chunk_u32: u32,
     max_sample: usize,
@@ -1537,34 +2179,42 @@ fn schedule_pattern_on_channel(
     let pat_len = pat.compute_length_beats();
     let local_a = b0.rem_euclid(pat_len);
     let local_b = local_a + (b1 - b0);
+    let rem_clip = (clip_end_local - b0).max(0.0);
 
     if local_b <= pat_len {
         schedule_notes_segment(
-            ch, notes, local_a, local_b, seg_offset, chunk_u32, max_sample, beats_per_sample,
+            ch, notes, local_a, local_b, local_a + rem_clip, seg_offset, chunk_u32, max_sample,
+            beats_per_sample,
         );
     } else {
         let wrap_off =
             (seg_offset + (((pat_len - local_a) / beats_per_sample).ceil() as usize)).min(max_sample);
+        let first_part = pat_len - local_a;
         schedule_notes_segment(
             ch,
             notes,
             local_a,
             pat_len,
+            local_a + rem_clip,
             seg_offset,
             chunk_u32,
             wrap_off.max(seg_offset + 1),
             beats_per_sample,
         );
-        schedule_notes_segment(
-            ch,
-            notes,
-            0.0,
-            local_b - pat_len,
-            wrap_off,
-            chunk_u32,
-            max_sample,
-            beats_per_sample,
-        );
+        let rem_after_wrap = (rem_clip - first_part).max(0.0);
+        if rem_after_wrap > 0.0 {
+            schedule_notes_segment(
+                ch,
+                notes,
+                0.0,
+                local_b - pat_len,
+                rem_after_wrap,
+                wrap_off,
+                chunk_u32,
+                max_sample,
+                beats_per_sample,
+            );
+        }
     }
 }
 
@@ -1633,1780 +2283,73 @@ where
     let mut env_peak_l = 0.0_f32;
     let mut env_peak_r = 0.0_f32;
     let mut smoothed_cpu = 0.0_f32;
+    let mut prio_set = false;
+    let mut tmp_out_l = vec![0.0_f32; SCRATCH_SIZE];
+    let mut tmp_out_r = vec![0.0_f32; SCRATCH_SIZE];
 
     let stream = device
         .build_output_stream(
             stream_config,
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
-                struct CbGuard<'a>(&'a AtomicBool);
-                impl Drop for CbGuard<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                atomics.in_audio_callback.store(true, Ordering::Release);
-                let _cb_flag = CbGuard(&atomics.in_audio_callback);
-                let plugins_suspended = atomics.plugins_suspended.load(Ordering::Acquire);
-
-                let cb_start = Instant::now();
-                let Ok(mut guard_lock) = cb_guard.try_lock() else { return; };
-                let Some(guard) = guard_lock.as_mut() else { return; };
-                let Some(st) = guard.state.as_mut() else { return; };
-
-                for ch in &mut st.channels {
-                    ch.note_event_count = 0;
-                }
-
-                while let Ok(cmd) = cmd_cons.pop() {
-                    match cmd {
-                        AudioCommand::ResetEngine => {
-                            st.is_playing = false;
-                            st.beat_phase = 0.0;
-                            if let Some(old) = st.preview_audio.take() {
-                                let _ = ret_aud_prod.push(old);
-                            }
-                            for ch in &mut st.channels {
-                                ch.active = false;
-                                ch.source = BuiltinSource::None;
-                                ch.mute = false;
-                                ch.solo = false;
-                                ch.volume = 0.85;
-                                ch.pan = 0.0;
-                                ch.idle_samples = 0;
-                                ch.dsp.all_notes_off();
-                                ch.release_all_roll_notes(0);
-                                if let Some(old_s) = ch.sample.take() {
-                                    let _ = ret_aud_prod.push(old_s);
-                                }
-                                if let Some(mut old_inst) = ch.instrument.take() {
-                                    old_inst.ensure_stopped();
-                                    let _ = ret_dev_prod.push(TrackDevice::Plugin(old_inst));
-                                }
-                            }
-                            st.active_mixer_count = INITIAL_MIXER_COUNT;
-                            for (id, mt) in st.mixer_tracks.iter_mut().enumerate() {
-                                let mut def_cfg = ChannelStripConfig::default();
-                                if id == 1 {
-                                    def_cfg.sidechain.source_mixer = 2;
-                                }
-                                mt.is_send = id == 17 || id == 18;
-                                mt.volume = 1.0;
-                                mt.pan = 0.0;
-                                mt.mute = false;
-                                mt.solo = false;
-                                mt.uses_peak_follower = false;
-                                mt.strip_params = RtStripParams::from(&def_cfg);
-                                mt.strip_dsp = ChannelStripDsp::new(&def_cfg);
-                                mt.routes.clear();
-                                if id > 0 {
-                                    mt.routes.push(MixerRouteDto {
-                                        target_id: 0,
-                                        amount: 1.0,
-                                        enabled: true,
-                                    });
-                                }
-                                for mut dev in mt.fx_chain.drain(..) {
-                                    dev.ensure_stopped();
-                                    let _ = ret_dev_prod.push(dev);
-                                }
-                            }
-                            if let Some(old_w) = st.mod_wires.take() {
-                                let _ = ret_wires_prod.push(old_w);
-                            }
-                            recompute_mixer_order(
-                                &st.mixer_tracks,
-                                st.active_mixer_count,
-                                &mut st.mixer_order,
-                            );
+                if !prio_set {
+                    prio_set = true;
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        #[link(name = "kernel32")]
+                        unsafe extern "system" {
+                            fn GetCurrentThread() -> *mut std::ffi::c_void;
+                            fn SetThreadPriority(
+                                h_thread: *mut std::ffi::c_void,
+                                n_priority: i32,
+                            ) -> i32;
                         }
-                        AudioCommand::SetPlaying(p) => {
-                            if st.is_playing && !p {
-                                for ch in &mut st.channels {
-                                    ch.dsp.all_notes_off();
-                                    ch.release_all_roll_notes(0);
-                                }
-                            }
-                            st.is_playing = p;
-                        }
-                        AudioCommand::SetSongMode(sm) => {
-                            for ch in &mut st.channels {
-                                ch.dsp.all_notes_off();
-                                ch.release_all_roll_notes(0);
-                            }
-                            st.song_mode = sm;
-                            st.beat_phase = 0.0;
-                        }
-                        AudioCommand::SetActivePattern(pid) => st.active_pattern_id = pid,
-                        AudioCommand::SetBpm(b) => st.bpm = b.clamp(20.0, 300.0),
-                        AudioCommand::SetMasterGain(g) => st.master_gain = g.clamp(0.0, 1.5),
-                        AudioCommand::ResetPlayhead => {
-                            for ch in &mut st.channels {
-                                ch.dsp.all_notes_off();
-                                ch.release_all_roll_notes(0);
-                            }
-                            st.beat_phase = 0.0;
-                        }
-                        AudioCommand::SeekBeats(beat) => {
-                            for ch in &mut st.channels {
-                                ch.dsp.all_notes_off();
-                                ch.release_all_roll_notes(0);
-                            }
-                            st.beat_phase = beat.max(0.0);
-                        }
-                        AudioCommand::PlayPreview(aud) => {
-                            if let Some(old) = st.preview_audio.replace(aud) {
-                                let _ = ret_aud_prod.push(old);
-                            }
-                            st.preview_pos = 0.0;
-                        }
-                        AudioCommand::StopPreview => {
-                            if let Some(old) = st.preview_audio.take() {
-                                let _ = ret_aud_prod.push(old);
-                            }
-                            st.preview_pos = 0.0;
-                        }
-                        AudioCommand::AddChannel {
-                            channel_id,
-                            source,
-                            mixer_track,
-                        } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                ch.active = true;
-                                ch.source = source;
-                                ch.mixer_track = mixer_track.min(MAX_MIXER_TRACKS - 1);
-                                ch.mute = false;
-                                ch.solo = false;
-                                ch.volume = 0.85;
-                                ch.pan = 0.0;
-                                ch.idle_samples = 0;
-                            }
-                        }
-                        AudioCommand::RemoveChannel { channel_id } => {
-                            if channel_id < st.channels.len() {
-                                let mut ch = st.channels.remove(channel_id);
-                                ch.dsp.all_notes_off();
-                                ch.release_all_roll_notes(0);
-                                if let Some(old_s) = ch.sample.take() {
-                                    let _ = ret_aud_prod.push(old_s);
-                                }
-                                if let Some(mut old_inst) = ch.instrument.take() {
-                                    old_inst.ensure_stopped();
-                                    let _ = ret_dev_prod.push(TrackDevice::Plugin(old_inst));
-                                }
-                                st.channels.push(ChannelSlot::new(MAX_CHANNELS - 1));
-
-                                for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
-                                    if mt.strip_params.midi_trigger_channel == channel_id {
-                                        mt.strip_params.midi_trigger_channel = 0;
-                                    } else if mt.strip_params.midi_trigger_channel > channel_id {
-                                        mt.strip_params.midi_trigger_channel -= 1;
-                                    }
-                                }
-                            }
-                        }
-                        AudioCommand::SetChannelMix {
-                            channel_id,
-                            volume,
-                            pan,
-                            mute,
-                            solo,
-                            mixer_track,
-                        } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                ch.volume = volume.clamp(0.0, 1.5);
-                                ch.pan = pan.clamp(-1.0, 1.0);
-                                ch.mute = mute;
-                                ch.solo = solo;
-                                ch.mixer_track = mixer_track.min(MAX_MIXER_TRACKS - 1);
-                            }
-                        }
-                        AudioCommand::SetChannelSource { channel_id, source } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                ch.source = source;
-                                ch.idle_samples = 0;
-                            }
-                        }
-                        AudioCommand::SetChannelSample { channel_id, sample } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                if let Some(old) = ch.sample.take() {
-                                    let _ = ret_aud_prod.push(old);
-                                }
-                                ch.sample = sample;
-                                ch.idle_samples = 0;
-                                if ch.sample.is_some() {
-                                    ch.source = BuiltinSource::Sampler;
-                                }
-                            } else if let Some(s) = sample {
-                                let _ = ret_aud_prod.push(s);
-                            }
-                        }
-                        AudioCommand::SetChannelInstrument {
-                            channel_id,
-                            instrument,
-                        } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                if let Some(mut old) = ch.instrument.take() {
-                                    old.ensure_stopped();
-                                    let _ = ret_dev_prod.push(TrackDevice::Plugin(old));
-                                }
-                                ch.instrument = instrument;
-                                ch.idle_samples = 0;
-                            } else if let Some(mut inst) = instrument {
-                                inst.ensure_stopped();
-                                let _ = ret_dev_prod.push(TrackDevice::Plugin(inst));
-                            }
-                        }
-                        AudioCommand::SetActiveMixerCount(count) => {
-                            st.active_mixer_count = count.clamp(1, MAX_MIXER_TRACKS);
-                            recompute_mixer_order(
-                                &st.mixer_tracks,
-                                st.active_mixer_count,
-                                &mut st.mixer_order,
-                            );
-                        }
-                        AudioCommand::ConfigureMixerTrack {
-                            mixer_id,
-                            is_send,
-                            routes,
-                        } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                mt.is_send = is_send;
-                                mt.routes = routes;
-                                if mixer_id >= st.active_mixer_count {
-                                    st.active_mixer_count = (mixer_id + 1).min(MAX_MIXER_TRACKS);
-                                }
-                            }
-                            recompute_mixer_order(
-                                &st.mixer_tracks,
-                                st.active_mixer_count,
-                                &mut st.mixer_order,
-                            );
-                        }
-                        AudioCommand::RemoveMixerTrack { mixer_id } => {
-                            if mixer_id > 0 && mixer_id < st.active_mixer_count {
-                                let mut removed = st.mixer_tracks.remove(mixer_id);
-                                for mut dev in removed.fx_chain.drain(..) {
-                                    dev.ensure_stopped();
-                                    let _ = ret_dev_prod.push(dev);
-                                }
-                                st.mixer_tracks
-                                    .push(MixerTrackSlot::new(MAX_MIXER_TRACKS - 1, false));
-                                st.active_mixer_count = st.active_mixer_count.saturating_sub(1).max(1);
-
-                                for ch in &mut st.channels {
-                                    if ch.mixer_track == mixer_id {
-                                        ch.mixer_track = 0;
-                                    } else if ch.mixer_track > mixer_id {
-                                        ch.mixer_track -= 1;
-                                    }
-                                }
-                                for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
-                                    mt.routes.retain(|r| r.target_id != mixer_id);
-                                    for r in &mut mt.routes {
-                                        if r.target_id > mixer_id {
-                                            r.target_id -= 1;
-                                        }
-                                    }
-                                    if mt.strip_params.peak_source_mixer == mixer_id {
-                                        mt.strip_params.peak_source_mixer = 0;
-                                    } else if mt.strip_params.peak_source_mixer > mixer_id {
-                                        mt.strip_params.peak_source_mixer -= 1;
-                                    }
-                                    if mt.strip_params.sidechain.source_mixer == mixer_id {
-                                        mt.strip_params.sidechain.source_mixer =
-                                            1.min(st.active_mixer_count.saturating_sub(1));
-                                        mt.strip_params.sidechain.enabled = false;
-                                    } else if mt.strip_params.sidechain.source_mixer > mixer_id {
-                                        mt.strip_params.sidechain.source_mixer -= 1;
-                                    }
-                                }
-                                recompute_mixer_order(
-                                    &st.mixer_tracks,
-                                    st.active_mixer_count,
-                                    &mut st.mixer_order,
-                                );
-                            }
-                        }
-                        AudioCommand::SetMixerTrackMix {
-                            mixer_id,
-                            volume,
-                            pan,
-                            mute,
-                            solo,
-                        } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                mt.volume = volume.clamp(0.0, 1.5);
-                                mt.pan = pan.clamp(-1.0, 1.0);
-                                mt.mute = mute;
-                                mt.solo = solo;
-                            }
-                        }
-                        AudioCommand::SetMixerRoutes { mixer_id, routes } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                mt.routes = routes;
-                            }
-                            recompute_mixer_order(
-                                &st.mixer_tracks,
-                                st.active_mixer_count,
-                                &mut st.mixer_order,
-                            );
-                        }
-                        AudioCommand::SetChannelStrip { mixer_id, config } => {
-                            let mut need_reorder = false;
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                let prev_sc_en = mt.strip_params.sidechain.enabled;
-                                let prev_sc_src = mt.strip_params.sidechain.source_mixer;
-                                let prev_pk_src = mt.strip_params.peak_source_mixer;
-                                mt.strip_params = RtStripParams::from(&*config);
-                                mt.strip_dsp.shaper1.update_preserving_state(&config.shaper1);
-                                mt.strip_dsp.shaper2.update_preserving_state(&config.shaper2);
-                                need_reorder = prev_sc_en != mt.strip_params.sidechain.enabled
-                                    || prev_sc_src != mt.strip_params.sidechain.source_mixer
-                                    || prev_pk_src != mt.strip_params.peak_source_mixer;
-                            }
-                            if need_reorder {
-                                recompute_mixer_order(
-                                    &st.mixer_tracks,
-                                    st.active_mixer_count,
-                                    &mut st.mixer_order,
-                                );
-                            }
-                            let _ = ret_strip_prod.push(config);
-                        }
-                        AudioCommand::SetModWires(wires) => {
-                            for mt in &mut st.mixer_tracks {
-                                mt.uses_peak_follower = false;
-                            }
-                            for w in wires.iter() {
-                                if w.enabled
-                                    && w.source == ModSourceKind::PeakFollower
-                                    && w.mixer_id < st.mixer_tracks.len()
-                                {
-                                    st.mixer_tracks[w.mixer_id].uses_peak_follower = true;
-                                }
-                            }
-                            if let Some(old) = st.mod_wires.replace(wires) {
-                                let _ = ret_wires_prod.push(old);
-                            }
-                            recompute_mixer_order(
-                                &st.mixer_tracks,
-                                st.active_mixer_count,
-                                &mut st.mixer_order,
-                            );
-                        }
-                        AudioCommand::SetArrangement(arr) => {
-                            if let Some(old) = st.arrangement.replace(arr) {
-                                let _ = ret_arr_prod.push(old);
-                            }
-                        }
-                        AudioCommand::NoteOn {
-                            channel_id,
-                            key,
-                            velocity,
-                        } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                ch.idle_samples = 0;
-                                ch.push_clap_note(0, true, key, velocity);
-                            }
-                        }
-                        AudioCommand::NoteOff { channel_id, key } => {
-                            if let Some(ch) = st.channels.get_mut(channel_id) {
-                                ch.push_clap_note(0, false, key, 0.0);
-                            }
-                        }
-                        AudioCommand::InsertFx { mixer_id, device } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                mt.fx_chain.push(device);
-                            } else {
-                                let _ = ret_dev_prod.push(device);
-                            }
-                        }
-                        AudioCommand::ReplaceFx {
-                            mixer_id,
-                            index,
-                            mut device,
-                        } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                if index < mt.fx_chain.len() {
-                                    let mut old = std::mem::replace(&mut mt.fx_chain[index], device);
-                                    old.ensure_stopped();
-                                    let _ = ret_dev_prod.push(old);
-                                } else {
-                                    mt.fx_chain.push(device);
-                                }
-                            } else {
-                                device.ensure_stopped();
-                                let _ = ret_dev_prod.push(device);
-                            }
-                        }
-                        AudioCommand::MoveFx {
-                            mixer_id,
-                            from_idx,
-                            to_idx,
-                        } => {
-                            if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
-                                let len = mt.fx_chain.len();
-                                if from_idx < len && to_idx < len && from_idx != to_idx {
-                                    let dev = mt.fx_chain.remove(from_idx);
-                                    mt.fx_chain.insert(to_idx, dev);
-                                }
-                            }
-                        }
-                        AudioCommand::RemoveFx { instance_id } => {
-                            let mut removed = false;
-                            for mt in &mut st.mixer_tracks {
-                                if let Some(idx) =
-                                    mt.fx_chain.iter().position(|d| d.instance_id() == instance_id)
-                                {
-                                    let mut dev = mt.fx_chain.remove(idx);
-                                    dev.ensure_stopped();
-                                    let _ = ret_dev_prod.push(dev);
-                                    removed = true;
-                                    break;
-                                }
-                            }
-                            if !removed {
-                                for ch in &mut st.channels {
-                                    if ch
-                                        .instrument
-                                        .as_ref()
-                                        .is_some_and(|i| i.instance_id() == instance_id)
-                                    {
-                                        if let Some(mut old) = ch.instrument.take() {
-                                            old.ensure_stopped();
-                                            let _ = ret_dev_prod.push(TrackDevice::Plugin(old));
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        AudioCommand::SetFxBypass {
-                            instance_id,
-                            bypass,
-                        } => {
-                            for mt in &mut st.mixer_tracks {
-                                if let Some(d) =
-                                    mt.fx_chain.iter_mut().find(|d| d.instance_id() == instance_id)
-                                {
-                                    d.set_bypass(bypass);
-                                    break;
-                                }
-                            }
-                        }
-                        AudioCommand::UpdateEq { instance_id, bands } => {
-                            for mt in &mut st.mixer_tracks {
-                                for d in &mut mt.fx_chain {
-                                    if let TrackDevice::Eq(eq) = d {
-                                        if eq.instance_id == instance_id {
-                                            eq.set_bands(bands);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        AudioCommand::UpdateReverb {
-                            instance_id,
-                            size,
-                            mix,
-                            damp,
-                        } => {
-                            for mt in &mut st.mixer_tracks {
-                                for d in &mut mt.fx_chain {
-                                    if let TrackDevice::Reverb(rev) = d {
-                                        if rev.instance_id == instance_id {
-                                            rev.size = size;
-                                            rev.mix = mix;
-                                            rev.damp = damp;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        SetThreadPriority(GetCurrentThread(), 15);
                     }
                 }
 
                 let total_frames = (data.len() / channels_out).max(1);
-                let mut block_peak_l = 0.0_f32;
-                let mut block_peak_r = 0.0_f32;
-
-                let active_mix = st.active_mixer_count.clamp(1, MAX_MIXER_TRACKS);
-                let any_ch_solo = st.channels.iter().any(|c| c.active && c.solo);
-                let any_insert_solo = st.mixer_tracks[1..active_mix]
-                    .iter()
-                    .any(|m| !m.is_send && m.solo);
-                let any_send_solo = st.mixer_tracks[1..active_mix]
-                    .iter()
-                    .any(|m| m.is_send && m.solo);
-                let inspected_mixer = atomics.inspected_mixer_id.load(Ordering::Relaxed);
-                let arr_opt = st.arrangement.take();
-                let wires_opt = st.mod_wires.take();
-
-                let mut offset = 0usize;
-                while offset < total_frames {
-                    let chunk = (total_frames - offset).min(SCRATCH_SIZE);
-                    let chunk_u32 = chunk as u32;
-                    let mut eff_bpm = st.bpm;
-
-                    if st.is_playing && st.song_mode {
-                        if let Some(arr) = arr_opt.as_ref() {
-                            let song_len = arr.compute_song_length_beats();
-                            let b_now = st.beat_phase.rem_euclid(song_len);
-                            for auc in &arr.automation_clips {
-                                if matches!(auc.target, AutomationTarget::MasterBpm)
-                                    && b_now >= auc.start_beat
-                                    && b_now < auc.start_beat + auc.duration_beats
-                                {
-                                    let x = ((b_now - auc.start_beat)
-                                        / auc.duration_beats.max(0.01))
-                                    .clamp(0.0, 1.0) as f32;
-                                    let norm = eval_automation_points(&auc.points, x);
-                                    let lo = if auc.min_val == 0.0 && auc.max_val == 1.0 {
-                                        60.0
-                                    } else {
-                                        auc.min_val
-                                    };
-                                    let hi = if auc.min_val == 0.0 && auc.max_val == 1.0 {
-                                        200.0
-                                    } else {
-                                        auc.max_val
-                                    };
-                                    eff_bpm = (lo + norm * (hi - lo)).clamp(20.0, 300.0);
-                                }
-                            }
-                        }
-                    }
-
-                    let beats_per_sample = (eff_bpm as f64) / (60.0 * sample_rate as f64);
-                    let chunk_beats = (chunk as f64) * beats_per_sample;
-                    let mut channel_triggered = [false; MAX_CHANNELS];
-                    let smart_idle_limit = (sample_rate * 2.5) as u32;
-
-                    for mt in &mut st.mixer_tracks[..active_mix] {
-                        mt.buf_l[..chunk].fill(0.0);
-                        mt.buf_r[..chunk].fill(0.0);
-                    }
-
-                    // 1a. Подготовка нот, встроенный DSP и очередь многоядерных VST3/CLAP инструментов
-                    let mut heavy_jobs = [ChannelJob::empty(); MAX_CHANNELS];
-                    let mut heavy_count = 0usize;
-                    let mut audible_flags = [false; MAX_CHANNELS];
-
-                    for ch_idx in 0..st.channels.len() {
-                        let ch = &mut st.channels[ch_idx];
-                        if !ch.active {
-                            continue;
-                        }
-                        if offset > 0 {
-                            ch.note_event_count = 0;
-                        }
-
-                        let audible = !ch.mute && (!any_ch_solo || ch.solo);
-                        audible_flags[ch_idx] = audible;
-                        if !audible {
-                            ch.env_peak *= 0.85;
-                            TelemetryAtomics::store_f32(
-                                &atomics.channel_peaks_bits[ch_idx],
-                                ch.env_peak,
-                            );
-                            ch.dsp.all_notes_off();
-                            ch.release_all_roll_notes(0);
-                            continue;
-                        }
-
-                        for i in 0..ch.active_roll_notes.len() {
-                            if let Some(mut rn) = ch.active_roll_notes[i] {
-                                if rn.samples_left < chunk_u32 {
-                                    ch.active_roll_notes[i] = None;
-                                    ch.push_clap_note(rn.samples_left, false, rn.key, 0.0);
-                                } else {
-                                    rn.samples_left -= chunk_u32;
-                                    ch.active_roll_notes[i] = Some(rn);
-                                }
-                            }
-                        }
-
-                        if st.is_playing {
-                            if let Some(arr) = arr_opt.as_ref() {
-                                if st.song_mode {
-                                    let song_len = arr.compute_song_length_beats();
-                                    let b0 = st.beat_phase.rem_euclid(song_len);
-                                    let b1 = b0 + chunk_beats;
-
-                                    let schedule_song_seg =
-                                        |ch: &mut ChannelSlot,
-                                         seg_a: f64,
-                                         seg_b: f64,
-                                         seg_off: usize,
-                                         max_s: usize| {
-                                            for clip in &arr.clips {
-                                                let c_end = clip.start_beat + clip.duration_beats;
-                                                let ov_a = seg_a.max(clip.start_beat);
-                                                let ov_b = seg_b.min(c_end);
-                                                if ov_a < ov_b {
-                                                    if let Some(pat) = arr
-                                                        .patterns
-                                                        .iter()
-                                                        .find(|p| p.id == clip.pattern_id)
-                                                    {
-                                                        let clip_off = seg_off
-                                                            + ((ov_a - seg_a) / beats_per_sample)
-                                                                .floor()
-                                                                as usize;
-                                                        schedule_pattern_on_channel(
-                                                            ch,
-                                                            pat,
-                                                            ch_idx,
-                                                            ov_a - clip.start_beat,
-                                                            ov_b - clip.start_beat,
-                                                            clip_off.min(max_s.saturating_sub(1)),
-                                                            chunk_u32,
-                                                            max_s,
-                                                            beats_per_sample,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        };
-
-                                    if b1 <= song_len {
-                                        schedule_song_seg(ch, b0, b1, 0, chunk);
-                                    } else {
-                                        let wrap_s = (((song_len - b0) / beats_per_sample).ceil()
-                                            as usize)
-                                            .min(chunk);
-                                        schedule_song_seg(ch, b0, song_len, 0, wrap_s.max(1));
-                                        schedule_song_seg(ch, 0.0, b1 - song_len, wrap_s, chunk);
-                                    }
-                                } else if let Some(pat) =
-                                    arr.patterns.iter().find(|p| p.id == st.active_pattern_id)
-                                {
-                                    schedule_pattern_on_channel(
-                                        ch,
-                                        pat,
-                                        ch_idx,
-                                        st.beat_phase,
-                                        st.beat_phase + chunk_beats,
-                                        0,
-                                        chunk_u32,
-                                        chunk,
-                                        beats_per_sample,
-                                    );
-                                }
-                            }
-                        }
-
-                        let ev_count = ch.note_event_count;
-                        ch.note_events[..ev_count].sort_by_key(|ev| {
-                            (
-                                ev.header.time,
-                                if ev.header.type_ == CLAP_EVENT_NOTE_ON {
-                                    1u8
-                                } else {
-                                    0u8
-                                },
-                            )
-                        });
-
-                        let mut cur_s = 0usize;
-                        for ev_i in 0..ev_count {
-                            let ev = ch.note_events[ev_i];
-                            let ev_time = (ev.header.time as usize).min(chunk);
-                            for s in cur_s..ev_time {
-                                let (l, r) =
-                                    ch.dsp.render_sample(ch.source, ch.sample.as_ref(), sample_rate);
-                                ch.buf_l[s] = l;
-                                ch.buf_r[s] = r;
-                            }
-                            cur_s = ev_time;
-                            if ev.header.type_ == CLAP_EVENT_NOTE_ON {
-                                channel_triggered[ch_idx] = true;
-                                ch.dsp.trigger(ch.source, ev.key as u8, ev.velocity as f32);
-                            } else if ev.header.type_ == CLAP_EVENT_NOTE_OFF {
-                                ch.dsp.release(ch.source, ev.key as u8);
-                            }
-                        }
-                        for s in cur_s..chunk {
-                            let (l, r) =
-                                ch.dsp.render_sample(ch.source, ch.sample.as_ref(), sample_rate);
-                            ch.buf_l[s] = l;
-                            ch.buf_r[s] = r;
-                        }
-
-                        if !plugins_suspended {
-                            let has_active_notes =
-                                ev_count > 0 || ch.active_roll_notes.iter().any(|n| n.is_some());
-                            if has_active_notes {
-                                ch.idle_samples = 0;
-                            }
-                            let smart_disabled =
-                                !has_active_notes && ch.idle_samples > smart_idle_limit;
-
-                            if !smart_disabled {
-                                if let Some(inst) = &mut ch.instrument {
-                                    if let Some(wires) = wires_opt.as_ref() {
-                                        for w in wires.iter() {
-                                            if !w.enabled {
-                                                continue;
-                                            }
-                                            if let ModTargetKind::PluginParam {
-                                                instance_id,
-                                                param_id,
-                                                base_value,
-                                                ..
-                                            } = w.target
-                                            {
-                                                if instance_id == inst.instance_id()
-                                                    && w.mixer_id < active_mix
-                                                {
-                                                    let sv = source_val(
-                                                        &st.mixer_tracks[w.mixer_id].mod_sources,
-                                                        w.source,
-                                                    );
-                                                    let is_shaper = matches!(
-                                                        w.source,
-                                                        ModSourceKind::Shaper1
-                                                            | ModSourceKind::Shaper2
-                                                    );
-                                                    let tv = if is_shaper {
-                                                        let bi = (sv - 0.5) * 2.0;
-                                                        (base_value + bi * w.amount)
-                                                            .clamp(0.0, 1.0)
-                                                    } else {
-                                                        (base_value + sv * w.amount)
-                                                            .clamp(0.0, 1.0)
-                                                    };
-                                                    inst.set_param_rt(param_id, tv as f64);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if st.is_playing && st.song_mode {
-                                        if let Some(arr) = arr_opt.as_ref() {
-                                            let song_len = arr.compute_song_length_beats();
-                                            let b_now = st.beat_phase.rem_euclid(song_len);
-                                            for auc in &arr.automation_clips {
-                                                if b_now >= auc.start_beat
-                                                    && b_now < auc.start_beat + auc.duration_beats
-                                                {
-                                                    if let AutomationTarget::PluginParam {
-                                                        instance_id,
-                                                        param_id,
-                                                        ..
-                                                    } = auc.target
-                                                    {
-                                                        if instance_id == inst.instance_id() {
-                                                            let x = ((b_now - auc.start_beat)
-                                                                / auc.duration_beats.max(0.01))
-                                                            .clamp(0.0, 1.0)
-                                                                as f32;
-                                                            let norm = eval_automation_points(
-                                                                &auc.points,
-                                                                x,
-                                                            );
-                                                            let v = (auc.min_val
-                                                                + norm
-                                                                    * (auc.max_val - auc.min_val))
-                                                                .clamp(0.0, 1.0);
-                                                            inst.set_param_rt(param_id, v as f64);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    heavy_jobs[heavy_count] = ChannelJob {
-                                        ch_ptr: ch as *mut ChannelSlot,
-                                        chunk,
-                                        ev_count,
-                                        sample_rate,
-                                        eff_bpm,
-                                        is_playing: st.is_playing,
-                                        beat_phase: st.beat_phase,
-                                    };
-                                    heavy_count += 1;
-                                }
-                            }
-                        }
-                    }
-
-                    // 1b. Параллельный рендер активных VST3/CLAP инструментов по всем ядрам CPU
-                    if heavy_count == 1 {
-                        let job = heavy_jobs[0];
-                        unsafe {
-                            let ch = &mut *job.ch_ptr;
-                            if let Some(inst) = &mut ch.instrument {
-                                inst.process_stereo(
-                                    &mut ch.buf_l[..job.chunk],
-                                    &mut ch.buf_r[..job.chunk],
-                                    &ch.note_events[..job.ev_count],
-                                    job.sample_rate,
-                                    job.eff_bpm,
-                                    job.is_playing,
-                                    job.beat_phase,
-                                    true,
-                                );
-                            }
-                        }
-                    } else if heavy_count >= 2 {
-                        st.pool.execute_jobs(&heavy_jobs[..heavy_count]);
-                    }
-
-                    // 1c. Суммирование каналов в шины микшера + учёт тишины для Smart Disable
-                    for ch_idx in 0..st.channels.len() {
-                        if !audible_flags[ch_idx] {
-                            continue;
-                        }
-                        let ch = &mut st.channels[ch_idx];
-                        let (pl, pr) = pan_gains(ch.pan);
-                        let gl = ch.volume * pl;
-                        let gr = ch.volume * pr;
-                        let mut ch_peak = 0.0_f32;
-                        let target_mix = ch.mixer_track.min(active_mix - 1);
-                        let dst = &mut st.mixer_tracks[target_mix];
-
-                        for i in 0..chunk {
-                            let sl = ch.buf_l[i] * gl;
-                            let sr = ch.buf_r[i] * gr;
-                            ch_peak = ch_peak.max(sl.abs().max(sr.abs()));
-                            dst.buf_l[i] += sl;
-                            dst.buf_r[i] += sr;
-                        }
-                        if ch_peak < 1e-6 {
-                            ch.idle_samples = ch.idle_samples.saturating_add(chunk_u32);
-                        } else {
-                            ch.idle_samples = 0;
-                        }
-                        ch.env_peak = (ch.env_peak * 0.86).max(ch_peak);
-                        TelemetryAtomics::store_f32(
-                            &atomics.channel_peaks_bits[ch_idx],
-                            ch.env_peak,
-                        );
-                    }
-
-                    // 2. Аудио-клипы Playlist
-                    if st.is_playing && st.song_mode {
-                        if let Some(arr) = arr_opt.as_ref() {
-                            let song_len = arr.compute_song_length_beats();
-                            let b0 = st.beat_phase.rem_euclid(song_len);
-                            let b1 = b0 + chunk_beats;
-
-                            for ac in &arr.audio_clips {
-                                let c_end = ac.start_beat + ac.duration_beats;
-                                let overlaps = if b1 <= song_len {
-                                    b0 < c_end && b1 > ac.start_beat
-                                } else {
-                                    (b0 < c_end) || ((b1 - song_len) > ac.start_beat)
-                                };
-                                if !overlaps {
-                                    continue;
-                                }
-
-                                let src_len = ac.audio.left.len();
-                                if src_len == 0 {
-                                    continue;
-                                }
-                                let target_mix = ac.mixer_track.min(active_mix - 1);
-                                let pitch_ratio = 2.0_f64.powf(ac.pitch_cents as f64 / 1200.0);
-                                let vol = ac.volume.clamp(0.0, 1.5);
-                                let dst = &mut st.mixer_tracks[target_mix];
-
-                                for i in 0..chunk {
-                                    let b = (b0 + (i as f64) * beats_per_sample).rem_euclid(song_len);
-                                    if b >= ac.start_beat && b < c_end {
-                                        let elapsed_secs =
-                                            (b - ac.start_beat) * 60.0 / eff_bpm as f64;
-                                        let rem_secs = (c_end - b) * 60.0 / eff_bpm as f64;
-                                        let fade_out =
-                                            (rem_secs / 0.0006).clamp(0.0, 1.0) as f32;
-                                        let pos =
-                                            elapsed_secs * ac.audio.sample_rate as f64 * pitch_ratio;
-                                        let idx0 = pos as usize;
-                                        if idx0 < src_len {
-                                            let l = interp_hermite4(&ac.audio.left, pos);
-                                            let r = interp_hermite4(&ac.audio.right, pos);
-                                            dst.buf_l[i] += l * vol * fade_out;
-                                            dst.buf_r[i] += r * vol * fade_out;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Обновляем Shaper, MIDI Trigger и Macro на всех шинах
-                    let mut prev_peaks = [0.0_f32; MAX_MIXER_TRACKS];
-                    for m_i in 0..active_mix {
-                        prev_peaks[m_i] = st.mixer_tracks[m_i].env_peak;
-                    }
-                    for m_i in 0..active_mix {
-                        let mt = &mut st.mixer_tracks[m_i];
-                        let sp = mt.strip_params;
-                        let (s1, _) = mt
-                            .strip_dsp
-                            .shaper1
-                            .step_block(st.beat_phase, chunk, sample_rate);
-                        let (s2, _) = mt
-                            .strip_dsp
-                            .shaper2
-                            .step_block(st.beat_phase, chunk, sample_rate);
-                        let trig_ch = sp.midi_trigger_channel.min(MAX_CHANNELS - 1);
-                        mt.strip_dsp.step_midi_env(
-                            channel_triggered[trig_ch],
-                            sp.midi_release_ms,
-                            sample_rate,
-                            chunk,
-                        );
-                        mt.mod_sources[0] = s1;
-                        mt.mod_sources[1] = s2;
-                        mt.mod_sources[3] = mt.strip_dsp.midi_env.clamp(0.0, 1.0);
-                        mt.mod_sources[4] = sp.macro1.clamp(0.0, 1.0);
-                        mt.mod_sources[5] = sp.macro2.clamp(0.0, 1.0);
-                    }
-
-                    // 4. Микшер
-                    for order_i in 0..st.mixer_order.len() {
-                        let m_idx = st.mixer_order[order_i];
-                        if m_idx == 0 || m_idx >= active_mix {
-                            continue;
-                        }
-
-                        let audible = {
-                            let mt = &st.mixer_tracks[m_idx];
-                            if mt.is_send {
-                                !mt.mute && (!any_send_solo || mt.solo)
-                            } else {
-                                !mt.mute && (!any_insert_solo || mt.solo)
-                            }
-                        };
-
-                        if !audible {
-                            let mt = &mut st.mixer_tracks[m_idx];
-                            mt.buf_l[..chunk].fill(0.0);
-                            mt.buf_r[..chunk].fill(0.0);
-                            mt.env_peak *= 0.85;
-                            TelemetryAtomics::store_f32(
-                                &atomics.mixer_peaks_bits[m_idx],
-                                mt.env_peak,
-                            );
-                            if m_idx == inspected_mixer {
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_tracked_hz_bits,
-                                    62.0,
-                                );
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_total_gr_db_bits,
-                                    0.0,
-                                );
-                                for b in 0..6 {
-                                    TelemetryAtomics::store_f32(
-                                        &atomics.inspected_sc_band_cuts_bits[b],
-                                        0.0,
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-
-                        let has_sig = st.mixer_tracks[m_idx].buf_l[..chunk]
-                            .iter()
-                            .chain(st.mixer_tracks[m_idx].buf_r[..chunk].iter())
-                            .any(|&s| s.abs() > 1e-7);
-                        let has_fx = !st.mixer_tracks[m_idx].fx_chain.is_empty();
-                        if !has_sig && !has_fx {
-                            let mt = &mut st.mixer_tracks[m_idx];
-                            mt.env_peak *= 0.85;
-                            TelemetryAtomics::store_f32(
-                                &atomics.mixer_peaks_bits[m_idx],
-                                mt.env_peak,
-                            );
-                            if m_idx == inspected_mixer {
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_tracked_hz_bits,
-                                    62.0,
-                                );
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_total_gr_db_bits,
-                                    0.0,
-                                );
-                                for b in 0..6 {
-                                    TelemetryAtomics::store_f32(
-                                        &atomics.inspected_sc_band_cuts_bits[b],
-                                        0.0,
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-
-                        {
-                            let pk_src = st.mixer_tracks[m_idx]
-                                .strip_params
-                                .peak_source_mixer
-                                .min(active_mix - 1);
-                            let pk_val = if pk_src == m_idx {
-                                prev_peaks[pk_src]
-                            } else {
-                                st.mixer_tracks[pk_src].env_peak
-                            };
-                            let sp = st.mixer_tracks[m_idx].strip_params;
-                            st.mixer_tracks[m_idx].strip_dsp.update_peak_follower(
-                                pk_val.clamp(0.0, 1.5),
-                                sp.peak_attack_ms,
-                                sp.peak_release_ms,
-                                sample_rate,
-                                chunk,
-                            );
-                            st.mixer_tracks[m_idx].mod_sources[2] =
-                                st.mixer_tracks[m_idx].strip_dsp.peak_env.clamp(0.0, 1.0);
-                        }
-
-                        // 4a. FX-цепочка + модуляции и клипы автоматизации на VST3/CLAP
-                        {
-                            let mt = &mut st.mixer_tracks[m_idx];
-                            if !plugins_suspended {
-                                if let Some(wires) = wires_opt.as_ref() {
-                                    for dev in &mut mt.fx_chain {
-                                        if let TrackDevice::Plugin(plug) = dev {
-                                            for w in wires.iter() {
-                                                if !w.enabled || w.mixer_id != m_idx {
-                                                    continue;
-                                                }
-                                                if let ModTargetKind::PluginParam {
-                                                    instance_id,
-                                                    param_id,
-                                                    base_value,
-                                                    ..
-                                                } = w.target
-                                                {
-                                                    if instance_id == plug.instance_id() {
-                                                        let sv = source_val(&mt.mod_sources, w.source);
-                                                        let is_shaper = matches!(
-                                                            w.source,
-                                                            ModSourceKind::Shaper1
-                                                                | ModSourceKind::Shaper2
-                                                        );
-                                                        let tv = if is_shaper {
-                                                            let bi = (sv - 0.5) * 2.0;
-                                                            (base_value + bi * w.amount)
-                                                                .clamp(0.0, 1.0)
-                                                        } else {
-                                                            (base_value + sv * w.amount)
-                                                                .clamp(0.0, 1.0)
-                                                        };
-                                                        plug.set_param_rt(param_id, tv as f64);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if st.is_playing && st.song_mode {
-                                    if let Some(arr) = arr_opt.as_ref() {
-                                        let song_len = arr.compute_song_length_beats();
-                                        let b_now = st.beat_phase.rem_euclid(song_len);
-                                        for dev in &mut mt.fx_chain {
-                                            if let TrackDevice::Plugin(plug) = dev {
-                                                for auc in &arr.automation_clips {
-                                                    if b_now >= auc.start_beat
-                                                        && b_now < auc.start_beat + auc.duration_beats
-                                                    {
-                                                        if let AutomationTarget::PluginParam {
-                                                            instance_id,
-                                                            param_id,
-                                                            ..
-                                                        } = auc.target
-                                                        {
-                                                            if instance_id == plug.instance_id() {
-                                                                let x = ((b_now - auc.start_beat)
-                                                                    / auc.duration_beats.max(0.01))
-                                                                .clamp(0.0, 1.0)
-                                                                    as f32;
-                                                                let norm = eval_automation_points(
-                                                                    &auc.points,
-                                                                    x,
-                                                                );
-                                                                let v = (auc.min_val
-                                                                    + norm
-                                                                        * (auc.max_val
-                                                                            - auc.min_val))
-                                                                    .clamp(0.0, 1.0);
-                                                                plug.set_param_rt(
-                                                                    param_id, v as f64,
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            for dev in &mut mt.fx_chain {
-                                match dev {
-                                    TrackDevice::Plugin(plug) => {
-                                        if !plugins_suspended {
-                                            plug.process_stereo(
-                                                &mut mt.buf_l[..chunk],
-                                                &mut mt.buf_r[..chunk],
-                                                &[],
-                                                sample_rate,
-                                                eff_bpm,
-                                                st.is_playing,
-                                                st.beat_phase,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                    TrackDevice::Eq(eq) => {
-                                        eq.process_in_place(
-                                            &mut mt.buf_l[..chunk],
-                                            &mut mt.buf_r[..chunk],
-                                        );
-                                    }
-                                    TrackDevice::Reverb(rev) => {
-                                        rev.process_in_place(
-                                            &mut mt.buf_l[..chunk],
-                                            &mut mt.buf_r[..chunk],
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4b. Умный частотный сайдчейн
-                        let mut sc_cfg = st.mixer_tracks[m_idx].strip_params.sidechain;
-                        if st.is_playing && st.song_mode {
-                            if let Some(arr) = arr_opt.as_ref() {
-                                let song_len = arr.compute_song_length_beats();
-                                let b_now = st.beat_phase.rem_euclid(song_len);
-                                for auc in &arr.automation_clips {
-                                    if b_now >= auc.start_beat
-                                        && b_now < auc.start_beat + auc.duration_beats
-                                    {
-                                        if let AutomationTarget::SidechainDepth { mixer_id } =
-                                            auc.target
-                                        {
-                                            if mixer_id == m_idx {
-                                                let x = ((b_now - auc.start_beat)
-                                                    / auc.duration_beats.max(0.01))
-                                                .clamp(0.0, 1.0)
-                                                    as f32;
-                                                let norm = eval_automation_points(&auc.points, x);
-                                                let v = (auc.min_val
-                                                    + norm * (auc.max_val - auc.min_val))
-                                                    .clamp(0.0, 1.0);
-                                                sc_cfg.depth = v;
-                                                sc_cfg.enabled = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let sc_src = sc_cfg.source_mixer;
-                        if sc_cfg.enabled && sc_src > 0 && sc_src < active_mix && sc_src != m_idx {
-                            let sc_tel = if sc_src < m_idx {
-                                let (left, right) = st.mixer_tracks.split_at_mut(m_idx);
-                                let src_mt = &left[sc_src];
-                                let dst_mt = &mut right[0];
-                                dst_mt.strip_dsp.sc_ducker.process_block(
-                                    &sc_cfg,
-                                    &src_mt.buf_l[..chunk],
-                                    &src_mt.buf_r[..chunk],
-                                    &mut dst_mt.buf_l[..chunk],
-                                    &mut dst_mt.buf_r[..chunk],
-                                    sample_rate,
-                                )
-                            } else {
-                                let (left, right) = st.mixer_tracks.split_at_mut(sc_src);
-                                let dst_mt = &mut left[m_idx];
-                                let src_mt = &right[0];
-                                dst_mt.strip_dsp.sc_ducker.process_block(
-                                    &sc_cfg,
-                                    &src_mt.buf_l[..chunk],
-                                    &src_mt.buf_r[..chunk],
-                                    &mut dst_mt.buf_l[..chunk],
-                                    &mut dst_mt.buf_r[..chunk],
-                                    sample_rate,
-                                )
-                            };
-
-                            if m_idx == inspected_mixer {
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_tracked_hz_bits,
-                                    sc_tel.tracked_hz,
-                                );
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_total_gr_db_bits,
-                                    sc_tel.total_gr_db,
-                                );
-                                for b in 0..6 {
-                                    TelemetryAtomics::store_f32(
-                                        &atomics.inspected_sc_band_cuts_bits[b],
-                                        sc_tel.band_cuts_db[b],
-                                    );
-                                }
-                            }
-                        } else if m_idx == inspected_mixer {
-                            TelemetryAtomics::store_f32(
-                                &atomics.inspected_sc_tracked_hz_bits,
-                                62.0,
-                            );
-                            TelemetryAtomics::store_f32(
-                                &atomics.inspected_sc_total_gr_db_bits,
-                                0.0,
-                            );
-                            for b in 0..6 {
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_band_cuts_bits[b],
-                                    0.0,
-                                );
-                            }
-                        }
-
-                        // 4c. Channel Strip + Tremolo + Модуляция + Автоматизация
-                        let mut routes_buf = [(0usize, 0.0_f32); 32];
-                        let mut route_count = 0usize;
-                        {
-                            let mt = &mut st.mixer_tracks[m_idx];
-                            let sp = mt.strip_params;
-                            let mut trem_cfg = sp.tremolo;
-                            let mut strip_gain = 1.0_f32;
-                            let mut pan_eff = mt.pan;
-                            let mut cutoff_oct = 0.0_f32;
-                            let mut cutoff_override: Option<f32> = None;
-                            let mut reso_eff = sp.filter_reso;
-                            let mut width_eff = sp.stereo_width;
-                            let mut drive_eff = sp.drive;
-                            let mut has_filter_wire = false;
-                            let mut has_filter_auto = false;
-                            let mut auto_vol: Option<f32> = None;
-                            let mut auto_pan: Option<f32> = None;
-                            let mut send_mods = [0.0_f32; 32];
-                            let mut send_over: [Option<f32>; 32] = [None; 32];
-
-                            if let Some(wires) = wires_opt.as_ref() {
-                                for w in wires.iter() {
-                                    if !w.enabled || w.mixer_id != m_idx {
-                                        continue;
-                                    }
-                                    let sv = source_val(&mt.mod_sources, w.source);
-                                    let is_shaper = matches!(
-                                        w.source,
-                                        ModSourceKind::Shaper1 | ModSourceKind::Shaper2
-                                    );
-                                    match w.target {
-                                        ModTargetKind::StripVolume => {
-                                            if is_shaper {
-                                                let is_sync = if w.source == ModSourceKind::Shaper1 {
-                                                    mt.strip_dsp.shaper1.sync_bpm
-                                                } else {
-                                                    mt.strip_dsp.shaper2.sync_bpm
-                                                };
-                                                if st.is_playing || !is_sync {
-                                                    let depth = w.amount.abs().clamp(0.0, 1.0);
-                                                    strip_gain *= 1.0 - depth * (1.0 - sv);
-                                                }
-                                            } else {
-                                                strip_gain *= (1.0 + sv * w.amount).clamp(0.0, 2.0);
-                                            }
-                                        }
-                                        ModTargetKind::StripPan => {
-                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
-                                            pan_eff += bi * w.amount;
-                                        }
-                                        ModTargetKind::FilterCutoff => {
-                                            has_filter_wire = true;
-                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
-                                            cutoff_oct += bi * w.amount * 5.0;
-                                        }
-                                        ModTargetKind::FilterReso => {
-                                            has_filter_wire = true;
-                                            reso_eff += sv * w.amount * 0.6;
-                                        }
-                                        ModTargetKind::StereoWidth => {
-                                            let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
-                                            width_eff += bi * w.amount;
-                                        }
-                                        ModTargetKind::Drive => {
-                                            drive_eff += sv * w.amount;
-                                        }
-                                        ModTargetKind::SendAmount { send_index } => {
-                                            if send_index < send_mods.len() {
-                                                send_mods[send_index] += sv * w.amount;
-                                            }
-                                        }
-                                        ModTargetKind::PluginParam { .. } => {}
-                                    }
-                                }
-                            }
-
-                            if st.is_playing && st.song_mode {
-                                if let Some(arr) = arr_opt.as_ref() {
-                                    let song_len = arr.compute_song_length_beats();
-                                    let b_now = st.beat_phase.rem_euclid(song_len);
-                                    for auc in &arr.automation_clips {
-                                        if b_now < auc.start_beat
-                                            || b_now >= auc.start_beat + auc.duration_beats
-                                        {
-                                            continue;
-                                        }
-                                        let x = ((b_now - auc.start_beat)
-                                            / auc.duration_beats.max(0.01))
-                                        .clamp(0.0, 1.0)
-                                            as f32;
-                                        let norm = eval_automation_points(&auc.points, x);
-                                        let val = auc.min_val + norm * (auc.max_val - auc.min_val);
-                                        match auc.target {
-                                            AutomationTarget::MixerVolume { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                auto_vol = Some(val.clamp(0.0, 1.3));
-                                            }
-                                            AutomationTarget::MixerPan { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                auto_pan = Some((val * 2.0 - 1.0).clamp(-1.0, 1.0));
-                                            }
-                                            AutomationTarget::StripFilterCutoff { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                has_filter_auto = true;
-                                                cutoff_override = Some(
-                                                    (20.0 * 1000.0_f32.powf(val.clamp(0.0, 1.0)))
-                                                        .clamp(20.0, 20000.0),
-                                                );
-                                            }
-                                            AutomationTarget::StripFilterReso { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                has_filter_auto = true;
-                                                reso_eff = (val * 0.92).clamp(0.0, 0.94);
-                                            }
-                                            AutomationTarget::StripWidth { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                width_eff = (val * 2.0).clamp(0.0, 2.0);
-                                            }
-                                            AutomationTarget::StripDrive { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                drive_eff = val.clamp(0.0, 1.0);
-                                            }
-                                            AutomationTarget::TremoloDepth { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                trem_cfg.depth = val.clamp(0.0, 1.0);
-                                                trem_cfg.enabled = true;
-                                            }
-                                            AutomationTarget::TremoloPan { mixer_id }
-                                                if mixer_id == m_idx =>
-                                            {
-                                                trem_cfg.pan_depth = val.clamp(0.0, 1.0);
-                                                trem_cfg.enabled = true;
-                                            }
-                                            AutomationTarget::SendAmount {
-                                                mixer_id,
-                                                send_index,
-                                            } if mixer_id == m_idx => {
-                                                if send_index < send_over.len() {
-                                                    send_over[send_index] =
-                                                        Some(val.clamp(0.0, 1.5));
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-
-                            let base_vol = auto_vol.unwrap_or(mt.volume);
-                            let base_pan = auto_pan.unwrap_or(pan_eff);
-                            let cutoff_eff = cutoff_override.unwrap_or_else(|| {
-                                (sp.filter_cutoff * 2.0_f32.powf(cutoff_oct))
-                                    .clamp(20.0, 20000.0)
-                            });
-
-                            mt.strip_dsp.process_audio(
-                                &mut mt.buf_l[..chunk],
-                                &mut mt.buf_r[..chunk],
-                                sample_rate,
-                                sp.filter_enabled || has_filter_wire || has_filter_auto,
-                                sp.filter_is_hp,
-                                cutoff_eff,
-                                reso_eff.clamp(0.0, 0.94),
-                                sp.mono_bass,
-                                sp.mono_bass_hz,
-                                width_eff.clamp(0.0, 2.0),
-                                drive_eff.clamp(0.0, 1.0),
-                                base_vol * strip_gain.clamp(0.0, 2.0),
-                                base_pan.clamp(-1.0, 1.0),
-                                &trem_cfg,
-                                st.is_playing,
-                                st.beat_phase,
-                                eff_bpm,
-                            );
-
-                            if m_idx == inspected_mixer {
-                                for i in 0..chunk {
-                                    let _ = fft_prod.push((mt.buf_l[i] + mt.buf_r[i]) * 0.5);
-                                }
-                            }
-
-                            let mut m_peak = 0.0_f32;
-                            for i in 0..chunk {
-                                m_peak = m_peak.max(mt.buf_l[i].abs().max(mt.buf_r[i].abs()));
-                            }
-                            mt.env_peak = (mt.env_peak * 0.86).max(m_peak);
-                            TelemetryAtomics::store_f32(
-                                &atomics.mixer_peaks_bits[m_idx],
-                                mt.env_peak,
-                            );
-
-                            for (r_idx, r) in mt.routes.iter().enumerate() {
-                                let base_r = if r_idx < send_over.len() {
-                                    send_over[r_idx].unwrap_or(r.amount)
-                                } else {
-                                    r.amount
-                                };
-                                let amt = (base_r
-                                    + if r_idx < send_mods.len() {
-                                        send_mods[r_idx]
-                                    } else {
-                                        0.0
-                                    })
-                                .clamp(0.0, 1.5);
-                                if r.enabled
-                                    && amt > 0.0001
-                                    && r.target_id < active_mix
-                                    && r.target_id != m_idx
-                                    && route_count < routes_buf.len()
-                                {
-                                    routes_buf[route_count] = (r.target_id, amt);
-                                    route_count += 1;
-                                }
-                            }
-                        }
-
-                        for &(target_id, amount) in &routes_buf[..route_count] {
-                            if target_id < m_idx {
-                                let (left, right) = st.mixer_tracks.split_at_mut(m_idx);
-                                let dst = &mut left[target_id];
-                                let src = &right[0];
-                                for i in 0..chunk {
-                                    dst.buf_l[i] += src.buf_l[i] * amount;
-                                    dst.buf_r[i] += src.buf_r[i] * amount;
-                                }
-                            } else {
-                                let (left, right) = st.mixer_tracks.split_at_mut(target_id);
-                                let src = &left[m_idx];
-                                let dst = &mut right[0];
-                                for i in 0..chunk {
-                                    dst.buf_l[i] += src.buf_l[i] * amount;
-                                    dst.buf_r[i] += src.buf_r[i] * amount;
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Master-шина (0) + Автоматизация Мастера + Master Polish
-                    let mut master_auto_vol: Option<f32> = None;
-                    {
-                        let master = &mut st.mixer_tracks[0];
-                        if !plugins_suspended && st.is_playing && st.song_mode {
-                            if let Some(arr) = arr_opt.as_ref() {
-                                let song_len = arr.compute_song_length_beats();
-                                let b_now = st.beat_phase.rem_euclid(song_len);
-                                for dev in &mut master.fx_chain {
-                                    if let TrackDevice::Plugin(plug) = dev {
-                                        for auc in &arr.automation_clips {
-                                            if b_now >= auc.start_beat
-                                                && b_now < auc.start_beat + auc.duration_beats
-                                            {
-                                                if let AutomationTarget::PluginParam {
-                                                    instance_id,
-                                                    param_id,
-                                                    ..
-                                                } = auc.target
-                                                {
-                                                    if instance_id == plug.instance_id() {
-                                                        let x = ((b_now - auc.start_beat)
-                                                            / auc.duration_beats.max(0.01))
-                                                        .clamp(0.0, 1.0)
-                                                            as f32;
-                                                        let norm =
-                                                            eval_automation_points(&auc.points, x);
-                                                        let v = (auc.min_val
-                                                            + norm * (auc.max_val - auc.min_val))
-                                                            .clamp(0.0, 1.0);
-                                                        plug.set_param_rt(param_id, v as f64);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        for dev in &mut master.fx_chain {
-                            match dev {
-                                TrackDevice::Plugin(plug) => {
-                                    if !plugins_suspended {
-                                        plug.process_stereo(
-                                            &mut master.buf_l[..chunk],
-                                            &mut master.buf_r[..chunk],
-                                            &[],
-                                            sample_rate,
-                                            eff_bpm,
-                                            st.is_playing,
-                                            st.beat_phase,
-                                            false,
-                                        );
-                                    }
-                                }
-                                TrackDevice::Eq(eq) => {
-                                    eq.process_in_place(
-                                        &mut master.buf_l[..chunk],
-                                        &mut master.buf_r[..chunk],
-                                    );
-                                }
-                                TrackDevice::Reverb(rev) => {
-                                    rev.process_in_place(
-                                        &mut master.buf_l[..chunk],
-                                        &mut master.buf_r[..chunk],
-                                    );
-                                }
-                            }
-                        }
-
-                        let sp = master.strip_params;
-                        let mut trem_cfg = sp.tremolo;
-                        let mut pan_eff = master.pan;
-                        let mut cutoff_eff = sp.filter_cutoff;
-                        let mut reso_eff = sp.filter_reso;
-                        let mut width_eff = sp.stereo_width;
-                        let mut drive_eff = sp.drive;
-                        let mut has_filter_auto = false;
-
-                        if st.is_playing && st.song_mode {
-                            if let Some(arr) = arr_opt.as_ref() {
-                                let song_len = arr.compute_song_length_beats();
-                                let b_now = st.beat_phase.rem_euclid(song_len);
-                                for auc in &arr.automation_clips {
-                                    if b_now < auc.start_beat
-                                        || b_now >= auc.start_beat + auc.duration_beats
-                                    {
-                                        continue;
-                                    }
-                                    let x = ((b_now - auc.start_beat)
-                                        / auc.duration_beats.max(0.01))
-                                    .clamp(0.0, 1.0) as f32;
-                                    let norm = eval_automation_points(&auc.points, x);
-                                    let val = auc.min_val + norm * (auc.max_val - auc.min_val);
-                                    match auc.target {
-                                        AutomationTarget::MixerVolume { mixer_id: 0 } => {
-                                            master_auto_vol = Some(val.clamp(0.0, 1.3));
-                                        }
-                                        AutomationTarget::MixerPan { mixer_id: 0 } => {
-                                            pan_eff = (val * 2.0 - 1.0).clamp(-1.0, 1.0);
-                                        }
-                                        AutomationTarget::StripFilterCutoff { mixer_id: 0 } => {
-                                            has_filter_auto = true;
-                                            cutoff_eff =
-                                                (20.0 * 1000.0_f32.powf(val.clamp(0.0, 1.0)))
-                                                    .clamp(20.0, 20000.0);
-                                        }
-                                        AutomationTarget::StripFilterReso { mixer_id: 0 } => {
-                                            has_filter_auto = true;
-                                            reso_eff = (val * 0.92).clamp(0.0, 0.94);
-                                        }
-                                        AutomationTarget::StripWidth { mixer_id: 0 } => {
-                                            width_eff = (val * 2.0).clamp(0.0, 2.0);
-                                        }
-                                        AutomationTarget::StripDrive { mixer_id: 0 } => {
-                                            drive_eff = val.clamp(0.0, 1.0);
-                                        }
-                                        AutomationTarget::TremoloDepth { mixer_id: 0 } => {
-                                            trem_cfg.depth = val.clamp(0.0, 1.0);
-                                            trem_cfg.enabled = true;
-                                        }
-                                        AutomationTarget::TremoloPan { mixer_id: 0 } => {
-                                            trem_cfg.pan_depth = val.clamp(0.0, 1.0);
-                                            trem_cfg.enabled = true;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-
-                        master.strip_dsp.process_audio(
-                            &mut master.buf_l[..chunk],
-                            &mut master.buf_r[..chunk],
-                            sample_rate,
-                            sp.filter_enabled || has_filter_auto,
-                            sp.filter_is_hp,
-                            cutoff_eff,
-                            reso_eff,
-                            sp.mono_bass,
-                            sp.mono_bass_hz,
-                            width_eff,
-                            drive_eff,
-                            1.0,
-                            pan_eff,
-                            &trem_cfg,
-                            st.is_playing,
-                            st.beat_phase,
-                            eff_bpm,
-                        );
-
-                        let mp_cfg = master.strip_params.master_polish;
-                        master.strip_dsp.master_polish.process_block(
-                            &mp_cfg,
-                            &mut master.buf_l[..chunk],
-                            &mut master.buf_r[..chunk],
-                            sample_rate,
-                        );
-
-                        if inspected_mixer == 0 {
-                            for i in 0..chunk {
-                                let _ = fft_prod.push((master.buf_l[i] + master.buf_r[i]) * 0.5);
-                            }
-                            TelemetryAtomics::store_f32(
-                                &atomics.inspected_sc_tracked_hz_bits,
-                                62.0,
-                            );
-                            TelemetryAtomics::store_f32(
-                                &atomics.inspected_sc_total_gr_db_bits,
-                                0.0,
-                            );
-                            for b in 0..6 {
-                                TelemetryAtomics::store_f32(
-                                    &atomics.inspected_sc_band_cuts_bits[b],
-                                    0.0,
-                                );
-                            }
-                        }
-                    }
-
-                    if let Some(prev) = st.preview_audio.as_ref() {
-                        let plen = prev.left.len();
-                        let step = prev.sample_rate as f64 / sample_rate as f64;
-                        let master = &mut st.mixer_tracks[0];
-                        let mut finished = false;
-                        for i in 0..chunk {
-                            let idx0 = st.preview_pos as usize;
-                            if idx0 >= plen {
-                                finished = true;
-                                break;
-                            }
-                            let l = interp_hermite4(&prev.left, st.preview_pos);
-                            let r = interp_hermite4(&prev.right, st.preview_pos);
-                            master.buf_l[i] += l * 0.8;
-                            master.buf_r[i] += r * 0.8;
-                            st.preview_pos += step;
-                        }
-                        if finished {
-                            if let Some(old) = st.preview_audio.take() {
-                                let _ = ret_aud_prod.push(old);
-                            }
-                            st.preview_pos = 0.0;
-                        }
-                    }
-
-                    if st.is_playing {
-                        st.beat_phase += chunk_beats;
-                        if let Some(arr) = arr_opt.as_ref() {
-                            let wrap_len = if st.song_mode {
-                                arr.compute_song_length_beats()
-                            } else {
-                                arr.patterns
-                                    .iter()
-                                    .find(|p| p.id == st.active_pattern_id)
-                                    .map(|p| p.compute_length_beats())
-                                    .unwrap_or(4.0)
-                            };
-                            if st.beat_phase >= wrap_len {
-                                st.beat_phase = st.beat_phase.rem_euclid(wrap_len);
-                            }
-                        }
-                    }
-
-                    let master = &mut st.mixer_tracks[0];
-                    let mut master_peak = 0.0_f32;
-                    for i in 0..chunk {
-                        st.smoothed_gain += (st.master_gain - st.smoothed_gain) * 0.002;
-                        let eff_gain = st.smoothed_gain * master_auto_vol.unwrap_or(master.volume);
-                        let l = if master.mute {
-                            0.0
-                        } else {
-                            (master.buf_l[i] * eff_gain).clamp(-0.995, 0.995)
-                        };
-                        let r = if master.mute {
-                            0.0
-                        } else {
-                            (master.buf_r[i] * eff_gain).clamp(-0.995, 0.995)
-                        };
-
-                        block_peak_l = block_peak_l.max(l.abs());
-                        block_peak_r = block_peak_r.max(r.abs());
-                        master_peak = master_peak.max(l.abs().max(r.abs()));
-
-                        let frame_base = (offset + i) * channels_out;
-                        if channels_out == 1 {
-                            data[frame_base] = T::from_sample((l + r) * 0.5);
-                        } else {
-                            for ch_o in 0..channels_out {
-                                data[frame_base + ch_o] = match ch_o {
-                                    0 => T::from_sample(l),
-                                    1 => T::from_sample(r),
-                                    _ => T::from_sample(0.0),
-                                };
-                            }
-                        }
-
-                        if ((offset + i) & 1) == 0 {
-                            let _ = scope_prod.push((l + r) * 0.5);
-                        }
-                    }
-                    master.env_peak = (master.env_peak * 0.86).max(master_peak);
-                    TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[0], master.env_peak);
-
-                    offset += chunk;
+                if total_frames > tmp_out_l.len() {
+                    tmp_out_l.resize(total_frames, 0.0);
+                    tmp_out_r.resize(total_frames, 0.0);
                 }
 
-                st.arrangement = arr_opt;
-                st.mod_wires = wires_opt;
+                run_audio_callback(
+                    &cb_guard,
+                    &atomics,
+                    &mut cmd_cons,
+                    &mut scope_prod,
+                    &mut fft_prod,
+                    &mut ret_dev_prod,
+                    &mut ret_arr_prod,
+                    &mut ret_aud_prod,
+                    &mut ret_strip_prod,
+                    &mut ret_wires_prod,
+                    &[],
+                    &[],
+                    &mut tmp_out_l[..total_frames],
+                    &mut tmp_out_r[..total_frames],
+                    sample_rate,
+                    &mut env_peak_l,
+                    &mut env_peak_r,
+                    &mut smoothed_cpu,
+                );
 
-                env_peak_l = (env_peak_l * 0.88).max(block_peak_l);
-                env_peak_r = (env_peak_r * 0.88).max(block_peak_r);
-
-                let elapsed_secs = cb_start.elapsed().as_secs_f32();
-                let budget_secs = total_frames as f32 / sample_rate;
-                let instant_cpu = ((elapsed_secs / budget_secs) * 100.0).clamp(0.0, 100.0);
-                smoothed_cpu = smoothed_cpu * 0.9 + instant_cpu * 0.1;
-
-                let latency_ms = (total_frames as f32 / sample_rate) * 1000.0;
-                let step_now = if st.is_playing {
-                    ((st.beat_phase * 4.0).floor() as i32).rem_euclid(MAX_STEPS as i32)
-                } else {
-                    -1
-                };
-
-                atomics.is_playing.store(st.is_playing, Ordering::Relaxed);
-                atomics.song_mode.store(st.song_mode, Ordering::Relaxed);
-                atomics.current_step.store(step_now, Ordering::Relaxed);
-                atomics.buffer_size.store(total_frames as u32, Ordering::Relaxed);
-                TelemetryAtomics::store_f32(&atomics.latency_ms_bits, latency_ms);
-                TelemetryAtomics::store_f32(&atomics.cpu_load_bits, smoothed_cpu);
-                TelemetryAtomics::store_f32(&atomics.peak_l_bits, env_peak_l);
-                TelemetryAtomics::store_f32(&atomics.peak_r_bits, env_peak_r);
-                TelemetryAtomics::store_f64(&atomics.playhead_beats_bits, st.beat_phase);
+                for i in 0..total_frames {
+                    let l = tmp_out_l[i];
+                    let r = tmp_out_r[i];
+                    let frame_base = i * channels_out;
+                    if channels_out == 1 {
+                        data[frame_base] = T::from_sample((l + r) * 0.5);
+                    } else {
+                        for ch_o in 0..channels_out {
+                            data[frame_base + ch_o] = match ch_o {
+                                0 => T::from_sample(l),
+                                1 => T::from_sample(r),
+                                _ => T::from_sample(0.0),
+                            };
+                        }
+                    }
+                }
             },
             move |err| {
                 eprintln!("[AURA Audio Error] {err}");
@@ -3423,4 +2366,2176 @@ where
         })?;
 
     Ok(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audio_callback(
+    cb_guard: &Arc<Mutex<Option<StateDropGuard>>>,
+    atomics: &Arc<TelemetryAtomics>,
+    cmd_cons: &mut rtrb::Consumer<AudioCommand>,
+    scope_prod: &mut rtrb::Producer<f32>,
+    fft_prod: &mut rtrb::Producer<f32>,
+    ret_dev_prod: &mut rtrb::Producer<TrackDevice>,
+    ret_arr_prod: &mut rtrb::Producer<Box<ArrangementSnapshot>>,
+    ret_aud_prod: &mut rtrb::Producer<Arc<DecodedAudio>>,
+    ret_strip_prod: &mut rtrb::Producer<Box<ChannelStripConfig>>,
+    ret_wires_prod: &mut rtrb::Producer<Box<Vec<ModWireDto>>>,
+    in_l: &[f32],
+    in_r: &[f32],
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    sample_rate: f32,
+    env_peak_l: &mut f32,
+    env_peak_r: &mut f32,
+    smoothed_cpu: &mut f32,
+) {
+    struct CbGuard<'a>(&'a AtomicBool);
+    impl Drop for CbGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    atomics.in_audio_callback.store(true, Ordering::Release);
+    let _cb_flag = CbGuard(&atomics.in_audio_callback);
+    let plugins_suspended = atomics.plugins_suspended.load(Ordering::Acquire);
+
+    let cb_start = Instant::now();
+    let Ok(mut guard_lock) = cb_guard.try_lock() else {
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        return;
+    };
+    let Some(guard) = guard_lock.as_mut() else {
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        return;
+    };
+    let Some(st) = guard.state.as_mut() else {
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        return;
+    };
+
+    for ch in &mut st.channels {
+        ch.note_event_count = 0;
+    }
+
+    while let Ok(cmd) = cmd_cons.pop() {
+        match cmd {
+            AudioCommand::ResetEngine => {
+                st.is_playing = false;
+                st.is_recording = false;
+                st.count_in_beats_left = 0.0;
+                st.metro_phase = 0.0;
+                st.metro_env = 0.0;
+                st.last_metro_beat = -1;
+                st.beat_phase = 0.0;
+                st.smoothed_gain = 0.0;
+                st.loop_enabled = false;
+                st.loop_start = 0.0;
+                st.loop_end = 4.0;
+                if let Some(old) = st.preview_audio.take() {
+                    let _ = ret_aud_prod.push(old);
+                }
+                for ch in &mut st.channels {
+                    ch.active = false;
+                    ch.source = BuiltinSource::None;
+                    ch.mute = false;
+                    ch.solo = false;
+                    ch.volume = 0.85;
+                    ch.pan = 0.0;
+                    ch.idle_samples = 0;
+                    ch.dsp.all_notes_off();
+                    ch.release_all_roll_notes(0);
+                    if let Some(old_s) = ch.sample.take() {
+                        let _ = ret_aud_prod.push(old_s);
+                    }
+                    if let Some(mut old_inst) = ch.instrument.take() {
+                        old_inst.ensure_stopped();
+                        let _ = ret_dev_prod.push(TrackDevice::Plugin(old_inst));
+                    }
+                }
+                st.active_mixer_count = INITIAL_MIXER_COUNT;
+                for (id, mt) in st.mixer_tracks.iter_mut().enumerate() {
+                    let mut def_cfg = ChannelStripConfig::default();
+                    if id == 1 {
+                        def_cfg.sidechain.source_mixer = 2;
+                    }
+                    mt.is_send = id == 17 || id == 18;
+                    mt.volume = 1.0;
+                    mt.pan = 0.0;
+                    mt.mute = false;
+                    mt.solo = false;
+                    mt.idle_samples = 0;
+                    mt.arm = false;
+                    mt.monitor_mode = 0;
+                    mt.input_source = 0;
+                    mt.rec_prod = None;
+                    mt.uses_peak_follower = false;
+                    mt.strip_params = RtStripParams::from(&def_cfg);
+                    mt.strip_dsp = ChannelStripDsp::new(&def_cfg);
+                    mt.routes.clear();
+                    if id > 0 {
+                        mt.routes.push(MixerRouteDto {
+                            target_id: 0,
+                            amount: 1.0,
+                            enabled: true,
+                        });
+                    }
+                    for mut dev in mt.fx_chain.drain(..) {
+                        dev.ensure_stopped();
+                        let _ = ret_dev_prod.push(dev);
+                    }
+                }
+                if let Some(old_w) = st.mod_wires.take() {
+                    let _ = ret_wires_prod.push(old_w);
+                }
+                recompute_mixer_order(
+                    &st.mixer_tracks,
+                    st.active_mixer_count,
+                    &mut st.mixer_order,
+                );
+            }
+            AudioCommand::SetPlaying(p) => {
+                if !p {
+                    if st.is_playing {
+                        for ch in &mut st.channels {
+                            ch.dsp.all_notes_off();
+                            ch.release_all_roll_notes(0);
+                        }
+                    }
+                    st.is_recording = false;
+                    st.count_in_beats_left = 0.0;
+                    st.metro_env = 0.0;
+                    st.last_metro_beat = -1;
+                    for mt in &mut st.mixer_tracks {
+                        mt.rec_prod = None;
+                    }
+                } else if !st.is_playing && p {
+                    for ch in &mut st.channels {
+                        ch.idle_samples = 0;
+                    }
+                    for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
+                        mt.idle_samples = 0;
+                    }
+                    st.last_metro_beat = -1;
+                }
+                st.is_playing = p;
+            }
+            AudioCommand::SetSongMode(sm) => {
+                for ch in &mut st.channels {
+                    ch.dsp.all_notes_off();
+                    ch.release_all_roll_notes(0);
+                }
+                st.song_mode = sm;
+                st.beat_phase = 0.0;
+                st.last_metro_beat = -1;
+            }
+            AudioCommand::SetActivePattern(pid) => st.active_pattern_id = pid,
+            AudioCommand::SetBpm(b) => st.bpm = b.clamp(20.0, 300.0),
+            AudioCommand::SetMasterGain(g) => st.master_gain = g.clamp(0.0, 1.5),
+            AudioCommand::ResetPlayhead => {
+                for ch in &mut st.channels {
+                    ch.dsp.all_notes_off();
+                    ch.release_all_roll_notes(0);
+                }
+                st.beat_phase = 0.0;
+                st.last_metro_beat = -1;
+            }
+            AudioCommand::SeekBeats(beat) => {
+                for ch in &mut st.channels {
+                    ch.dsp.all_notes_off();
+                    ch.release_all_roll_notes(0);
+                }
+                let b = beat.max(0.0);
+                st.beat_phase = b;
+                st.last_metro_beat = if (b - b.floor()).abs() < 0.02 {
+                    -1
+                } else {
+                    b.floor() as i64
+                };
+            }
+            AudioCommand::SetLoopRange {
+                start_beat,
+                end_beat,
+                enabled,
+            } => {
+                let s = start_beat.max(0.0);
+                let e = end_beat.max(s + 0.25);
+                st.loop_start = s;
+                st.loop_end = e;
+                st.loop_enabled = enabled;
+                if enabled && (st.beat_phase < s || st.beat_phase >= e) {
+                    for ch in &mut st.channels {
+                        ch.dsp.all_notes_off();
+                        ch.release_all_roll_notes(0);
+                    }
+                    st.beat_phase = s;
+                    st.last_metro_beat = if (s - s.floor()).abs() < 0.02 {
+                        -1
+                    } else {
+                        s.floor() as i64
+                    };
+                }
+            }
+            AudioCommand::PlayPreview(aud) => {
+                if let Some(old) = st.preview_audio.replace(aud) {
+                    let _ = ret_aud_prod.push(old);
+                }
+                st.preview_pos = 0.0;
+            }
+            AudioCommand::StopPreview => {
+                if let Some(old) = st.preview_audio.take() {
+                    let _ = ret_aud_prod.push(old);
+                }
+                st.preview_pos = 0.0;
+            }
+            AudioCommand::AddChannel {
+                channel_id,
+                source,
+                mixer_track,
+            } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    ch.active = true;
+                    ch.source = source;
+                    ch.mixer_track = mixer_track.min(MAX_MIXER_TRACKS - 1);
+                    ch.mute = false;
+                    ch.solo = false;
+                    ch.volume = 0.85;
+                    ch.pan = 0.0;
+                    ch.idle_samples = 0;
+                }
+            }
+            AudioCommand::RemoveChannel { channel_id } => {
+                if channel_id < st.channels.len() {
+                    let mut ch = st.channels.remove(channel_id);
+                    ch.dsp.all_notes_off();
+                    ch.release_all_roll_notes(0);
+                    if let Some(old_s) = ch.sample.take() {
+                        let _ = ret_aud_prod.push(old_s);
+                    }
+                    if let Some(mut old_inst) = ch.instrument.take() {
+                        old_inst.ensure_stopped();
+                        let _ = ret_dev_prod.push(TrackDevice::Plugin(old_inst));
+                    }
+                    st.channels.push(ChannelSlot::new(MAX_CHANNELS - 1));
+
+                    for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
+                        if mt.strip_params.midi_trigger_channel == channel_id {
+                            mt.strip_params.midi_trigger_channel = 0;
+                        } else if mt.strip_params.midi_trigger_channel > channel_id {
+                            mt.strip_params.midi_trigger_channel -= 1;
+                        }
+                    }
+                }
+            }
+            AudioCommand::SetChannelMix {
+                channel_id,
+                volume,
+                pan,
+                mute,
+                solo,
+                mixer_track,
+            } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    ch.volume = volume.clamp(0.0, 1.5);
+                    ch.pan = pan.clamp(-1.0, 1.0);
+                    ch.mute = mute;
+                    ch.solo = solo;
+                    ch.mixer_track = mixer_track.min(MAX_MIXER_TRACKS - 1);
+                }
+            }
+            AudioCommand::SetChannelSource { channel_id, source } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    ch.source = source;
+                    ch.idle_samples = 0;
+                }
+            }
+            AudioCommand::SetChannelSample { channel_id, sample } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    if let Some(old) = ch.sample.take() {
+                        let _ = ret_aud_prod.push(old);
+                    }
+                    ch.sample = sample;
+                    ch.idle_samples = 0;
+                    if ch.sample.is_some() {
+                        ch.source = BuiltinSource::Sampler;
+                    }
+                } else if let Some(s) = sample {
+                    let _ = ret_aud_prod.push(s);
+                }
+            }
+            AudioCommand::SetChannelInstrument {
+                channel_id,
+                instrument,
+            } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    if let Some(mut old) = ch.instrument.take() {
+                        old.ensure_stopped();
+                        let _ = ret_dev_prod.push(TrackDevice::Plugin(old));
+                    }
+                    ch.instrument = instrument;
+                    ch.idle_samples = 0;
+                } else if let Some(mut inst) = instrument {
+                    inst.ensure_stopped();
+                    let _ = ret_dev_prod.push(TrackDevice::Plugin(inst));
+                }
+            }
+            AudioCommand::SetActiveMixerCount(count) => {
+                st.active_mixer_count = count.clamp(1, MAX_MIXER_TRACKS);
+                recompute_mixer_order(
+                    &st.mixer_tracks,
+                    st.active_mixer_count,
+                    &mut st.mixer_order,
+                );
+            }
+            AudioCommand::ConfigureMixerTrack {
+                mixer_id,
+                is_send,
+                routes,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.is_send = is_send;
+                    mt.routes = routes;
+                    if mixer_id >= st.active_mixer_count {
+                        st.active_mixer_count = (mixer_id + 1).min(MAX_MIXER_TRACKS);
+                    }
+                }
+                recompute_mixer_order(
+                    &st.mixer_tracks,
+                    st.active_mixer_count,
+                    &mut st.mixer_order,
+                );
+            }
+            AudioCommand::RemoveMixerTrack { mixer_id } => {
+                if mixer_id > 0 && mixer_id < st.active_mixer_count {
+                    let mut removed = st.mixer_tracks.remove(mixer_id);
+                    for mut dev in removed.fx_chain.drain(..) {
+                        dev.ensure_stopped();
+                        let _ = ret_dev_prod.push(dev);
+                    }
+                    st.mixer_tracks
+                        .push(MixerTrackSlot::new(MAX_MIXER_TRACKS - 1, false));
+                    st.active_mixer_count = st.active_mixer_count.saturating_sub(1).max(1);
+
+                    for ch in &mut st.channels {
+                        if ch.mixer_track == mixer_id {
+                            ch.mixer_track = 0;
+                        } else if ch.mixer_track > mixer_id {
+                            ch.mixer_track -= 1;
+                        }
+                    }
+                    for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
+                        mt.routes.retain(|r| r.target_id != mixer_id);
+                        for r in &mut mt.routes {
+                            if r.target_id > mixer_id {
+                                r.target_id -= 1;
+                            }
+                        }
+                        if mt.strip_params.peak_source_mixer == mixer_id {
+                            mt.strip_params.peak_source_mixer = 0;
+                        } else if mt.strip_params.peak_source_mixer > mixer_id {
+                            mt.strip_params.peak_source_mixer -= 1;
+                        }
+                        if mt.strip_params.sidechain.source_mixer == mixer_id {
+                            mt.strip_params.sidechain.source_mixer =
+                                1.min(st.active_mixer_count.saturating_sub(1));
+                            mt.strip_params.sidechain.enabled = false;
+                        } else if mt.strip_params.sidechain.source_mixer > mixer_id {
+                            mt.strip_params.sidechain.source_mixer -= 1;
+                        }
+                    }
+                    recompute_mixer_order(
+                        &st.mixer_tracks,
+                        st.active_mixer_count,
+                        &mut st.mixer_order,
+                    );
+                }
+            }
+            AudioCommand::SetMixerTrackMix {
+                mixer_id,
+                volume,
+                pan,
+                mute,
+                solo,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.volume = volume.clamp(0.0, 1.5);
+                    mt.pan = pan.clamp(-1.0, 1.0);
+                    mt.mute = mute;
+                    mt.solo = solo;
+                }
+            }
+            AudioCommand::SetMixerRoutes { mixer_id, routes } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.routes = routes;
+                }
+                recompute_mixer_order(
+                    &st.mixer_tracks,
+                    st.active_mixer_count,
+                    &mut st.mixer_order,
+                );
+            }
+            AudioCommand::SetChannelStrip { mixer_id, config } => {
+                let mut need_reorder = false;
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    let prev_sc_en = mt.strip_params.sidechain.enabled;
+                    let prev_sc_src = mt.strip_params.sidechain.source_mixer;
+                    let prev_pk_src = mt.strip_params.peak_source_mixer;
+                    mt.strip_params = RtStripParams::from(&*config);
+                    mt.strip_dsp.shaper1.update_preserving_state(&config.shaper1);
+                    mt.strip_dsp.shaper2.update_preserving_state(&config.shaper2);
+                    need_reorder = prev_sc_en != mt.strip_params.sidechain.enabled
+                        || prev_sc_src != mt.strip_params.sidechain.source_mixer
+                        || prev_pk_src != mt.strip_params.peak_source_mixer;
+                }
+                if need_reorder {
+                    recompute_mixer_order(
+                        &st.mixer_tracks,
+                        st.active_mixer_count,
+                        &mut st.mixer_order,
+                    );
+                }
+                let _ = ret_strip_prod.push(config);
+            }
+            AudioCommand::SetModWires(wires) => {
+                for mt in &mut st.mixer_tracks {
+                    mt.uses_peak_follower = false;
+                }
+                for w in wires.iter() {
+                    if w.enabled
+                        && w.source == ModSourceKind::PeakFollower
+                        && w.mixer_id < st.mixer_tracks.len()
+                    {
+                        st.mixer_tracks[w.mixer_id].uses_peak_follower = true;
+                    }
+                }
+                if let Some(old) = st.mod_wires.replace(wires) {
+                    let _ = ret_wires_prod.push(old);
+                }
+                recompute_mixer_order(
+                    &st.mixer_tracks,
+                    st.active_mixer_count,
+                    &mut st.mixer_order,
+                );
+            }
+            AudioCommand::SetArrangement(arr) => {
+                if let Some(old) = st.arrangement.replace(arr) {
+                    let _ = ret_arr_prod.push(old);
+                }
+            }
+            AudioCommand::NoteOn {
+                channel_id,
+                key,
+                velocity,
+            } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    ch.idle_samples = 0;
+                    ch.push_clap_note(0, true, key, velocity);
+                }
+            }
+            AudioCommand::NoteOff { channel_id, key } => {
+                if let Some(ch) = st.channels.get_mut(channel_id) {
+                    ch.push_clap_note(0, false, key, 0.0);
+                }
+            }
+            AudioCommand::InsertFx { mixer_id, device } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.fx_chain.push(device);
+                } else {
+                    let _ = ret_dev_prod.push(device);
+                }
+            }
+            AudioCommand::ReplaceFx {
+                mixer_id,
+                index,
+                mut device,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    if index < mt.fx_chain.len() {
+                        let mut old = std::mem::replace(&mut mt.fx_chain[index], device);
+                        old.ensure_stopped();
+                        let _ = ret_dev_prod.push(old);
+                    } else {
+                        mt.fx_chain.push(device);
+                    }
+                } else {
+                    device.ensure_stopped();
+                    let _ = ret_dev_prod.push(device);
+                }
+            }
+            AudioCommand::MoveFx {
+                mixer_id,
+                from_idx,
+                to_idx,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    let len = mt.fx_chain.len();
+                    if from_idx < len && to_idx < len && from_idx != to_idx {
+                        let dev = mt.fx_chain.remove(from_idx);
+                        mt.fx_chain.insert(to_idx, dev);
+                    }
+                }
+            }
+            AudioCommand::RemoveFx { instance_id } => {
+                let mut removed = false;
+                for mt in &mut st.mixer_tracks {
+                    if let Some(idx) =
+                        mt.fx_chain.iter().position(|d| d.instance_id() == instance_id)
+                    {
+                        let mut dev = mt.fx_chain.remove(idx);
+                        dev.ensure_stopped();
+                        let _ = ret_dev_prod.push(dev);
+                        removed = true;
+                        break;
+                    }
+                }
+                if !removed {
+                    for ch in &mut st.channels {
+                        if ch
+                            .instrument
+                            .as_ref()
+                            .is_some_and(|i| i.instance_id() == instance_id)
+                        {
+                            if let Some(mut old) = ch.instrument.take() {
+                                old.ensure_stopped();
+                                let _ = ret_dev_prod.push(TrackDevice::Plugin(old));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            AudioCommand::SetFxBypass {
+                instance_id,
+                bypass,
+            } => {
+                for mt in &mut st.mixer_tracks {
+                    if let Some(d) =
+                        mt.fx_chain.iter_mut().find(|d| d.instance_id() == instance_id)
+                    {
+                        d.set_bypass(bypass);
+                        break;
+                    }
+                }
+            }
+            AudioCommand::UpdateEq { instance_id, bands } => {
+                for mt in &mut st.mixer_tracks {
+                    for d in &mut mt.fx_chain {
+                        if let TrackDevice::Eq(eq) = d {
+                            if eq.instance_id == instance_id {
+                                eq.set_bands(bands);
+                            }
+                        }
+                    }
+                }
+            }
+            AudioCommand::UpdateReverb {
+                instance_id,
+                size,
+                mix,
+                damp,
+            } => {
+                for mt in &mut st.mixer_tracks {
+                    for d in &mut mt.fx_chain {
+                        if let TrackDevice::Reverb(rev) = d {
+                            if rev.instance_id == instance_id {
+                                rev.size = size;
+                                rev.mix = mix;
+                                rev.damp = damp;
+                            }
+                        }
+                    }
+                }
+            }
+            AudioCommand::SetMixerArm { mixer_id, arm } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.arm = arm;
+                }
+            }
+            AudioCommand::SetMixerMonitor {
+                mixer_id,
+                monitor_mode,
+                input_source,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.monitor_mode = monitor_mode.min(2);
+                    mt.input_source = input_source.min(2);
+                }
+            }
+            AudioCommand::SetMetronome {
+                enabled,
+                count_in_bars,
+            } => {
+                st.metronome_enabled = enabled;
+                st.count_in_bars = count_in_bars.min(2);
+            }
+            AudioCommand::SetLowLatencyMonitor(v) => st.low_latency_monitor = v,
+            AudioCommand::SetRecPostFx(v) => st.rec_post_fx = v,
+            AudioCommand::StartRecording {
+                tracks,
+                count_in_beats,
+            } => {
+                for mt in &mut st.mixer_tracks {
+                    mt.rec_prod = None;
+                }
+                for (mid, prod) in tracks {
+                    if let Some(mt) = st.mixer_tracks.get_mut(mid) {
+                        mt.arm = true;
+                        mt.rec_prod = Some(prod);
+                    }
+                }
+                st.is_recording = true;
+                st.count_in_beats_left = if !st.is_playing {
+                    count_in_beats.max(0.0)
+                } else {
+                    0.0
+                };
+                if st.count_in_beats_left > 0.0 {
+                    st.metro_phase = 0.0;
+                    st.metro_env = 0.0;
+                    st.last_metro_beat = -1;
+                } else if !st.is_playing {
+                    st.last_metro_beat = -1;
+                    for ch in &mut st.channels {
+                        ch.idle_samples = 0;
+                    }
+                    for mt in &mut st.mixer_tracks[..st.active_mixer_count] {
+                        mt.idle_samples = 0;
+                    }
+                    st.is_playing = true;
+                }
+            }
+            AudioCommand::StopRecording => {
+                st.is_recording = false;
+                st.count_in_beats_left = 0.0;
+                for mt in &mut st.mixer_tracks {
+                    mt.rec_prod = None;
+                }
+            }
+        }
+    }
+
+    let total_frames = out_l.len().min(out_r.len()).max(1);
+    let mut block_peak_l = 0.0_f32;
+    let mut block_peak_r = 0.0_f32;
+
+    let active_mix = st.active_mixer_count.clamp(1, MAX_MIXER_TRACKS);
+    let any_ch_solo = st.channels.iter().any(|c| c.active && c.solo);
+    let any_insert_solo = st.mixer_tracks[1..active_mix]
+        .iter()
+        .any(|m| !m.is_send && m.solo);
+    let any_send_solo = st.mixer_tracks[1..active_mix]
+        .iter()
+        .any(|m| m.is_send && m.solo);
+    let inspected_mixer = atomics.inspected_mixer_id.load(Ordering::Relaxed);
+    let arr_opt = st.arrangement.take();
+    let wires_opt = st.mod_wires.take();
+
+    let in_gain = TelemetryAtomics::load_f32(&atomics.input_gain_bits);
+    let in_mode = atomics.input_channel_mode.load(Ordering::Relaxed);
+    let in_mon_mix = atomics.input_monitor_mixer.load(Ordering::Relaxed);
+    let mut in_pk_l = 0.0_f32;
+    let mut in_pk_r = 0.0_f32;
+
+    let mut offset = 0usize;
+    while offset < total_frames {
+        let chunk = (total_frames - offset).min(SCRATCH_SIZE);
+        let chunk_u32 = chunk as u32;
+        let in_count_in = st.is_recording && st.count_in_beats_left > 0.0;
+        let effective_playing = st.is_playing && !in_count_in;
+        let mut eff_bpm = st.bpm;
+
+        let (eff_start, eff_end, is_custom_loop) =
+            if st.loop_enabled && st.loop_end > st.loop_start + 0.05 {
+                (st.loop_start, st.loop_end, true)
+            } else {
+                let nat_len = if let Some(arr) = arr_opt.as_ref() {
+                    if st.song_mode {
+                        arr.compute_song_length_beats()
+                    } else {
+                        arr.patterns
+                            .iter()
+                            .find(|p| p.id == st.active_pattern_id)
+                            .map(|p| p.compute_length_beats())
+                            .unwrap_or(4.0)
+                    }
+                } else {
+                    4.0
+                };
+                (0.0, nat_len, false)
+            };
+        let loop_span = (eff_end - eff_start).max(0.05);
+        let chunk_b0 = if st.beat_phase >= eff_end {
+            eff_start + (st.beat_phase - eff_start).rem_euclid(loop_span)
+        } else {
+            st.beat_phase
+        };
+        let active_loop_opt = if is_custom_loop {
+            Some((eff_start, eff_end))
+        } else {
+            None
+        };
+
+        if effective_playing && st.song_mode {
+            if let Some(arr) = arr_opt.as_ref() {
+                let b_now = chunk_b0;
+                for auc in &arr.automation_clips {
+                    if matches!(auc.target, AutomationTarget::MasterBpm)
+                        && b_now >= auc.start_beat
+                        && b_now < auc.start_beat + auc.duration_beats
+                    {
+                        let src_b = if auc.source_beats > 0.01 {
+                            auc.source_beats
+                        } else {
+                            auc.duration_beats
+                        };
+                        let x = ((auc.offset_beats.max(0.0) + (b_now - auc.start_beat))
+                            / src_b.max(0.01))
+                        .clamp(0.0, 1.0) as f32;
+                        let norm = eval_automation_points(&auc.points, x);
+                        let lo = if auc.min_val == 0.0 && auc.max_val == 1.0 {
+                            60.0
+                        } else {
+                            auc.min_val
+                        };
+                        let hi = if auc.min_val == 0.0 && auc.max_val == 1.0 {
+                            200.0
+                        } else {
+                            auc.max_val
+                        };
+                        eff_bpm = (lo + norm * (hi - lo)).clamp(20.0, 300.0);
+                    }
+                }
+            }
+        }
+
+        let beats_per_sample = (eff_bpm as f64) / (60.0 * sample_rate as f64);
+        let chunk_beats = (chunk as f64) * beats_per_sample;
+        let chunk_b1 = chunk_b0 + chunk_beats;
+        let mut channel_triggered = [false; MAX_CHANNELS];
+        let smart_idle_limit = (sample_rate * 8.0) as u32;
+
+        for mt in &mut st.mixer_tracks[..active_mix] {
+            mt.buf_l[..chunk].fill(0.0);
+            mt.buf_r[..chunk].fill(0.0);
+        }
+
+        // Инжекция живого аудио-входа (глобальный мониторинг F10 + трековый In/Auto/Off + Pre-FX запись)
+        let has_live_input = in_l.len() >= offset + chunk && in_r.len() >= offset + chunk;
+        if has_live_input {
+            let sl = &in_l[offset..offset + chunk];
+            let sr = &in_r[offset..offset + chunk];
+            for i in 0..chunk {
+                in_pk_l = in_pk_l.max((sl[i] * in_gain).abs());
+                in_pk_r = in_pk_r.max((sr[i] * in_gain).abs());
+            }
+
+            if in_mon_mix < active_mix {
+                let dst = &mut st.mixer_tracks[in_mon_mix];
+                for i in 0..chunk {
+                    let (l, r) = match in_mode {
+                        1 => (sl[i] * in_gain, sl[i] * in_gain),
+                        2 => (sr[i] * in_gain, sr[i] * in_gain),
+                        _ => (sl[i] * in_gain, sr[i] * in_gain),
+                    };
+                    dst.buf_l[i] += l;
+                    dst.buf_r[i] += r;
+                }
+            }
+
+            for m_idx in 1..active_mix {
+                let mt = &mut st.mixer_tracks[m_idx];
+                let should_mon = m_idx != in_mon_mix
+                    && (mt.monitor_mode == 2
+                        || (mt.monitor_mode == 1
+                            && (!effective_playing || (st.is_recording && mt.arm))));
+                let should_rec_dry = st.is_recording && !in_count_in && mt.arm && !st.rec_post_fx;
+
+                if !should_mon && !should_rec_dry {
+                    continue;
+                }
+                for i in 0..chunk {
+                    let (l, r) = match mt.input_source {
+                        1 => (sl[i] * in_gain, sl[i] * in_gain),
+                        2 => (sr[i] * in_gain, sr[i] * in_gain),
+                        _ => (sl[i] * in_gain, sr[i] * in_gain),
+                    };
+                    if should_mon {
+                        mt.buf_l[i] += l;
+                        mt.buf_r[i] += r;
+                    }
+                    if should_rec_dry {
+                        if let Some(ref mut prod) = mt.rec_prod {
+                            if prod.slots() >= 2 {
+                                let _ = prod.push(if l.is_finite() { l } else { 0.0 });
+                                let _ = prod.push(if r.is_finite() { r } else { 0.0 });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if st.is_recording && !in_count_in && !st.rec_post_fx {
+            for m_idx in 1..active_mix {
+                let mt = &mut st.mixer_tracks[m_idx];
+                if mt.arm {
+                    if let Some(ref mut prod) = mt.rec_prod {
+                        for _ in 0..chunk {
+                            if prod.slots() >= 2 {
+                                let _ = prod.push(0.0);
+                                let _ = prod.push(0.0);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1a. Инструменты
+        let mut heavy_jobs = [ChannelJob::empty(); MAX_CHANNELS];
+        let mut heavy_count = 0usize;
+        let mut audible_flags = [false; MAX_CHANNELS];
+
+        for ch_idx in 0..st.channels.len() {
+            let ch = &mut st.channels[ch_idx];
+            if !ch.active {
+                continue;
+            }
+            if offset > 0 {
+                ch.note_event_count = 0;
+            }
+
+            let audible = !ch.mute && (!any_ch_solo || ch.solo);
+            audible_flags[ch_idx] = audible;
+            if !audible {
+                ch.env_peak *= 0.85;
+                TelemetryAtomics::store_f32(&atomics.channel_peaks_bits[ch_idx], ch.env_peak);
+                ch.dsp.all_notes_off();
+                ch.release_all_roll_notes(0);
+                continue;
+            }
+
+            for i in 0..ch.active_roll_notes.len() {
+                if let Some(mut rn) = ch.active_roll_notes[i] {
+                    if rn.samples_left < chunk_u32 {
+                        ch.active_roll_notes[i] = None;
+                        ch.push_clap_note(rn.samples_left, false, rn.key, 0.0);
+                    } else {
+                        rn.samples_left -= chunk_u32;
+                        ch.active_roll_notes[i] = Some(rn);
+                    }
+                }
+            }
+
+            if effective_playing {
+                if let Some(arr) = arr_opt.as_ref() {
+                    if st.song_mode {
+                        let mut has_clip_here = false;
+                        let mut max_rem_beats = 0.0_f64;
+                        for clip in &arr.clips {
+                            let c_end = clip.start_beat + clip.duration_beats;
+                            if chunk_b0 >= clip.start_beat && chunk_b0 < c_end {
+                                if let Some(pat) =
+                                    arr.patterns.iter().find(|p| p.id == clip.pattern_id)
+                                {
+                                    if pat.channel_notes.get(ch_idx).is_some_and(|n| !n.is_empty()) {
+                                        has_clip_here = true;
+                                        let rem = c_end - chunk_b0;
+                                        if rem > max_rem_beats {
+                                            max_rem_beats = rem;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !has_clip_here {
+                            if ch.active_roll_notes.iter().any(|n| n.is_some()) {
+                                ch.release_all_roll_notes(0);
+                                ch.dsp.all_notes_off();
+                            }
+                        } else {
+                            let max_rem_smp =
+                                ((max_rem_beats / beats_per_sample).ceil() as u32).max(1);
+                            for slot in &mut ch.active_roll_notes {
+                                if let Some(rn) = slot.as_mut() {
+                                    if rn.samples_left > max_rem_smp {
+                                        rn.samples_left = max_rem_smp;
+                                    }
+                                }
+                            }
+                        }
+
+                        let schedule_song_seg =
+                            |ch: &mut ChannelSlot,
+                             seg_a: f64,
+                             seg_b: f64,
+                             seg_off: usize,
+                             max_s: usize| {
+                                for clip in &arr.clips {
+                                    let c_end = clip.start_beat + clip.duration_beats;
+                                    let ov_a = seg_a.max(clip.start_beat);
+                                    let ov_b = seg_b.min(c_end);
+                                    if ov_a < ov_b {
+                                        if let Some(pat) =
+                                            arr.patterns.iter().find(|p| p.id == clip.pattern_id)
+                                        {
+                                            let clip_off = seg_off
+                                                + ((ov_a - seg_a) / beats_per_sample).floor()
+                                                    as usize;
+                                            let off = clip.offset_beats.max(0.0);
+                                            schedule_pattern_on_channel(
+                                                ch,
+                                                pat,
+                                                ch_idx,
+                                                off + (ov_a - clip.start_beat),
+                                                off + (ov_b - clip.start_beat),
+                                                off + clip.duration_beats,
+                                                clip_off.min(max_s.saturating_sub(1)),
+                                                chunk_u32,
+                                                max_s,
+                                                beats_per_sample,
+                                            );
+                                        }
+                                    }
+                                }
+                            };
+
+                        if chunk_b1 <= eff_end {
+                            schedule_song_seg(ch, chunk_b0, chunk_b1, 0, chunk);
+                        } else {
+                            let wrap_s = (((eff_end - chunk_b0).max(0.0) / beats_per_sample).ceil()
+                                as usize)
+                                .min(chunk);
+                            schedule_song_seg(ch, chunk_b0, eff_end, 0, wrap_s.max(1));
+                            schedule_song_seg(
+                                ch,
+                                eff_start,
+                                eff_start + (chunk_b1 - eff_end),
+                                wrap_s,
+                                chunk,
+                            );
+                        }
+                    } else if let Some(pat) =
+                        arr.patterns.iter().find(|p| p.id == st.active_pattern_id)
+                    {
+                        if !is_custom_loop {
+                            schedule_pattern_on_channel(
+                                ch,
+                                pat,
+                                ch_idx,
+                                chunk_b0,
+                                chunk_b1,
+                                chunk_b0 + 1024.0,
+                                0,
+                                chunk_u32,
+                                chunk,
+                                beats_per_sample,
+                            );
+                        } else if let Some(notes) = pat.channel_notes.get(ch_idx) {
+                            if !notes.is_empty() {
+                                if chunk_b1 <= eff_end {
+                                    schedule_notes_segment(
+                                        ch,
+                                        notes,
+                                        chunk_b0,
+                                        chunk_b1,
+                                        eff_end,
+                                        0,
+                                        chunk_u32,
+                                        chunk,
+                                        beats_per_sample,
+                                    );
+                                } else {
+                                    let wrap_s = (((eff_end - chunk_b0).max(0.0)
+                                        / beats_per_sample)
+                                        .ceil()
+                                        as usize)
+                                        .min(chunk);
+                                    schedule_notes_segment(
+                                        ch,
+                                        notes,
+                                        chunk_b0,
+                                        eff_end,
+                                        eff_end,
+                                        0,
+                                        chunk_u32,
+                                        wrap_s.max(1),
+                                        beats_per_sample,
+                                    );
+                                    schedule_notes_segment(
+                                        ch,
+                                        notes,
+                                        eff_start,
+                                        eff_start + (chunk_b1 - eff_end),
+                                        eff_end,
+                                        wrap_s,
+                                        chunk_u32,
+                                        chunk,
+                                        beats_per_sample,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ev_count = ch.note_event_count;
+            ch.note_events[..ev_count].sort_by_key(|ev| {
+                (
+                    ev.header.time,
+                    if ev.header.type_ == CLAP_EVENT_NOTE_ON {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+            });
+
+            let mut cur_s = 0usize;
+            for ev_i in 0..ev_count {
+                let ev = ch.note_events[ev_i];
+                let ev_time = (ev.header.time as usize).min(chunk);
+                for s in cur_s..ev_time {
+                    let (l, r) = ch.dsp.render_sample(ch.source, ch.sample.as_ref(), sample_rate);
+                    ch.buf_l[s] = l;
+                    ch.buf_r[s] = r;
+                }
+                cur_s = ev_time;
+                if ev.header.type_ == CLAP_EVENT_NOTE_ON {
+                    channel_triggered[ch_idx] = true;
+                    ch.dsp.trigger(ch.source, ev.key as u8, ev.velocity as f32);
+                } else if ev.header.type_ == CLAP_EVENT_NOTE_OFF {
+                    ch.dsp.release(ch.source, ev.key as u8);
+                }
+            }
+            for s in cur_s..chunk {
+                let (l, r) = ch.dsp.render_sample(ch.source, ch.sample.as_ref(), sample_rate);
+                ch.buf_l[s] = l;
+                ch.buf_r[s] = r;
+            }
+
+            if !plugins_suspended {
+                let has_active_notes =
+                    ev_count > 0 || ch.active_roll_notes.iter().any(|n| n.is_some());
+                if has_active_notes {
+                    ch.idle_samples = 0;
+                }
+                let smart_disabled = !has_active_notes && ch.idle_samples > smart_idle_limit;
+
+                if !smart_disabled {
+                    if let Some(inst) = &mut ch.instrument {
+                        if let Some(wires) = wires_opt.as_ref() {
+                            for w in wires.iter() {
+                                if !w.enabled {
+                                    continue;
+                                }
+                                if let ModTargetKind::PluginParam {
+                                    instance_id,
+                                    param_id,
+                                    base_value,
+                                    ..
+                                } = w.target
+                                {
+                                    if instance_id == inst.instance_id() && w.mixer_id < active_mix
+                                    {
+                                        let sv = source_val(
+                                            &st.mixer_tracks[w.mixer_id].mod_sources,
+                                            w.source,
+                                        );
+                                        let is_shaper = matches!(
+                                            w.source,
+                                            ModSourceKind::Shaper1 | ModSourceKind::Shaper2
+                                        );
+                                        let tv = if is_shaper {
+                                            let bi = (sv - 0.5) * 2.0;
+                                            (base_value + bi * w.amount).clamp(0.0, 1.0)
+                                        } else {
+                                            (base_value + sv * w.amount).clamp(0.0, 1.0)
+                                        };
+                                        inst.set_param_rt(param_id, tv as f64);
+                                    }
+                                }
+                            }
+                        }
+                        if effective_playing && st.song_mode {
+                            if let Some(arr) = arr_opt.as_ref() {
+                                let b_now = chunk_b0;
+                                for auc in &arr.automation_clips {
+                                    if b_now >= auc.start_beat
+                                        && b_now < auc.start_beat + auc.duration_beats
+                                    {
+                                        if let AutomationTarget::PluginParam {
+                                            instance_id,
+                                            param_id,
+                                            ..
+                                        } = auc.target
+                                        {
+                                            if instance_id == inst.instance_id() {
+                                                let src_b = if auc.source_beats > 0.01 {
+                                                    auc.source_beats
+                                                } else {
+                                                    auc.duration_beats
+                                                };
+                                                let x = ((auc.offset_beats.max(0.0)
+                                                    + (b_now - auc.start_beat))
+                                                    / src_b.max(0.01))
+                                                .clamp(0.0, 1.0)
+                                                    as f32;
+                                                let norm = eval_automation_points(&auc.points, x);
+                                                let v = (auc.min_val
+                                                    + norm * (auc.max_val - auc.min_val))
+                                                    .clamp(0.0, 1.0);
+                                                inst.set_param_rt(param_id, v as f64);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        heavy_jobs[heavy_count] = ChannelJob {
+                            ch_ptr: ch as *mut ChannelSlot,
+                            chunk,
+                            ev_count,
+                            sample_rate,
+                            eff_bpm,
+                            is_playing: effective_playing,
+                            beat_phase: st.beat_phase,
+                            loop_range: active_loop_opt,
+                        };
+                        heavy_count += 1;
+                    }
+                }
+            }
+        }
+
+        if heavy_count == 1 {
+            let job = heavy_jobs[0];
+            unsafe {
+                let ch = &mut *job.ch_ptr;
+                if let Some(inst) = &mut ch.instrument {
+                    inst.process_stereo(
+                        &mut ch.buf_l[..job.chunk],
+                        &mut ch.buf_r[..job.chunk],
+                        &ch.note_events[..job.ev_count],
+                        job.sample_rate,
+                        job.eff_bpm,
+                        job.is_playing,
+                        job.beat_phase,
+                        true,
+                        job.loop_range,
+                    );
+                }
+            }
+        } else if heavy_count >= 2 {
+            st.pool.execute_jobs(&heavy_jobs[..heavy_count]);
+        }
+
+        for ch_idx in 0..st.channels.len() {
+            if !audible_flags[ch_idx] {
+                continue;
+            }
+            let ch = &mut st.channels[ch_idx];
+            let (pl, pr) = pan_gains(ch.pan);
+            let gl = ch.volume * pl;
+            let gr = ch.volume * pr;
+            let mut ch_peak = 0.0_f32;
+            let target_mix = ch.mixer_track.min(active_mix - 1);
+            let dst = &mut st.mixer_tracks[target_mix];
+
+            for i in 0..chunk {
+                let sl = ch.buf_l[i] * gl;
+                let sr = ch.buf_r[i] * gr;
+                ch_peak = ch_peak.max(sl.abs().max(sr.abs()));
+                dst.buf_l[i] += sl;
+                dst.buf_r[i] += sr;
+            }
+            if ch_peak < 1e-6 {
+                ch.idle_samples = ch.idle_samples.saturating_add(chunk_u32);
+            } else {
+                ch.idle_samples = 0;
+            }
+            ch.env_peak = (ch.env_peak * 0.86).max(ch_peak);
+            TelemetryAtomics::store_f32(&atomics.channel_peaks_bits[ch_idx], ch.env_peak);
+        }
+
+        // 2. Аудио-клипы
+        if effective_playing && st.song_mode {
+            if let Some(arr) = arr_opt.as_ref() {
+                for ac in &arr.audio_clips {
+                    let c_end = ac.start_beat + ac.duration_beats;
+                    let overlaps = if chunk_b1 <= eff_end {
+                        chunk_b0 < c_end && chunk_b1 > ac.start_beat
+                    } else {
+                        let b_wrap = eff_start + (chunk_b1 - eff_end);
+                        (chunk_b0 < c_end && eff_end > ac.start_beat)
+                            || (eff_start < c_end && b_wrap > ac.start_beat)
+                    };
+                    if !overlaps {
+                        continue;
+                    }
+
+                    let src_len = ac.audio.left.len();
+                    if src_len == 0 {
+                        continue;
+                    }
+                    let target_mix = ac.mixer_track.min(active_mix - 1);
+                    let pitch_ratio = 2.0_f64.powf(ac.pitch_cents as f64 / 1200.0);
+                    let vol = ac.volume.clamp(0.0, 1.5);
+                    let dst = &mut st.mixer_tracks[target_mix];
+
+                    for i in 0..chunk {
+                        let raw_b = chunk_b0 + (i as f64) * beats_per_sample;
+                        let b = if raw_b >= eff_end {
+                            eff_start + (raw_b - eff_end).rem_euclid(loop_span)
+                        } else {
+                            raw_b
+                        };
+                        if b >= ac.start_beat && b < c_end {
+                            let elapsed_secs = (ac.offset_beats.max(0.0) + (b - ac.start_beat))
+                                * 60.0
+                                / eff_bpm as f64;
+                            let rem_secs = (c_end - b) * 60.0 / eff_bpm as f64;
+                            let fade_out = (rem_secs / 0.0006).clamp(0.0, 1.0) as f32;
+                            let pos = elapsed_secs * ac.audio.sample_rate as f64 * pitch_ratio;
+                            let idx0 = pos as usize;
+                            if idx0 < src_len {
+                                let l = interp_hermite4(&ac.audio.left, pos);
+                                let r = interp_hermite4(&ac.audio.right, pos);
+                                dst.buf_l[i] += l * vol * fade_out;
+                                dst.buf_r[i] += r * vol * fade_out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Shaper / MIDI Trigger / Macro
+        let mut prev_peaks = [0.0_f32; MAX_MIXER_TRACKS];
+        for m_i in 0..active_mix {
+            prev_peaks[m_i] = st.mixer_tracks[m_i].env_peak;
+        }
+        for m_i in 0..active_mix {
+            let mt = &mut st.mixer_tracks[m_i];
+            let sp = mt.strip_params;
+            let (s1, _) = mt
+                .strip_dsp
+                .shaper1
+                .step_block(st.beat_phase, chunk, sample_rate);
+            let (s2, _) = mt
+                .strip_dsp
+                .shaper2
+                .step_block(st.beat_phase, chunk, sample_rate);
+            let trig_ch = sp.midi_trigger_channel.min(MAX_CHANNELS - 1);
+            mt.strip_dsp.step_midi_env(
+                channel_triggered[trig_ch],
+                sp.midi_release_ms,
+                sample_rate,
+                chunk,
+            );
+            mt.mod_sources[0] = s1;
+            mt.mod_sources[1] = s2;
+            mt.mod_sources[3] = mt.strip_dsp.midi_env.clamp(0.0, 1.0);
+            mt.mod_sources[4] = sp.macro1.clamp(0.0, 1.0);
+            mt.mod_sources[5] = sp.macro2.clamp(0.0, 1.0);
+        }
+
+        // 4. Микшер
+        for order_i in 0..st.mixer_order.len() {
+            let m_idx = st.mixer_order[order_i];
+            if m_idx == 0 || m_idx >= active_mix {
+                continue;
+            }
+
+            let audible = {
+                let mt = &st.mixer_tracks[m_idx];
+                if mt.is_send {
+                    !mt.mute && (!any_send_solo || mt.solo)
+                } else {
+                    !mt.mute && (!any_insert_solo || mt.solo)
+                }
+            };
+
+            if !audible {
+                let mt = &mut st.mixer_tracks[m_idx];
+                mt.buf_l[..chunk].fill(0.0);
+                mt.buf_r[..chunk].fill(0.0);
+                if st.is_recording && !in_count_in && mt.arm && st.rec_post_fx {
+                    if let Some(ref mut prod) = mt.rec_prod {
+                        for _ in 0..chunk {
+                            if prod.slots() >= 2 {
+                                let _ = prod.push(0.0);
+                                let _ = prod.push(0.0);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                mt.env_peak *= 0.85;
+                TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[m_idx], mt.env_peak);
+                if m_idx == inspected_mixer {
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_tracked_hz_bits, 62.0);
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_total_gr_db_bits, 0.0);
+                    for b in 0..6 {
+                        TelemetryAtomics::store_f32(&atomics.inspected_sc_band_cuts_bits[b], 0.0);
+                    }
+                }
+                continue;
+            }
+
+            let has_sig = st.mixer_tracks[m_idx].buf_l[..chunk]
+                .iter()
+                .chain(st.mixer_tracks[m_idx].buf_r[..chunk].iter())
+                .any(|&s| s.abs() > 1e-6);
+            if has_sig {
+                st.mixer_tracks[m_idx].idle_samples = 0;
+            } else {
+                st.mixer_tracks[m_idx].idle_samples =
+                    st.mixer_tracks[m_idx].idle_samples.saturating_add(chunk_u32);
+            }
+            let fx_smart_disabled =
+                !has_sig && st.mixer_tracks[m_idx].idle_samples > (sample_rate * 8.0) as u32;
+            let has_fx = !st.mixer_tracks[m_idx].fx_chain.is_empty();
+            if !has_sig && (!has_fx || fx_smart_disabled) {
+                let mt = &mut st.mixer_tracks[m_idx];
+                if st.is_recording && !in_count_in && mt.arm && st.rec_post_fx {
+                    if let Some(ref mut prod) = mt.rec_prod {
+                        for i in 0..chunk {
+                            if prod.slots() >= 2 {
+                                let l = mt.buf_l[i];
+                                let r = mt.buf_r[i];
+                                let _ = prod.push(if l.is_finite() { l } else { 0.0 });
+                                let _ = prod.push(if r.is_finite() { r } else { 0.0 });
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                mt.env_peak *= 0.85;
+                TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[m_idx], mt.env_peak);
+                if m_idx == inspected_mixer {
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_tracked_hz_bits, 62.0);
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_total_gr_db_bits, 0.0);
+                    for b in 0..6 {
+                        TelemetryAtomics::store_f32(&atomics.inspected_sc_band_cuts_bits[b], 0.0);
+                    }
+                }
+                continue;
+            }
+
+            {
+                let pk_src = st.mixer_tracks[m_idx]
+                    .strip_params
+                    .peak_source_mixer
+                    .min(active_mix - 1);
+                let pk_val = if pk_src == m_idx {
+                    prev_peaks[pk_src]
+                } else {
+                    st.mixer_tracks[pk_src].env_peak
+                };
+                let sp = st.mixer_tracks[m_idx].strip_params;
+                st.mixer_tracks[m_idx].strip_dsp.update_peak_follower(
+                    pk_val.clamp(0.0, 1.5),
+                    sp.peak_attack_ms,
+                    sp.peak_release_ms,
+                    sample_rate,
+                    chunk,
+                );
+                st.mixer_tracks[m_idx].mod_sources[2] =
+                    st.mixer_tracks[m_idx].strip_dsp.peak_env.clamp(0.0, 1.0);
+            }
+
+            {
+                let mt = &mut st.mixer_tracks[m_idx];
+                if !plugins_suspended {
+                    if let Some(wires) = wires_opt.as_ref() {
+                        for dev in &mut mt.fx_chain {
+                            if let TrackDevice::Plugin(plug) = dev {
+                                for w in wires.iter() {
+                                    if !w.enabled || w.mixer_id != m_idx {
+                                        continue;
+                                    }
+                                    if let ModTargetKind::PluginParam {
+                                        instance_id,
+                                        param_id,
+                                        base_value,
+                                        ..
+                                    } = w.target
+                                    {
+                                        if instance_id == plug.instance_id() {
+                                            let sv = source_val(&mt.mod_sources, w.source);
+                                            let is_shaper = matches!(
+                                                w.source,
+                                                ModSourceKind::Shaper1 | ModSourceKind::Shaper2
+                                            );
+                                            let tv = if is_shaper {
+                                                let bi = (sv - 0.5) * 2.0;
+                                                (base_value + bi * w.amount).clamp(0.0, 1.0)
+                                            } else {
+                                                (base_value + sv * w.amount).clamp(0.0, 1.0)
+                                            };
+                                            plug.set_param_rt(param_id, tv as f64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if effective_playing && st.song_mode {
+                        if let Some(arr) = arr_opt.as_ref() {
+                            let b_now = chunk_b0;
+                            for dev in &mut mt.fx_chain {
+                                if let TrackDevice::Plugin(plug) = dev {
+                                    for auc in &arr.automation_clips {
+                                        if b_now >= auc.start_beat
+                                            && b_now < auc.start_beat + auc.duration_beats
+                                        {
+                                            if let AutomationTarget::PluginParam {
+                                                instance_id,
+                                                param_id,
+                                                ..
+                                            } = auc.target
+                                            {
+                                                if instance_id == plug.instance_id() {
+                                                    let src_b = if auc.source_beats > 0.01 {
+                                                        auc.source_beats
+                                                    } else {
+                                                        auc.duration_beats
+                                                    };
+                                                    let x = ((auc.offset_beats.max(0.0)
+                                                        + (b_now - auc.start_beat))
+                                                        / src_b.max(0.01))
+                                                    .clamp(0.0, 1.0)
+                                                        as f32;
+                                                    let norm = eval_automation_points(&auc.points, x);
+                                                    let v = (auc.min_val
+                                                        + norm * (auc.max_val - auc.min_val))
+                                                        .clamp(0.0, 1.0);
+                                                    plug.set_param_rt(param_id, v as f64);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for dev in &mut mt.fx_chain {
+                    match dev {
+                        TrackDevice::Plugin(plug) => {
+                            if !plugins_suspended {
+                                plug.process_stereo(
+                                    &mut mt.buf_l[..chunk],
+                                    &mut mt.buf_r[..chunk],
+                                    &[],
+                                    sample_rate,
+                                    eff_bpm,
+                                    effective_playing,
+                                    st.beat_phase,
+                                    false,
+                                    active_loop_opt,
+                                );
+                            }
+                        }
+                        TrackDevice::Eq(eq) => {
+                            eq.process_in_place(&mut mt.buf_l[..chunk], &mut mt.buf_r[..chunk]);
+                        }
+                        TrackDevice::Reverb(rev) => {
+                            rev.process_in_place(&mut mt.buf_l[..chunk], &mut mt.buf_r[..chunk]);
+                        }
+                    }
+                }
+            }
+
+            let mut sc_cfg = st.mixer_tracks[m_idx].strip_params.sidechain;
+            if effective_playing && st.song_mode {
+                if let Some(arr) = arr_opt.as_ref() {
+                    let b_now = chunk_b0;
+                    for auc in &arr.automation_clips {
+                        if b_now >= auc.start_beat && b_now < auc.start_beat + auc.duration_beats {
+                            if let AutomationTarget::SidechainDepth { mixer_id } = auc.target {
+                                if mixer_id == m_idx {
+                                    let src_b = if auc.source_beats > 0.01 {
+                                        auc.source_beats
+                                    } else {
+                                        auc.duration_beats
+                                    };
+                                    let x = ((auc.offset_beats.max(0.0)
+                                        + (b_now - auc.start_beat))
+                                        / src_b.max(0.01))
+                                    .clamp(0.0, 1.0)
+                                        as f32;
+                                    let norm = eval_automation_points(&auc.points, x);
+                                    let v = (auc.min_val + norm * (auc.max_val - auc.min_val))
+                                        .clamp(0.0, 1.0);
+                                    sc_cfg.depth = v;
+                                    sc_cfg.enabled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sc_src = sc_cfg.source_mixer;
+            if sc_cfg.enabled && sc_src > 0 && sc_src < active_mix && sc_src != m_idx {
+                let sc_tel = if sc_src < m_idx {
+                    let (left, right) = st.mixer_tracks.split_at_mut(m_idx);
+                    let src_mt = &left[sc_src];
+                    let dst_mt = &mut right[0];
+                    dst_mt.strip_dsp.sc_ducker.process_block(
+                        &sc_cfg,
+                        &src_mt.buf_l[..chunk],
+                        &src_mt.buf_r[..chunk],
+                        &mut dst_mt.buf_l[..chunk],
+                        &mut dst_mt.buf_r[..chunk],
+                        sample_rate,
+                    )
+                } else {
+                    let (left, right) = st.mixer_tracks.split_at_mut(sc_src);
+                    let dst_mt = &mut left[m_idx];
+                    let src_mt = &right[0];
+                    dst_mt.strip_dsp.sc_ducker.process_block(
+                        &sc_cfg,
+                        &src_mt.buf_l[..chunk],
+                        &src_mt.buf_r[..chunk],
+                        &mut dst_mt.buf_l[..chunk],
+                        &mut dst_mt.buf_r[..chunk],
+                        sample_rate,
+                    )
+                };
+
+                if m_idx == inspected_mixer {
+                    TelemetryAtomics::store_f32(
+                        &atomics.inspected_sc_tracked_hz_bits,
+                        sc_tel.tracked_hz,
+                    );
+                    TelemetryAtomics::store_f32(
+                        &atomics.inspected_sc_total_gr_db_bits,
+                        sc_tel.total_gr_db,
+                    );
+                    for b in 0..6 {
+                        TelemetryAtomics::store_f32(
+                            &atomics.inspected_sc_band_cuts_bits[b],
+                            sc_tel.band_cuts_db[b],
+                        );
+                    }
+                }
+            } else if m_idx == inspected_mixer {
+                TelemetryAtomics::store_f32(&atomics.inspected_sc_tracked_hz_bits, 62.0);
+                TelemetryAtomics::store_f32(&atomics.inspected_sc_total_gr_db_bits, 0.0);
+                for b in 0..6 {
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_band_cuts_bits[b], 0.0);
+                }
+            }
+
+            let mut routes_buf = [(0usize, 0.0_f32); 32];
+            let mut route_count = 0usize;
+            {
+                let mt = &mut st.mixer_tracks[m_idx];
+                let sp = mt.strip_params;
+                let mut trem_cfg = sp.tremolo;
+                let mut strip_gain = 1.0_f32;
+                let mut pan_eff = mt.pan;
+                let mut cutoff_oct = 0.0_f32;
+                let mut cutoff_override: Option<f32> = None;
+                let mut reso_eff = sp.filter_reso;
+                let mut width_eff = sp.stereo_width;
+                let mut drive_eff = sp.drive;
+                let mut has_filter_wire = false;
+                let mut has_filter_auto = false;
+                let mut auto_vol: Option<f32> = None;
+                let mut auto_pan: Option<f32> = None;
+                let mut send_mods = [0.0_f32; 32];
+                let mut send_over: [Option<f32>; 32] = [None; 32];
+
+                if let Some(wires) = wires_opt.as_ref() {
+                    for w in wires.iter() {
+                        if !w.enabled || w.mixer_id != m_idx {
+                            continue;
+                        }
+                        let sv = source_val(&mt.mod_sources, w.source);
+                        let is_shaper =
+                            matches!(w.source, ModSourceKind::Shaper1 | ModSourceKind::Shaper2);
+                        match w.target {
+                            ModTargetKind::StripVolume => {
+                                if is_shaper {
+                                    let is_sync = if w.source == ModSourceKind::Shaper1 {
+                                        mt.strip_dsp.shaper1.sync_bpm
+                                    } else {
+                                        mt.strip_dsp.shaper2.sync_bpm
+                                    };
+                                    if effective_playing || !is_sync {
+                                        let depth = w.amount.abs().clamp(0.0, 1.0);
+                                        strip_gain *= 1.0 - depth * (1.0 - sv);
+                                    }
+                                } else {
+                                    strip_gain *= (1.0 + sv * w.amount).clamp(0.0, 2.0);
+                                }
+                            }
+                            ModTargetKind::StripPan => {
+                                let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                pan_eff += bi * w.amount;
+                            }
+                            ModTargetKind::FilterCutoff => {
+                                has_filter_wire = true;
+                                let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                cutoff_oct += bi * w.amount * 5.0;
+                            }
+                            ModTargetKind::FilterReso => {
+                                has_filter_wire = true;
+                                reso_eff += sv * w.amount * 0.6;
+                            }
+                            ModTargetKind::StereoWidth => {
+                                let bi = if is_shaper { (sv - 0.5) * 2.0 } else { sv };
+                                width_eff += bi * w.amount;
+                            }
+                            ModTargetKind::Drive => {
+                                drive_eff += sv * w.amount;
+                            }
+                            ModTargetKind::SendAmount { send_index } => {
+                                if send_index < send_mods.len() {
+                                    send_mods[send_index] += sv * w.amount;
+                                }
+                            }
+                            ModTargetKind::PluginParam { .. } => {}
+                        }
+                    }
+                }
+
+                if effective_playing && st.song_mode {
+                    if let Some(arr) = arr_opt.as_ref() {
+                        let b_now = chunk_b0;
+                        for auc in &arr.automation_clips {
+                            if b_now < auc.start_beat || b_now >= auc.start_beat + auc.duration_beats
+                            {
+                                continue;
+                            }
+                            let src_b = if auc.source_beats > 0.01 {
+                                auc.source_beats
+                            } else {
+                                auc.duration_beats
+                            };
+                            let x = ((auc.offset_beats.max(0.0) + (b_now - auc.start_beat))
+                                / src_b.max(0.01))
+                            .clamp(0.0, 1.0) as f32;
+                            let norm = eval_automation_points(&auc.points, x);
+                            let val = auc.min_val + norm * (auc.max_val - auc.min_val);
+                            match auc.target {
+                                AutomationTarget::MixerVolume { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    auto_vol = Some(val.clamp(0.0, 1.3));
+                                }
+                                AutomationTarget::MixerPan { mixer_id } if mixer_id == m_idx => {
+                                    auto_pan = Some((val * 2.0 - 1.0).clamp(-1.0, 1.0));
+                                }
+                                AutomationTarget::StripFilterCutoff { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    has_filter_auto = true;
+                                    cutoff_override = Some(
+                                        (20.0 * 1000.0_f32.powf(val.clamp(0.0, 1.0)))
+                                            .clamp(20.0, 20000.0),
+                                    );
+                                }
+                                AutomationTarget::StripFilterReso { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    has_filter_auto = true;
+                                    reso_eff = (val * 0.92).clamp(0.0, 0.94);
+                                }
+                                AutomationTarget::StripWidth { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    width_eff = (val * 2.0).clamp(0.0, 2.0);
+                                }
+                                AutomationTarget::StripDrive { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    drive_eff = val.clamp(0.0, 1.0);
+                                }
+                                AutomationTarget::TremoloDepth { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    trem_cfg.depth = val.clamp(0.0, 1.0);
+                                    trem_cfg.enabled = true;
+                                }
+                                AutomationTarget::TremoloPan { mixer_id }
+                                    if mixer_id == m_idx =>
+                                {
+                                    trem_cfg.pan_depth = val.clamp(0.0, 1.0);
+                                    trem_cfg.enabled = true;
+                                }
+                                AutomationTarget::SendAmount {
+                                    mixer_id,
+                                    send_index,
+                                } if mixer_id == m_idx => {
+                                    if send_index < send_over.len() {
+                                        send_over[send_index] = Some(val.clamp(0.0, 1.5));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                let base_vol = auto_vol.unwrap_or(mt.volume);
+                let base_pan = auto_pan.unwrap_or(pan_eff);
+                let cutoff_eff = cutoff_override.unwrap_or_else(|| {
+                    (sp.filter_cutoff * 2.0_f32.powf(cutoff_oct)).clamp(20.0, 20000.0)
+                });
+
+                mt.strip_dsp.process_audio(
+                    &mut mt.buf_l[..chunk],
+                    &mut mt.buf_r[..chunk],
+                    sample_rate,
+                    sp.filter_enabled || has_filter_wire || has_filter_auto,
+                    sp.filter_is_hp,
+                    cutoff_eff,
+                    reso_eff.clamp(0.0, 0.94),
+                    sp.mono_bass,
+                    sp.mono_bass_hz,
+                    width_eff.clamp(0.0, 2.0),
+                    drive_eff.clamp(0.0, 1.0),
+                    base_vol * strip_gain.clamp(0.0, 2.0),
+                    base_pan.clamp(-1.0, 1.0),
+                    &trem_cfg,
+                    effective_playing,
+                    st.beat_phase,
+                    eff_bpm,
+                );
+
+                if st.is_recording && !in_count_in && mt.arm && st.rec_post_fx {
+                    if let Some(ref mut prod) = mt.rec_prod {
+                        for i in 0..chunk {
+                            if prod.slots() >= 2 {
+                                let l = mt.buf_l[i];
+                                let r = mt.buf_r[i];
+                                let _ = prod.push(if l.is_finite() { l } else { 0.0 });
+                                let _ = prod.push(if r.is_finite() { r } else { 0.0 });
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if m_idx == inspected_mixer {
+                    for i in 0..chunk {
+                        let _ = fft_prod.push((mt.buf_l[i] + mt.buf_r[i]) * 0.5);
+                    }
+                }
+
+                let mut m_peak = 0.0_f32;
+                for i in 0..chunk {
+                    m_peak = m_peak.max(mt.buf_l[i].abs().max(mt.buf_r[i].abs()));
+                }
+                if m_peak >= 1e-6 {
+                    mt.idle_samples = 0;
+                }
+                mt.env_peak = (mt.env_peak * 0.86).max(m_peak);
+                TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[m_idx], mt.env_peak);
+
+                for (r_idx, r) in mt.routes.iter().enumerate() {
+                    let base_r = if r_idx < send_over.len() {
+                        send_over[r_idx].unwrap_or(r.amount)
+                    } else {
+                        r.amount
+                    };
+                    let amt = (base_r
+                        + if r_idx < send_mods.len() {
+                            send_mods[r_idx]
+                        } else {
+                            0.0
+                        })
+                    .clamp(0.0, 1.5);
+                    if r.enabled
+                        && amt > 0.0001
+                        && r.target_id < active_mix
+                        && r.target_id != m_idx
+                        && route_count < routes_buf.len()
+                    {
+                        routes_buf[route_count] = (r.target_id, amt);
+                        route_count += 1;
+                    }
+                }
+            }
+
+            for &(target_id, amount) in &routes_buf[..route_count] {
+                if target_id < m_idx {
+                    let (left, right) = st.mixer_tracks.split_at_mut(m_idx);
+                    let dst = &mut left[target_id];
+                    let src = &right[0];
+                    for i in 0..chunk {
+                        dst.buf_l[i] += src.buf_l[i] * amount;
+                        dst.buf_r[i] += src.buf_r[i] * amount;
+                    }
+                } else {
+                    let (left, right) = st.mixer_tracks.split_at_mut(target_id);
+                    let src = &left[m_idx];
+                    let dst = &mut right[0];
+                    for i in 0..chunk {
+                        dst.buf_l[i] += src.buf_l[i] * amount;
+                        dst.buf_r[i] += src.buf_r[i] * amount;
+                    }
+                }
+            }
+        }
+
+        // 5. Master
+        let mut master_auto_vol: Option<f32> = None;
+        let any_mon = has_live_input
+            && (in_mon_mix < active_mix
+                || st.mixer_tracks[1..active_mix].iter().any(|m| {
+                    m.monitor_mode == 2
+                        || (m.monitor_mode == 1
+                            && (!effective_playing || (st.is_recording && m.arm)))
+                }));
+        let skip_master_heavy = st.low_latency_monitor && any_mon;
+
+        {
+            let master = &mut st.mixer_tracks[0];
+            if !plugins_suspended && effective_playing && st.song_mode {
+                if let Some(arr) = arr_opt.as_ref() {
+                    let b_now = chunk_b0;
+                    for dev in &mut master.fx_chain {
+                        if let TrackDevice::Plugin(plug) = dev {
+                            for auc in &arr.automation_clips {
+                                if b_now >= auc.start_beat
+                                    && b_now < auc.start_beat + auc.duration_beats
+                                {
+                                    if let AutomationTarget::PluginParam {
+                                        instance_id,
+                                        param_id,
+                                        ..
+                                    } = auc.target
+                                    {
+                                        if instance_id == plug.instance_id() {
+                                            let src_b = if auc.source_beats > 0.01 {
+                                                auc.source_beats
+                                            } else {
+                                                auc.duration_beats
+                                            };
+                                            let x = ((auc.offset_beats.max(0.0)
+                                                + (b_now - auc.start_beat))
+                                                / src_b.max(0.01))
+                                            .clamp(0.0, 1.0)
+                                                as f32;
+                                            let norm = eval_automation_points(&auc.points, x);
+                                            let v = (auc.min_val
+                                                + norm * (auc.max_val - auc.min_val))
+                                                .clamp(0.0, 1.0);
+                                            plug.set_param_rt(param_id, v as f64);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for dev in &mut master.fx_chain {
+                match dev {
+                    TrackDevice::Plugin(plug) => {
+                        if !plugins_suspended && !skip_master_heavy {
+                            plug.process_stereo(
+                                &mut master.buf_l[..chunk],
+                                &mut master.buf_r[..chunk],
+                                &[],
+                                sample_rate,
+                                eff_bpm,
+                                effective_playing,
+                                st.beat_phase,
+                                false,
+                                active_loop_opt,
+                            );
+                        }
+                    }
+                    TrackDevice::Eq(eq) => {
+                        eq.process_in_place(&mut master.buf_l[..chunk], &mut master.buf_r[..chunk]);
+                    }
+                    TrackDevice::Reverb(rev) => {
+                        rev.process_in_place(
+                            &mut master.buf_l[..chunk],
+                            &mut master.buf_r[..chunk],
+                        );
+                    }
+                }
+            }
+
+            let sp = master.strip_params;
+            let mut trem_cfg = sp.tremolo;
+            let mut pan_eff = master.pan;
+            let mut cutoff_eff = sp.filter_cutoff;
+            let mut reso_eff = sp.filter_reso;
+            let mut width_eff = sp.stereo_width;
+            let mut drive_eff = sp.drive;
+            let mut has_filter_auto = false;
+
+            if effective_playing && st.song_mode {
+                if let Some(arr) = arr_opt.as_ref() {
+                    let b_now = chunk_b0;
+                    for auc in &arr.automation_clips {
+                        if b_now < auc.start_beat || b_now >= auc.start_beat + auc.duration_beats {
+                            continue;
+                        }
+                        let src_b = if auc.source_beats > 0.01 {
+                            auc.source_beats
+                        } else {
+                            auc.duration_beats
+                        };
+                        let x = ((auc.offset_beats.max(0.0) + (b_now - auc.start_beat))
+                            / src_b.max(0.01))
+                        .clamp(0.0, 1.0) as f32;
+                        let norm = eval_automation_points(&auc.points, x);
+                        let val = auc.min_val + norm * (auc.max_val - auc.min_val);
+                        match auc.target {
+                            AutomationTarget::MixerVolume { mixer_id: 0 } => {
+                                master_auto_vol = Some(val.clamp(0.0, 1.3));
+                            }
+                            AutomationTarget::MixerPan { mixer_id: 0 } => {
+                                pan_eff = (val * 2.0 - 1.0).clamp(-1.0, 1.0);
+                            }
+                            AutomationTarget::StripFilterCutoff { mixer_id: 0 } => {
+                                has_filter_auto = true;
+                                cutoff_eff = (20.0 * 1000.0_f32.powf(val.clamp(0.0, 1.0)))
+                                    .clamp(20.0, 20000.0);
+                            }
+                            AutomationTarget::StripFilterReso { mixer_id: 0 } => {
+                                has_filter_auto = true;
+                                reso_eff = (val * 0.92).clamp(0.0, 0.94);
+                            }
+                            AutomationTarget::StripWidth { mixer_id: 0 } => {
+                                width_eff = (val * 2.0).clamp(0.0, 2.0);
+                            }
+                            AutomationTarget::StripDrive { mixer_id: 0 } => {
+                                drive_eff = val.clamp(0.0, 1.0);
+                            }
+                            AutomationTarget::TremoloDepth { mixer_id: 0 } => {
+                                trem_cfg.depth = val.clamp(0.0, 1.0);
+                                trem_cfg.enabled = true;
+                            }
+                            AutomationTarget::TremoloPan { mixer_id: 0 } => {
+                                trem_cfg.pan_depth = val.clamp(0.0, 1.0);
+                                trem_cfg.enabled = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            master.strip_dsp.process_audio(
+                &mut master.buf_l[..chunk],
+                &mut master.buf_r[..chunk],
+                sample_rate,
+                sp.filter_enabled || has_filter_auto,
+                sp.filter_is_hp,
+                cutoff_eff,
+                reso_eff,
+                sp.mono_bass,
+                sp.mono_bass_hz,
+                width_eff,
+                drive_eff,
+                1.0,
+                pan_eff,
+                &trem_cfg,
+                effective_playing,
+                st.beat_phase,
+                eff_bpm,
+            );
+
+            let mp_cfg = master.strip_params.master_polish;
+            master.strip_dsp.master_polish.process_block(
+                &mp_cfg,
+                &mut master.buf_l[..chunk],
+                &mut master.buf_r[..chunk],
+                sample_rate,
+            );
+
+            if st.is_recording && !in_count_in && master.arm {
+                if let Some(ref mut prod) = master.rec_prod {
+                    for i in 0..chunk {
+                        if prod.slots() >= 2 {
+                            let l = if master.mute { 0.0 } else { master.buf_l[i] };
+                            let r = if master.mute { 0.0 } else { master.buf_r[i] };
+                            let _ = prod.push(if l.is_finite() { l } else { 0.0 });
+                            let _ = prod.push(if r.is_finite() { r } else { 0.0 });
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if inspected_mixer == 0 {
+                for i in 0..chunk {
+                    let _ = fft_prod.push((master.buf_l[i] + master.buf_r[i]) * 0.5);
+                }
+                TelemetryAtomics::store_f32(&atomics.inspected_sc_tracked_hz_bits, 62.0);
+                TelemetryAtomics::store_f32(&atomics.inspected_sc_total_gr_db_bits, 0.0);
+                for b in 0..6 {
+                    TelemetryAtomics::store_f32(&atomics.inspected_sc_band_cuts_bits[b], 0.0);
+                }
+            }
+        }
+
+        if let Some(prev) = st.preview_audio.as_ref() {
+            let plen = prev.left.len();
+            let step = prev.sample_rate as f64 / sample_rate as f64;
+            let master = &mut st.mixer_tracks[0];
+            let mut finished = false;
+            for i in 0..chunk {
+                let idx0 = st.preview_pos as usize;
+                if idx0 >= plen {
+                    finished = true;
+                    break;
+                }
+                let l = interp_hermite4(&prev.left, st.preview_pos);
+                let r = interp_hermite4(&prev.right, st.preview_pos);
+                master.buf_l[i] += l * 0.8;
+                master.buf_r[i] += r * 0.8;
+                st.preview_pos += step;
+            }
+            if finished {
+                if let Some(old) = st.preview_audio.take() {
+                    let _ = ret_aud_prod.push(old);
+                }
+                st.preview_pos = 0.0;
+            }
+        }
+
+        if in_count_in {
+            let prev_ci = st.count_in_beats_left;
+            let next_ci = (prev_ci - chunk_beats).max(0.0);
+            let rem_beat = next_ci.ceil() as i64;
+            if rem_beat > 0 && rem_beat != st.last_metro_beat {
+                st.metro_freq = if rem_beat % 4 == 0 { 1600.0 } else { 1050.0 };
+                st.metro_phase = 0.0;
+                st.metro_env = 0.42;
+                st.last_metro_beat = rem_beat;
+            }
+            st.count_in_beats_left = next_ci;
+            if next_ci <= 0.0 {
+                st.is_playing = true;
+                st.last_metro_beat = -1;
+                for ch in &mut st.channels {
+                    ch.idle_samples = 0;
+                }
+                for mt in &mut st.mixer_tracks[..active_mix] {
+                    mt.idle_samples = 0;
+                }
+            }
+        } else if st.metronome_enabled && effective_playing {
+            let cur_beat_i = chunk_b0.floor() as i64;
+            if cur_beat_i != st.last_metro_beat {
+                st.last_metro_beat = cur_beat_i;
+                st.metro_freq = if cur_beat_i.rem_euclid(4) == 0 {
+                    1600.0
+                } else {
+                    1050.0
+                };
+                st.metro_phase = 0.0;
+                st.metro_env = 0.36;
+            }
+        }
+
+        if st.metro_env > 0.0005 {
+            let master = &mut st.mixer_tracks[0];
+            let phase_inc = std::f32::consts::TAU * st.metro_freq / sample_rate;
+            let decay = (-1.0 / (0.022 * sample_rate)).exp();
+            for i in 0..chunk {
+                let click = st.metro_phase.sin() * st.metro_env;
+                st.metro_phase = (st.metro_phase + phase_inc) % std::f32::consts::TAU;
+                st.metro_env *= decay;
+                master.buf_l[i] += click;
+                master.buf_r[i] += click;
+            }
+        }
+
+        if effective_playing {
+            st.beat_phase = if chunk_b1 >= eff_end {
+                eff_start + (chunk_b1 - eff_end).rem_euclid(loop_span)
+            } else {
+                chunk_b1
+            };
+        }
+
+        let master = &mut st.mixer_tracks[0];
+        let mut master_peak = 0.0_f32;
+        for i in 0..chunk {
+            st.smoothed_gain += (st.master_gain - st.smoothed_gain) * 0.002;
+            let eff_gain = st.smoothed_gain * master_auto_vol.unwrap_or(master.volume);
+            let l = if master.mute {
+                0.0
+            } else {
+                (master.buf_l[i] * eff_gain).clamp(-0.995, 0.995)
+            };
+            let r = if master.mute {
+                0.0
+            } else {
+                (master.buf_r[i] * eff_gain).clamp(-0.995, 0.995)
+            };
+
+            block_peak_l = block_peak_l.max(l.abs());
+            block_peak_r = block_peak_r.max(r.abs());
+            master_peak = master_peak.max(l.abs().max(r.abs()));
+
+            out_l[offset + i] = l;
+            out_r[offset + i] = r;
+
+            if ((offset + i) & 1) == 0 {
+                let _ = scope_prod.push((l + r) * 0.5);
+            }
+        }
+        master.env_peak = (master.env_peak * 0.86).max(master_peak);
+        TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[0], master.env_peak);
+
+        offset += chunk;
+    }
+
+    st.arrangement = arr_opt;
+    st.mod_wires = wires_opt;
+
+    *env_peak_l = (*env_peak_l * 0.88).max(block_peak_l);
+    *env_peak_r = (*env_peak_r * 0.88).max(block_peak_r);
+
+    let prev_in_l = TelemetryAtomics::load_f32(&atomics.input_peak_l_bits);
+    let prev_in_r = TelemetryAtomics::load_f32(&atomics.input_peak_r_bits);
+    TelemetryAtomics::store_f32(&atomics.input_peak_l_bits, (prev_in_l * 0.84).max(in_pk_l));
+    TelemetryAtomics::store_f32(&atomics.input_peak_r_bits, (prev_in_r * 0.84).max(in_pk_r));
+
+    let elapsed_secs = cb_start.elapsed().as_secs_f32();
+    let budget_secs = total_frames as f32 / sample_rate;
+    let instant_cpu = ((elapsed_secs / budget_secs) * 100.0).clamp(0.0, 100.0);
+    *smoothed_cpu = *smoothed_cpu * 0.9 + instant_cpu * 0.1;
+
+    let latency_ms = (total_frames as f32 / sample_rate) * 1000.0;
+    let step_now = if st.is_playing {
+        ((st.beat_phase * 4.0).floor() as i32).rem_euclid(MAX_STEPS as i32)
+    } else {
+        -1
+    };
+
+    atomics.is_playing.store(st.is_playing, Ordering::Relaxed);
+    atomics.is_recording.store(st.is_recording, Ordering::Relaxed);
+    TelemetryAtomics::store_f32(&atomics.count_in_beats_bits, st.count_in_beats_left as f32);
+    atomics.song_mode.store(st.song_mode, Ordering::Relaxed);
+    atomics.current_step.store(step_now, Ordering::Relaxed);
+    atomics.buffer_size.store(total_frames as u32, Ordering::Relaxed);
+    TelemetryAtomics::store_f32(&atomics.latency_ms_bits, latency_ms);
+    TelemetryAtomics::store_f32(&atomics.cpu_load_bits, *smoothed_cpu);
+    TelemetryAtomics::store_f32(&atomics.peak_l_bits, *env_peak_l);
+    TelemetryAtomics::store_f32(&atomics.peak_r_bits, *env_peak_r);
+    TelemetryAtomics::store_f64(&atomics.playhead_beats_bits, st.beat_phase);
 }

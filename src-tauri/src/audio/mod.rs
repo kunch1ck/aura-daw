@@ -5,3 +5,5 @@ pub mod engine;
 pub mod fft;
 pub mod protocol;
 pub mod modulation;
+pub mod wasapi_custom;
+pub mod recorder;

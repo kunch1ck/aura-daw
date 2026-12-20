@@ -26,6 +26,10 @@ fn default_eighty_five() -> f32 {
     0.85
 }
 
+fn default_four() -> f64 {
+    4.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BuiltinSource {
     None,
@@ -80,6 +84,8 @@ pub struct PlaylistClip {
     pub lane: usize,
     pub start_beat: f64,
     pub duration_beats: f64,
+    #[serde(default)]
+    pub offset_beats: f64,
 }
 
 #[derive(Clone)]
@@ -87,6 +93,7 @@ pub struct RtAudioClip {
     pub lane: usize,
     pub start_beat: f64,
     pub duration_beats: f64,
+    pub offset_beats: f64,
     pub mixer_track: usize,
     pub volume: f32,
     pub pitch_cents: f32,
@@ -114,6 +121,10 @@ pub struct AudioClipDto {
     pub lane: usize,
     pub start_beat: f64,
     pub duration_beats: f64,
+    #[serde(default)]
+    pub offset_beats: f64,
+    #[serde(default)]
+    pub source_beats: f64,
     pub color: String,
     #[serde(default)]
     pub mixer_track: usize,
@@ -166,12 +177,13 @@ pub struct AutomationClipDto {
     pub lane: usize,
     pub start_beat: f64,
     pub duration_beats: f64,
+    #[serde(default)]
+    pub offset_beats: f64,
+    #[serde(default)]
+    pub source_beats: f64,
     pub target: AutomationTarget,
-    #[serde(default)]
     pub min_val: f32,
-    #[serde(default = "default_one")]
     pub max_val: f32,
-    #[serde(default)]
     pub points: Vec<AutomationPoint>,
 }
 
@@ -346,6 +358,12 @@ pub struct MixerTrackDto {
     pub fx_chain: Vec<FxDeviceDto>,
     #[serde(default)]
     pub strip: ChannelStripConfig,
+    #[serde(default)]
+    pub arm: bool,
+    #[serde(default)]
+    pub monitor_mode: u8, // 0 = Off, 1 = Auto, 2 = In
+    #[serde(default)]
+    pub input_source: u8, // 0 = Stereo, 1 = Mono In1, 2 = Mono In2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +378,12 @@ pub struct ProjectSnapshotDto {
     pub automation_clips: Vec<AutomationClipDto>,
     pub active_pattern_id: usize,
     pub song_mode: bool,
+    #[serde(default)]
+    pub loop_enabled: bool,
+    #[serde(default)]
+    pub loop_start: f64,
+    #[serde(default = "default_four")]
+    pub loop_end: f64,
     #[serde(default)]
     pub mod_wires: Vec<ModWireDto>,
 }
@@ -384,7 +408,31 @@ pub enum AudioCommand {
     SeekBeats(f64),
     PlayPreview(Arc<DecodedAudio>),
     StopPreview,
-
+    SetMixerArm {
+        mixer_id: usize,
+        arm: bool,
+    },
+    SetMixerMonitor {
+        mixer_id: usize,
+        monitor_mode: u8,
+        input_source: u8,
+    },
+    SetMetronome {
+        enabled: bool,
+        count_in_bars: u8,
+    },
+    SetLowLatencyMonitor(bool),
+    SetRecPostFx(bool),
+    StartRecording {
+        tracks: Vec<(usize, rtrb::Producer<f32>)>,
+        count_in_beats: f64,
+    },
+    StopRecording,
+    SetLoopRange {
+        start_beat: f64,
+        end_beat: f64,
+        enabled: bool,
+    },
     AddChannel {
         channel_id: usize,
         source: BuiltinSource,
@@ -484,8 +532,11 @@ pub enum AudioCommand {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDeviceInfo {
+    pub id: String,
     pub name: String,
     pub is_default: bool,
+    pub sample_rate: u32,
+    pub min_shared_frames: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -493,12 +544,57 @@ pub struct AudioConfigStatus {
     pub available_drivers: Vec<String>,
     pub asio_compiled: bool,
     pub driver_name: String,
+    pub device_id: String,
     pub device_name: String,
     pub sample_rate: u32,
     pub buffer_size: u32,
+    pub min_hw_frames: u32,
     pub latency_ms: f32,
     pub available_devices: Vec<AudioDeviceInfo>,
+    pub available_inputs: Vec<AudioDeviceInfo>,
+    pub input_enabled: bool,
+    pub input_device_id: String,
+    pub input_device_name: String,
+    pub input_loopback: bool,
+    pub input_exclusive: bool,
+    pub input_sample_rate: u32,
+    pub input_buffer_size: u32,
+    pub input_channel_mode: usize,
+    pub input_monitor_mixer: Option<usize>,
+    pub input_gain: f32,
+    pub mirror_enabled: bool,
+    pub mirror_device_id: String,
+    pub mirror_device_name: String,
+    pub mirror_volume: f32,
+    pub mirror_sample_rate: u32,
+    pub mirror_buffer_size: u32,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioLiveMeters {
+    pub input_peak_l: f32,
+    pub input_peak_r: f32,
+    pub input_drift_ppm: f32,
+    pub mirror_drift_ppm: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveRecClipDto {
+    pub mixer_id: usize,
+    pub lane: usize,
+    pub start_beat: f64,
+    pub duration_beats: f64,
+    pub peaks_min: Vec<f32>,
+    pub peaks_max: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingPollDto {
+    pub is_recording: bool,
+    pub count_in_beats_left: f32,
+    pub live_clips: Vec<LiveRecClipDto>,
+    pub finished_clips: Vec<AudioClipDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -539,6 +635,16 @@ pub struct TelemetryAtomics {
     pub inspected_sc_tracked_hz_bits: AtomicU32,
     pub inspected_sc_total_gr_db_bits: AtomicU32,
     pub inspected_sc_band_cuts_bits: [AtomicU32; 6],
+    pub input_peak_l_bits: AtomicU32,
+    pub input_peak_r_bits: AtomicU32,
+    pub input_drift_ppm_bits: AtomicU32,
+    pub mirror_drift_ppm_bits: AtomicU32,
+    pub input_gain_bits: AtomicU32,
+    pub input_channel_mode: AtomicUsize,
+    pub input_monitor_mixer: AtomicUsize,
+    pub mirror_gain_bits: AtomicU32,
+    pub is_recording: AtomicBool,
+    pub count_in_beats_bits: AtomicU32,
 }
 
 impl TelemetryAtomics {
@@ -562,6 +668,16 @@ impl TelemetryAtomics {
             inspected_sc_tracked_hz_bits: AtomicU32::new(62.0_f32.to_bits()),
             inspected_sc_total_gr_db_bits: AtomicU32::new(0),
             inspected_sc_band_cuts_bits: std::array::from_fn(|_| AtomicU32::new(0)),
+            input_peak_l_bits: AtomicU32::new(0),
+            input_peak_r_bits: AtomicU32::new(0),
+            input_drift_ppm_bits: AtomicU32::new(0),
+            mirror_drift_ppm_bits: AtomicU32::new(0),
+            input_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            input_channel_mode: AtomicUsize::new(0),
+            input_monitor_mixer: AtomicUsize::new(usize::MAX),
+            mirror_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            is_recording: AtomicBool::new(false),
+            count_in_beats_bits: AtomicU32::new(0)
         }
     }
 

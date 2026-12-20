@@ -30,6 +30,7 @@ export interface PlaylistClip {
   lane: number;
   start_beat: number;
   duration_beats: number;
+  offset_beats?: number;
 }
 
 export type DragPayload =
@@ -43,6 +44,8 @@ export interface AudioClipInfo {
   lane: number;
   start_beat: number;
   duration_beats: number;
+  offset_beats?: number;
+  source_beats?: number;
   color: string;
   mixer_track?: number;
   volume?: number;
@@ -79,6 +82,8 @@ export interface AutomationClipInfo {
   lane: number;
   start_beat: number;
   duration_beats: number;
+  offset_beats?: number;
+  source_beats?: number;
   target: AutomationTarget;
   min_val: number;
   max_val: number;
@@ -159,23 +164,74 @@ export interface ProjectSnapshot {
   automation_clips?: AutomationClipInfo[];
   active_pattern_id: number;
   song_mode: boolean;
+  loop_enabled?: boolean;
+  loop_start?: number;
+  loop_end?: number;
+}
+
+export interface LoopRange {
+  enabled: boolean;
+  startBeat: number;
+  endBeat: number;
 }
 
 export interface AudioDeviceInfo {
+  id: string;
   name: string;
   is_default: boolean;
+  sample_rate: number;
+  min_shared_frames: number;
 }
 
 export interface AudioConfigStatus {
   available_drivers: string[];
   asio_compiled: boolean;
   driver_name: string;
+  device_id: string;
   device_name: string;
   sample_rate: number;
   buffer_size: number;
+  min_hw_frames: number;
   latency_ms: number;
   available_devices: AudioDeviceInfo[];
+  available_inputs: AudioDeviceInfo[];
+  input_enabled: boolean;
+  input_device_id: string;
+  input_device_name: string;
+  input_loopback: boolean;
+  input_exclusive: boolean;
+  input_sample_rate: number;
+  input_buffer_size: number;
+  input_channel_mode: number;
+  input_monitor_mixer: number | null;
+  input_gain: number;
+  mirror_enabled: boolean;
+  mirror_device_id: string;
+  mirror_device_name: string;
+  mirror_volume: number;
+  mirror_sample_rate: number;
+  mirror_buffer_size: number;
   error: string | null;
+}
+
+export interface AudioLiveMeters {
+  input_peak_l: number;
+  input_peak_r: number;
+  input_drift_ppm: number;
+  mirror_drift_ppm: number;
+}
+
+export interface AudioConfigRequest {
+  driver_name?: string;
+  device_id?: string;
+  device_name?: string;
+  buffer_size?: number;
+  input_enabled?: boolean;
+  input_device_id?: string;
+  input_loopback?: boolean;
+  input_exclusive?: boolean;
+  mirror_enabled?: boolean;
+  mirror_device_id?: string;
 }
 
 export interface DiscoveredPlugin {
@@ -233,3 +289,15 @@ export function getPatternAutoLengthBeats(pattern: PatternData | undefined): num
   if (maxEnd <= 0.0001) return 4;
   return Math.max(1, Math.ceil((maxEnd - 1e-5) / 4)) * 4;
 }
+
+export type GlobalClipboardData =
+  | {
+      kind: 'notes';
+      notes: PianoNote[];
+    }
+  | {
+      kind: 'playlist';
+      patterns: PlaylistClip[];
+      audio: AudioClipInfo[];
+      automation: AutomationClipInfo[];
+    };

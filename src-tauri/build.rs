@@ -17,6 +17,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=cpp/vst3_bridge.h");
     println!("cargo:rerun-if-changed=cpp/vst3_bridge.cpp");
+    println!("cargo:rerun-if-changed=cpp/wasapi_bridge.h");
+    println!("cargo:rerun-if-changed=cpp/wasapi_bridge.cpp");
 
     let sdk_sources = [
         "pluginterfaces/base/conststringtable.cpp",
@@ -67,6 +69,7 @@ fn main() {
         .warnings(false);
 
     build.file("cpp/vst3_bridge.cpp");
+    build.file("cpp/wasapi_bridge.cpp");
 
     for rel in sdk_sources {
         let p = sdk_root.join(rel);
@@ -83,4 +86,6 @@ fn main() {
     println!("cargo:rustc-link-lib=shlwapi");
     println!("cargo:rustc-link-lib=advapi32");
     println!("cargo:rustc-link-lib=user32");
+    println!("cargo:rustc-link-lib=avrt");
+    println!("cargo:rustc-link-lib=uuid");
 }

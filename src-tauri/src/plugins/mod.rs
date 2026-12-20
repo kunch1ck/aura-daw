@@ -48,7 +48,23 @@ impl AnyAudioProcessor {
         }
     }
 
-    pub fn process_stereo(
+    pub fn is_instrument(&self) -> bool {
+        match self {
+            AnyAudioProcessor::Clap(p) => p.is_instrument,
+            AnyAudioProcessor::Vst3(p) => p.is_instrument,
+        }
+    }
+
+    pub fn warmup(&mut self, sample_rate: f32) {
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        let is_inst = self.is_instrument();
+        for _ in 0..4 {
+            self.process_stereo(&mut l, &mut r, &[], sample_rate, 128.0, false, 0.0, is_inst, None);
+        }
+    }
+
+pub fn process_stereo(
         &mut self,
         buf_l: &mut [f32],
         buf_r: &mut [f32],
@@ -58,6 +74,7 @@ impl AnyAudioProcessor {
         is_playing: bool,
         beat_pos: f64,
         is_instrument_mode: bool,
+        loop_range: Option<(f64, f64)>,
     ) {
         if self.is_bypass() {
             return;
@@ -72,7 +89,7 @@ impl AnyAudioProcessor {
                     clap.in_l[..frames].copy_from_slice(buf_l);
                     clap.in_r[..frames].copy_from_slice(buf_r);
                 }
-                clap.process(frames, notes, bpm, is_playing, beat_pos);
+                clap.process(frames, notes, bpm, is_playing, beat_pos, loop_range);
                 if is_instrument_mode {
                     for i in 0..frames {
                         buf_l[i] += clap.out_l[i];
@@ -105,7 +122,7 @@ impl AnyAudioProcessor {
         }
     }
 }
-
+    
 pub enum AnyMainPlugin {
     Clap(MainThreadPlugin),
     Vst3(Vst3MainPlugin),

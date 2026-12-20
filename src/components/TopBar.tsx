@@ -107,6 +107,8 @@ export function TopBar({
     let rafId = 0;
     let polling = false;
     let lastUiTextUpdate = 0;
+    let lastPollMs = 0;
+    let idleCanvasDrawn = false;
     let disposed = false;
 
     const drawMeter = (
@@ -194,11 +196,8 @@ export function TopBar({
       grad.addColorStop(0.55, '#22d3ee');
       grad.addColorStop(1, '#34d399');
 
-      ctx.save();
-      ctx.shadowColor = 'rgba(34, 211, 238, 0.45)';
-      ctx.shadowBlur = 4;
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 1.4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
       const len = samples.length;
       for (let i = 0; i < len; i++) {
@@ -207,14 +206,24 @@ export function TopBar({
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.22)';
+      ctx.lineWidth = 3.4;
       ctx.stroke();
-      ctx.restore();
+
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
     };
 
     const loop = (now: number) => {
       if (disposed) return;
 
-      if (!polling) {
+      const activeAudio =
+        playingRef.current || peakRef.current.holdL > 0.001 || peakRef.current.holdR > 0.001;
+      const pollInterval = activeAudio ? 15 : 85;
+
+      if (!polling && now - lastPollMs >= pollInterval) {
+        lastPollMs = now;
         polling = true;
         invoke<ArrayBuffer>('poll_telemetry')
           .then((buf) => {
@@ -296,28 +305,35 @@ export function TopBar({
           });
       }
 
-      const meterCtx = meterCanvasRef.current?.getContext('2d');
-      if (meterCtx && meterCanvasRef.current) {
-        drawMeter(
-          meterCtx,
-          meterCanvasRef.current.width,
-          meterCanvasRef.current.height,
-          peakRef.current.l,
-          peakRef.current.r,
-          peakRef.current.holdL,
-          peakRef.current.holdR
-        );
-      }
+if (activeAudio || !idleCanvasDrawn) {
+        idleCanvasDrawn = !activeAudio;
 
-      const oscCtx = oscCanvasRef.current?.getContext('2d');
-      if (oscCtx && oscCanvasRef.current) {
-        drawOscilloscope(
-          oscCtx,
-          oscCanvasRef.current.width,
-          oscCanvasRef.current.height,
-          waveRingRef.current
-        );
+        const meterCtx = meterCanvasRef.current?.getContext('2d');
+        if (meterCtx && meterCanvasRef.current) {
+          drawMeter(
+            meterCtx,
+            meterCanvasRef.current.width,
+            meterCanvasRef.current.height,
+            peakRef.current.l,
+            peakRef.current.r,
+            peakRef.current.holdL,
+            peakRef.current.holdR
+          );
+        }
+
+        const oscCtx = oscCanvasRef.current?.getContext('2d');
+        if (oscCtx && oscCanvasRef.current) {
+          drawOscilloscope(
+            oscCtx,
+            oscCanvasRef.current.width,
+            oscCanvasRef.current.height,
+            waveRingRef.current
+          );
+        }
+      } else {
+        // Когда всё молчит, просим перерисоваться, если вдруг пошёл новый звук
       }
+      if (activeAudio) idleCanvasDrawn = false;
 
       rafId = requestAnimationFrame(loop);
     };
@@ -605,8 +621,8 @@ export function TopBar({
       </div>
 
       <div className="tb-group">
-        <canvas ref={meterCanvasRef} width={116} height={24} className="tb-meter-canvas" />
-        <canvas ref={oscCanvasRef} width={144} height={28} className="tb-osc-canvas" />
+<canvas ref={meterCanvasRef} width={96} height={24} className="tb-meter-canvas" />
+        <canvas ref={oscCanvasRef} width={110} height={26} className="tb-osc-canvas" />
 
         <div className="win-controls">
           <button

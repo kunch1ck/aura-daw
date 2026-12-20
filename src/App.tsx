@@ -9,6 +9,7 @@ import { PianoRoll } from './components/PianoRoll';
 import { PatternMatrix } from './components/PatternMatrix';
 import { Playlist, type PlaylistDropGhost } from './components/Playlist';
 import { WorkspaceWindow } from './components/WorkspaceWindow';
+import { AudioStudioPanel } from './components/AudioStudioPanel';
 import {
   defaultChannelStrip,
   defaultSidechainConfig,
@@ -28,16 +29,20 @@ import type {
   BuiltinSource,
   DiscoveredPlugin,
   DragPayload,
+  GlobalClipboardData,
+  LoopRange,
   MixerRoute,
   PanelConfig,
   PanelId,
   PianoNote,
+  PlaylistClip,
   ProjectSnapshot,
   WorkspaceTab,
+  AudioConfigRequest,
 } from './types/audio';
 import './App.css';
 
-const BUFFER_OPTIONS = [32, 64, 96, 128, 256, 480, 512, 1024];
+// const BUFFER_OPTIONS = [32, 64, 96, 128, 256, 480, 512, 1024];
 const LAYOUT_STORAGE_KEY = 'aura_daw_ui_layout_v5';
 
 const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
@@ -51,8 +56,8 @@ const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
     isMaximized: false,
     x: 12,
     y: 10,
-    w: 760,
-    h: 260,
+    w: 690,
+    h: 460,
     zIndex: 101,
   },
   matrix: {
@@ -137,9 +142,9 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('Arrangement');
   const [audioStatus, setAudioStatus] = useState<AudioConfigStatus | null>(null);
-  const [selectedDriver, setSelectedDriver] = useState<string>('WASAPI');
-  const [selectedDevice, setSelectedDevice] = useState<string>('');
-  const [selectedBuffer, setSelectedBuffer] = useState<number>(480);
+  // const [selectedDriver, setSelectedDriver] = useState<string>('WASAPI');
+  // const [selectedDevice, setSelectedDevice] = useState<string>('');
+  // const [selectedBuffer, setSelectedBuffer] = useState<number>(480);
 
   const [plugins, setPlugins] = useState<DiscoveredPlugin[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -182,6 +187,10 @@ export function App() {
   const uiScaleRef = useRef(uiScale);
   uiScaleRef.current = uiScale;
 
+  useEffect(() => {
+    (document.documentElement.style as unknown as Record<string, string>).zoom = String(uiScale);
+  }, [uiScale]);
+
   const [stripsByMixer, setStripsByMixer] = useState<Record<number, ChannelStripConfig>>({});
   const [modWires, setModWires] = useState<ModWire[]>([]);
   const [lastTouched, setLastTouched] = useState<LastTouchedParam | null>(null);
@@ -190,6 +199,200 @@ export function App() {
 
   const currentStrip = stripsByMixer[selectedMixerId] ?? defaultChannelStrip();
   const currentMixerWires = modWires.filter((w) => w.mixer_id === selectedMixerId);
+
+  const projectRef = useRef<ProjectSnapshot | null>(null);
+  const stripsRef = useRef<Record<number, ChannelStripConfig>>({});
+  const modWiresRef = useRef<ModWire[]>([]);
+  const undoStackRef = useRef<ProjectSnapshot[]>([]);
+  const redoStackRef = useRef<ProjectSnapshot[]>([]);
+  const lastUndoMetaRef = useRef<{ time: number; kind: string | null }>({ time: 0, kind: null });
+  const clipboardRef = useRef<GlobalClipboardData | null>(null);
+  const focusedPanelRef = useRef<PanelId | null>(focusedPanelId);
+  const selectedChannelIdRef = useRef<number>(selectedChannelId);
+
+  projectRef.current = project;
+  stripsRef.current = stripsByMixer;
+  modWiresRef.current = modWires;
+  focusedPanelRef.current = focusedPanelId;
+  selectedChannelIdRef.current = selectedChannelId;
+
+  const applyProjectSnapshot = (snap: ProjectSnapshot) => {
+    setProject(snap);
+    const nextStrips: Record<number, ChannelStripConfig> = {};
+    for (const mt of snap.mixer_tracks) {
+      const s = (mt as unknown as { strip?: ChannelStripConfig }).strip;
+      if (s) {
+        nextStrips[mt.id] = {
+          ...s,
+          sidechain: s.sidechain ?? defaultSidechainConfig(),
+          tremolo: s.tremolo ?? defaultTremoloConfig(),
+          master_polish: s.master_polish ?? defaultMasterPolishConfig(),
+        };
+      }
+    }
+    setStripsByMixer(nextStrips);
+    const loadedWires = (snap as unknown as { mod_wires?: ModWire[] }).mod_wires ?? [];
+    setModWires(loadedWires);
+    const maxW = loadedWires.reduce((m, w) => Math.max(m, w.id), 0);
+    nextWireIdRef.current = maxW + 1;
+  };
+
+  const buildFullSnapshot = (base: ProjectSnapshot): ProjectSnapshot => {
+    const mixerTracks = base.mixer_tracks.map((mt) => ({
+      ...mt,
+      strip: stripsRef.current[mt.id] ?? (mt as unknown as { strip?: ChannelStripConfig }).strip,
+    }));
+    return {
+      ...base,
+      mixer_tracks: mixerTracks,
+      mod_wires: modWiresRef.current,
+    } as ProjectSnapshot;
+  };
+
+  const recordUndo = (coalesceKind?: string) => {
+    const cur = projectRef.current;
+    if (!cur) return;
+    const now = Date.now();
+    if (
+      coalesceKind &&
+      lastUndoMetaRef.current.kind === coalesceKind &&
+      now - lastUndoMetaRef.current.time < 650
+    ) {
+      lastUndoMetaRef.current.time = now;
+      return;
+    }
+    lastUndoMetaRef.current = { time: now, kind: coalesceKind ?? null };
+    undoStackRef.current.push(buildFullSnapshot(cur));
+    if (undoStackRef.current.length > 60) undoStackRef.current.shift();
+    redoStackRef.current = [];
+  };
+
+  const handleGlobalUndo = () => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    if (projectRef.current) {
+      redoStackRef.current.push(buildFullSnapshot(projectRef.current));
+    }
+    void invoke<ProjectSnapshot>('restore_project_state', { snapshot: prev }).then(
+      applyProjectSnapshot
+    );
+  };
+
+  const handleGlobalRedo = () => {
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+    if (projectRef.current) {
+      undoStackRef.current.push(buildFullSnapshot(projectRef.current));
+    }
+    void invoke<ProjectSnapshot>('restore_project_state', { snapshot: next }).then(
+      applyProjectSnapshot
+    );
+  };
+
+  const handleCopyNotes = (notes: PianoNote[]) => {
+    if (notes.length === 0) return;
+    const cloned = notes.map((n) => ({ ...n }));
+    clipboardRef.current = { kind: 'notes', notes: cloned };
+    try {
+      void navigator.clipboard?.writeText(JSON.stringify({ __aura: 1, kind: 'notes', notes: cloned }));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyPlaylist = (
+    pats: PlaylistClip[],
+    auds: AudioClipInfo[],
+    autos: AutomationClipInfo[]
+  ) => {
+    if (pats.length === 0 && auds.length === 0 && autos.length === 0) return;
+    clipboardRef.current = {
+      kind: 'playlist',
+      patterns: pats.map((c) => ({ ...c })),
+      audio: auds.map((a) => ({ ...a })),
+      automation: autos.map((u) => ({ ...u, points: u.points.map((pt) => ({ ...pt })) })),
+    };
+  };
+
+  const handlePasteNotes = () => {
+    const cb = clipboardRef.current;
+    const cur = projectRef.current;
+    if (!cb || cb.kind !== 'notes' || !cur || cb.notes.length === 0) return;
+    const pat = cur.patterns.find((p) => p.id === cur.active_pattern_id) ?? cur.patterns[0];
+    if (!pat) return;
+    const targetChId = selectedChannelIdRef.current;
+    const existing = pat.channel_notes[targetChId] ?? [];
+
+    let maxId = existing.reduce((m, n) => Math.max(m, n.id), 5000);
+    const minStart = Math.min(...cb.notes.map((n) => n.start_beat));
+    const maxEnd = Math.max(...cb.notes.map((n) => n.start_beat + n.duration));
+    const rawSpan = maxEnd - minStart;
+    const span = rawSpan < 1 ? Math.max(0.25, rawSpan) : Math.ceil(rawSpan - 1e-5);
+
+    const collides = cb.notes.every((cn) =>
+      existing.some((en) => en.key === cn.key && Math.abs(en.start_beat - cn.start_beat) < 0.01)
+    );
+    const offset = collides ? span : 0;
+
+    const pasted: PianoNote[] = cb.notes.map((n) => ({
+      ...n,
+      id: ++maxId,
+      start_beat: Math.max(0, n.start_beat + offset),
+    }));
+    const merged = [...existing, ...pasted];
+    recordUndo();
+    void invoke<ProjectSnapshot>('set_channel_notes', {
+      patternId: pat.id,
+      channelId: targetChId,
+      notes: merged,
+    }).then(applyProjectSnapshot);
+  };
+
+  const handlePastePlaylist = () => {
+    const cb = clipboardRef.current;
+    const cur = projectRef.current;
+    if (!cb || cb.kind !== 'playlist' || !cur) return;
+    const { patterns: cpP, audio: cpA, automation: cpU } = cb;
+    if (cpP.length === 0 && cpA.length === 0 && cpU.length === 0) return;
+
+    const allStarts = [
+      ...cpP.map((c) => c.start_beat),
+      ...cpA.map((a) => a.start_beat),
+      ...cpU.map((u) => u.start_beat),
+    ];
+    const allEnds = [
+      ...cpP.map((c) => c.start_beat + c.duration_beats),
+      ...cpA.map((a) => a.start_beat + a.duration_beats),
+      ...cpU.map((u) => u.start_beat + u.duration_beats),
+    ];
+    const minStart = Math.min(...allStarts);
+    const maxEnd = Math.max(...allEnds);
+    const shift = Math.max(4, Math.ceil((maxEnd - minStart) / 4 - 1e-5) * 4);
+
+    let nextId =
+      Math.max(
+        900000,
+        ...cur.clips.map((c) => c.id),
+        ...cur.audio_clips.map((a) => a.id),
+        ...(cur.automation_clips ?? []).map((u) => u.id)
+      ) + 1;
+
+    const addedP = cpP.map((c) => ({ ...c, id: nextId++, start_beat: c.start_beat + shift }));
+    const addedA = cpA.map((a) => ({ ...a, id: nextId++, start_beat: a.start_beat + shift }));
+    const addedU = cpU.map((u) => ({
+      ...u,
+      id: nextId++,
+      start_beat: u.start_beat + shift,
+      points: u.points.map((pt) => ({ ...pt })),
+    }));
+
+    recordUndo();
+    void invoke<ProjectSnapshot>('set_playlist_state', {
+      clips: [...cur.clips, ...addedP],
+      audioClips: [...cur.audio_clips, ...addedA],
+      automationClips: [...(cur.automation_clips ?? []), ...addedU],
+    }).then(applyProjectSnapshot);
+  };
 
   const runWithLoading = async <T,>(label: string, fn: () => Promise<T>): Promise<T> => {
     busyCountRef.current += 1;
@@ -215,27 +418,6 @@ export function App() {
     return () => window.removeEventListener('contextmenu', onCtx);
   }, []);
 
-  const applyProjectSnapshot = (snap: ProjectSnapshot) => {
-    setProject(snap);
-    const nextStrips: Record<number, ChannelStripConfig> = {};
-    for (const mt of snap.mixer_tracks) {
-      const s = (mt as unknown as { strip?: ChannelStripConfig }).strip;
-      if (s) {
-        nextStrips[mt.id] = {
-          ...s,
-          sidechain: s.sidechain ?? defaultSidechainConfig(),
-          tremolo: s.tremolo ?? defaultTremoloConfig(),
-          master_polish: s.master_polish ?? defaultMasterPolishConfig(),
-        };
-      }
-    }
-    setStripsByMixer(nextStrips);
-    const loadedWires = (snap as unknown as { mod_wires?: ModWire[] }).mod_wires ?? [];
-    setModWires(loadedWires);
-    const maxW = loadedWires.reduce((m, w) => Math.max(m, w.id), 0);
-    nextWireIdRef.current = maxW + 1;
-  };
-
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -257,9 +439,9 @@ export function App() {
   useEffect(() => {
     invoke<AudioConfigStatus>('get_audio_status').then((status) => {
       setAudioStatus(status);
-      setSelectedDriver(status.driver_name);
-      setSelectedDevice(status.device_name);
-      setSelectedBuffer(status.buffer_size);
+      // setSelectedDriver(status.driver_name);
+      // setSelectedDevice(status.device_name);
+      // setSelectedBuffer(status.buffer_size);
     });
     invoke<ProjectSnapshot>('get_project_snapshot').then((snap) => {
       applyProjectSnapshot(snap);
@@ -393,6 +575,43 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
+
+      if (!inInput && (e.ctrlKey || e.metaKey)) {
+        if (e.code === 'KeyZ' && !e.shiftKey) {
+          e.preventDefault();
+          handleGlobalUndo();
+          return;
+        }
+        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
+          e.preventDefault();
+          handleGlobalRedo();
+          return;
+        }
+        if (e.code === 'KeyC' && focusedPanelRef.current === 'matrix') {
+          e.preventDefault();
+          const cur = projectRef.current;
+          const pat =
+            cur?.patterns.find((p) => p.id === cur.active_pattern_id) ?? cur?.patterns[0];
+          const notes = pat?.channel_notes[selectedChannelIdRef.current] ?? [];
+          handleCopyNotes(notes);
+          return;
+        }
+        if (e.code === 'KeyV') {
+          if (focusedPanelRef.current === 'playlist' && clipboardRef.current?.kind === 'playlist') {
+            e.preventDefault();
+            handlePastePlaylist();
+            return;
+          }
+          if (clipboardRef.current?.kind === 'notes') {
+            e.preventDefault();
+            handlePasteNotes();
+            return;
+          }
+        }
+      }
+
       const hotkeyMap: Record<string, PanelId> = {
         F5: 'playlist',
         F6: 'matrix',
@@ -561,11 +780,13 @@ export function App() {
   };
 
   const handleUpdateStrip = (next: ChannelStripConfig) => {
+    recordUndo(`strip_${selectedMixerId}`);
     setStripsByMixer((prev) => ({ ...prev, [selectedMixerId]: next }));
     void invoke('set_channel_strip', { mixerId: selectedMixerId, config: next }).catch(() => {});
   };
 
   const handleAddWire = (source: ModSourceKind, target: ModTargetKind, amount: number) => {
+    recordUndo();
     const newWire: ModWire = {
       id: nextWireIdRef.current++,
       mixer_id: selectedMixerId,
@@ -580,12 +801,14 @@ export function App() {
   };
 
   const handleUpdateWire = (id: number, amount: number, enabled: boolean) => {
+    recordUndo(`wire_${id}`);
     const nextWires = modWires.map((w) => (w.id === id ? { ...w, amount, enabled } : w));
     setModWires(nextWires);
     void invoke('set_mod_wires', { wires: nextWires }).catch(() => {});
   };
 
   const handleRemoveWire = (id: number) => {
+    recordUndo();
     const nextWires = modWires.filter((w) => w.id !== id);
     setModWires(nextWires);
     void invoke('set_mod_wires', { wires: nextWires }).catch(() => {});
@@ -613,6 +836,7 @@ export function App() {
     initialValue = 0.5
   ) => {
     if (!project) return;
+    recordUndo();
     const v = Math.min(1, Math.max(0, initialValue));
     const existingAuto = project.automation_clips ?? [];
     const newClip: AutomationClipInfo = {
@@ -622,6 +846,8 @@ export function App() {
       lane: Math.min(7, existingAuto.length + 2),
       start_beat: 0,
       duration_beats: 8,
+      offset_beats: 0,
+      source_beats: 8,
       target,
       min_val: 0,
       max_val: 1,
@@ -636,25 +862,14 @@ export function App() {
       clips: project.clips,
       audioClips: project.audio_clips,
       automationClips: nextAuto,
-    }).then(setProject);
+    }).then(applyProjectSnapshot);
   };
 
-const applyAudioConfig = async (
-    driverName: string,
-    deviceName: string | null,
-    bufferSize: number | null
-  ) => {
-    setSelectedDriver(driverName);
-    const status = await runWithLoading('Переключение аудио...', () =>
-      invoke<AudioConfigStatus>('configure_audio', {
-        driverName,
-        deviceName,
-        bufferSize: bufferSize && bufferSize > 0 ? bufferSize : null,
-      })
+  const applyAudioConfig = async (req: AudioConfigRequest) => {
+    const status = await runWithLoading('Настройка аудиоустройств...', () =>
+      invoke<AudioConfigStatus>('configure_audio', { req })
     );
     setAudioStatus(status);
-    setSelectedDevice(status.device_name);
-    setSelectedBuffer(status.buffer_size);
   };
 
   const handleScanPlugins = async () => {
@@ -696,7 +911,7 @@ const applyAudioConfig = async (
           isInstrument,
         })
       );
-      setProject(snap);
+      applyProjectSnapshot(snap);
       if (isInstrument && snap.channels.length > 0) {
         const target = replaceChannel
           ? snap.channels.find((c) => c.id === targetChannelId)
@@ -719,7 +934,7 @@ const applyAudioConfig = async (
       const snap = await runWithLoading(`Загрузка ${labelName}...`, () =>
         invoke<ProjectSnapshot>('load_sample_to_channel', { path, channelId })
       );
-      setProject(snap);
+      applyProjectSnapshot(snap);
       if (channelId === null && snap.channels.length > 0) {
         const last = snap.channels[snap.channels.length - 1];
         setSelectedChannelId(last.id);
@@ -738,6 +953,7 @@ const applyAudioConfig = async (
   ) => {
     setActiveDrag(null);
     setStatusError(null);
+    recordUndo();
     const labelName = path.split(/[/\\]/).pop() ?? 'аудио';
     try {
       const snap = await runWithLoading(`Декодирование ${labelName}...`, () =>
@@ -750,13 +966,15 @@ const applyAudioConfig = async (
           pitchCents: opts?.pitchCents ?? null,
         })
       );
-      setProject(snap);
+      applyProjectSnapshot(snap);
     } catch (err) {
       setStatusError(String(err));
     }
   };
 
   const handleNewProject = () => {
+    undoStackRef.current = [];
+    redoStackRef.current = [];
     void invoke<ProjectSnapshot>('new_project').then(applyProjectSnapshot);
   };
 
@@ -767,6 +985,8 @@ const applyAudioConfig = async (
         invoke<ProjectSnapshot | null>('open_project_file')
       );
       if (snap) {
+        undoStackRef.current = [];
+        redoStackRef.current = [];
         applyProjectSnapshot(snap);
         if (snap.channels.length > 0) {
           setSelectedChannelId(snap.channels[0].id);
@@ -796,6 +1016,21 @@ const applyAudioConfig = async (
   const selectedChannel = channels.find((c) => c.id === selectedChannelId) ?? channels[0];
   const selectedMixerTrack = mixerTracks.find((m) => m.id === selectedMixerId) ?? mixerTracks[0];
 
+  const loopRange: LoopRange = {
+    enabled: Boolean(project?.loop_enabled),
+    startBeat: project?.loop_start ?? 0,
+    endBeat: project?.loop_end ?? 4,
+  };
+
+  const handleSetLoopRange = (next: LoopRange) => {
+    recordUndo('loop_range');
+    void invoke<ProjectSnapshot>('set_loop_range', {
+      enabled: next.enabled,
+      startBeat: next.startBeat,
+      endBeat: next.endBeat,
+    }).then(applyProjectSnapshot);
+  };
+
   const renderPanelContent = (id: PanelId) => {
     switch (id) {
       case 'playlist':
@@ -811,40 +1046,56 @@ const applyAudioConfig = async (
             lastTouched={lastTouched}
             activePatternId={project?.active_pattern_id ?? 0}
             songMode={project?.song_mode ?? true}
+            loopRange={loopRange}
             activeDrag={activeDrag}
             externalGhost={externalGhost}
             onSelectPattern={(pid) =>
-              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject)
-            }
-            onDoubleClickPattern={(pid) => {
-              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject);
-              openPanel('matrix');
-            }}
-            onCreatePattern={(name) =>
-              void invoke<ProjectSnapshot>('create_pattern', { name }).then(setProject)
-            }
-            onDeletePattern={(pid) =>
-              void invoke<ProjectSnapshot>('delete_pattern', { patternId: pid }).then(setProject)
-            }
-            onSplitPattern={(pid) =>
-              void invoke<ProjectSnapshot>('split_pattern_by_channel', { patternId: pid }).then(
-                setProject
+              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(
+                applyProjectSnapshot
               )
             }
-            onSetPlaylistState={(nextClips, nextAudio, nextAuto) =>
+            onDoubleClickPattern={(pid) => {
+              void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(
+                applyProjectSnapshot
+              );
+              openPanel('matrix');
+            }}
+            onCreatePattern={(name) => {
+              recordUndo();
+              void invoke<ProjectSnapshot>('create_pattern', { name }).then(applyProjectSnapshot);
+            }}
+            onDeletePattern={(pid) => {
+              recordUndo();
+              void invoke<ProjectSnapshot>('delete_pattern', { patternId: pid }).then(
+                applyProjectSnapshot
+              );
+            }}
+            onSplitPattern={(pid) => {
+              recordUndo();
+              void invoke<ProjectSnapshot>('split_pattern_by_channel', { patternId: pid }).then(
+                applyProjectSnapshot
+              );
+            }}
+            onSetPlaylistState={(nextClips, nextAudio, nextAuto) => {
+              recordUndo();
               void invoke<ProjectSnapshot>('set_playlist_state', {
                 clips: nextClips,
                 audioClips: nextAudio,
                 automationClips: nextAuto,
-              }).then(setProject)
-            }
-            onUpdateAudioClip={(clip: AudioClipInfo) =>
-              void invoke<ProjectSnapshot>('update_audio_clip', { clip }).then(setProject)
-            }
+              }).then(applyProjectSnapshot);
+            }}
+            onCopyPlaylist={handleCopyPlaylist}
+            onUpdateAudioClip={(clip: AudioClipInfo) => {
+              recordUndo(`aclip_${clip.id}`);
+              void invoke<ProjectSnapshot>('update_audio_clip', { clip }).then(
+                applyProjectSnapshot
+              );
+            }}
             onDropAudioFile={(path, lane, startBeat, opts) =>
               void handleAddAudioClipToPlaylist(path, lane, startBeat, opts)
             }
             onSeek={(beat) => void invoke('seek_beats', { beat })}
+            onSetLoopRange={handleSetLoopRange}
           />
         );
       case 'matrix':
@@ -868,14 +1119,16 @@ const applyAudioConfig = async (
               setSelectedChannelId(chId);
               openPanel('pianoroll');
             }}
-            onUpdateChannelNotes={(patternId, channelId, notes: PianoNote[]) =>
+            onUpdateChannelNotes={(patternId, channelId, notes: PianoNote[]) => {
+              recordUndo();
               void invoke<ProjectSnapshot>('set_channel_notes', {
                 patternId,
                 channelId,
                 notes,
-              }).then(setProject)
-            }
+              }).then(applyProjectSnapshot);
+            }}
             onUpdateChannelMix={(ch, patch) => {
+              recordUndo(`chmix_${ch.id}`);
               const next = { ...ch, ...patch };
               if (patch.mixer_track !== undefined) setSelectedMixerId(patch.mixer_track);
               void invoke<ProjectSnapshot>('set_channel_mix', {
@@ -885,12 +1138,12 @@ const applyAudioConfig = async (
                 mute: next.mute,
                 solo: next.solo,
                 mixerTrack: next.mixer_track,
-              }).then(setProject);
+              }).then(applyProjectSnapshot);
             }}
             onAddChannel={(name, source: BuiltinSource) =>
               void invoke<ProjectSnapshot>('add_channel', { name, source })
                 .then((snap) => {
-                  setProject(snap);
+                  applyProjectSnapshot(snap);
                   const last = snap.channels[snap.channels.length - 1];
                   setSelectedChannelId(last.id);
                   setSelectedMixerId(last.mixer_track);
@@ -943,18 +1196,23 @@ const applyAudioConfig = async (
             songMode={project?.song_mode ?? true}
             clips={project?.clips ?? []}
             audioClips={project?.audio_clips ?? []}
+            loopRange={loopRange}
             onSelectChannel={(chId) => {
               setSelectedChannelId(chId);
               const ch = channels.find((c) => c.id === chId);
               if (ch) setSelectedMixerId(ch.mixer_track);
             }}
-            onUpdateNotes={(patternId, channelId, notes: PianoNote[]) =>
+            onUpdateNotes={(patternId, channelId, notes: PianoNote[]) => {
+              recordUndo();
               void invoke<ProjectSnapshot>('set_channel_notes', {
                 patternId,
                 channelId,
                 notes,
-              }).then(setProject)
-            }
+              }).then(applyProjectSnapshot);
+            }}
+            onCopyNotes={handleCopyNotes}
+            onSetLoopRange={handleSetLoopRange}
+            onSeek={(beat) => void invoke('seek_beats', { beat })}
           />
         );
       case 'mixer':
@@ -966,6 +1224,7 @@ const applyAudioConfig = async (
             activeDrag={activeDrag}
             onSelectMixer={setSelectedMixerId}
             onUpdateMixerTrack={(mt, patch) => {
+              recordUndo(`mix_${mt.id}`);
               const next = { ...mt, ...patch };
               void invoke<ProjectSnapshot>('set_mixer_track_mix', {
                 mixerId: mt.id,
@@ -973,7 +1232,7 @@ const applyAudioConfig = async (
                 pan: next.pan,
                 mute: next.mute,
                 solo: next.solo,
-              }).then(setProject);
+              }).then(applyProjectSnapshot);
             }}
             onAddMixerTrack={(isSend) =>
               void invoke<ProjectSnapshot>('add_mixer_track', { isSend, name: null })
@@ -996,11 +1255,12 @@ const applyAudioConfig = async (
                 })
                 .catch((err) => setStatusError(String(err)))
             }
-            onUpdateMixerRoutes={(mixerId, routes: MixerRoute[]) =>
+            onUpdateMixerRoutes={(mixerId, routes: MixerRoute[]) => {
+              recordUndo(`routes_${mixerId}`);
               void invoke<ProjectSnapshot>('set_mixer_routes', { mixerId, routes })
-                .then(setProject)
-                .catch((err) => setStatusError(String(err)))
-            }
+                .then(applyProjectSnapshot)
+                .catch((err) => setStatusError(String(err)));
+            }}
             onOpenFxGui={(instanceId) =>
               void invoke('open_plugin_gui', { instanceId }).catch((err) =>
                 setStatusError(String(err))
@@ -1008,12 +1268,12 @@ const applyAudioConfig = async (
             }
             onToggleFxBypass={(instanceId, bypass) =>
               void invoke<ProjectSnapshot>('toggle_fx_bypass', { instanceId, bypass }).then(
-                setProject
+                applyProjectSnapshot
               )
             }
             onMoveFx={(mixerId, fromIdx, toIdx) =>
               void invoke<ProjectSnapshot>('move_fx', { mixerId, fromIdx, toIdx }).then(
-                setProject
+                applyProjectSnapshot
               )
             }
             onReplaceFx={(mixerId, replaceIdx, plug) =>
@@ -1030,7 +1290,7 @@ const applyAudioConfig = async (
               )
             }
             onRemoveFx={(instanceId) =>
-              void invoke<ProjectSnapshot>('remove_fx', { instanceId }).then(setProject)
+              void invoke<ProjectSnapshot>('remove_fx', { instanceId }).then(applyProjectSnapshot)
             }
             onDropPluginOnMixer={(mixerId, plug) =>
               void loadPluginInternal(
@@ -1047,89 +1307,27 @@ const applyAudioConfig = async (
             }
           />
         );
-case 'audio': {
-        const isAsio = selectedDriver.toUpperCase() === 'ASIO';
-        const bufOpts = isAsio
-          ? [64, 128, 256, 512, 1024]
-          : BUFFER_OPTIONS;
+      case 'audio':
         return (
-          <div className="audio-panel-inner">
-            <div className="settings-grid">
-              <label className="field">
-                <span>Драйвер</span>
-                <select
-                  value={selectedDriver}
-                  onChange={(e) => void applyAudioConfig(e.target.value, null, null)}
-                >
-                  {(audioStatus?.available_drivers ?? ['WASAPI']).map((drv) => (
-                    <option key={drv} value={drv}>
-                      {drv}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="field">
-                <span>Устройство вывода</span>
-                <select
-                  value={selectedDevice}
-                  onChange={(e) =>
-                    void applyAudioConfig(
-                      selectedDriver,
-                      e.target.value,
-                      isAsio ? null : selectedBuffer
-                    )
-                  }
-                >
-                  {audioStatus?.available_devices.map((dev) => (
-                    <option key={dev.name} value={dev.name}>
-                      {dev.is_default ? `★ ${dev.name}` : dev.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="field">
-                <span>Размер буфера</span>
-                <select
-                  value={bufOpts.includes(selectedBuffer) ? selectedBuffer : 0}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    void applyAudioConfig(selectedDriver, selectedDevice, v > 0 ? v : null);
-                  }}
-                >
-                  <option value={0}>Auto (ASIO Panel / Default)</option>
-                  {bufOpts.map((buf) => (
-                    <option key={buf} value={buf}>
-                      {buf} samples
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {audioStatus && (
-              <div className="info-strip">
-                <span>
-                  Sample Rate: <b>{audioStatus.sample_rate} Hz</b>
-                </span>
-                <span>
-                  Buffer: <b>{audioStatus.buffer_size} smp</b>
-                </span>
-                <span>
-                  Latency: <b>{audioStatus.latency_ms.toFixed(2)} ms</b>
-                </span>
-              </div>
-            )}
-            {audioStatus?.error && <div className="error-box">{audioStatus.error}</div>}
-          </div>
+          <AudioStudioPanel
+            audioStatus={audioStatus}
+            mixerTracks={mixerTracks}
+            onConfigureAudio={(req) => void applyAudioConfig(req)}
+            onSetLiveRouting={(inputMonitorMixer, inputChannelMode, inputGain, mirrorVolume) =>
+              void invoke('set_audio_live_routing', {
+                inputMonitorMixer,
+                inputChannelMode,
+                inputGain,
+                mirrorVolume,
+              })
+            }
+          />
         );
-      }
     }
   };
 
   return (
-    <div className="daw-shell" style={{ zoom: uiScale } as React.CSSProperties}>
+    <div className="daw-shell">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -1137,12 +1335,14 @@ case 'audio': {
         projectBpm={project?.bpm ?? 128}
         songMode={project?.song_mode ?? true}
         onToggleSongMode={(sm) =>
-          void invoke<ProjectSnapshot>('set_song_mode', { songMode: sm }).then(setProject)
+          void invoke<ProjectSnapshot>('set_song_mode', { songMode: sm }).then(applyProjectSnapshot)
         }
         patterns={patterns}
         activePatternId={project?.active_pattern_id ?? 0}
         onSelectPattern={(pid) =>
-          void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(setProject)
+          void invoke<ProjectSnapshot>('select_pattern', { patternId: pid }).then(
+            applyProjectSnapshot
+          )
         }
         onNewProject={handleNewProject}
         onOpenProject={() => void handleOpenProject()}

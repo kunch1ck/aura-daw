@@ -386,9 +386,15 @@ export function AdvancedInspector({
   // Рендер редактора кривой Shaper/LFO (стиль 1-в-1 со скрином!)
   useEffect(() => {
     if (collapsed || tab !== 'mod' || !modMatrixOpen) return;
-    let raf = 0;
+let raf = 0;
+    let drawnOnce = false;
 
     const drawCurve = (nowMs: number) => {
+      if (drawnOnce && draggingPtIdx === null && (!previewOn || !isPlayingRef.current)) {
+        raf = requestAnimationFrame(drawCurve);
+        return;
+      }
+      drawnOnce = true;
       const canvas = curveCanvasRef.current;
       if (!canvas) {
         raf = requestAnimationFrame(drawCurve);
@@ -434,11 +440,6 @@ export function AdvancedInspector({
         ctx.fillStyle = grad;
         ctx.fill();
 
-        ctx.save();
-        ctx.shadowColor = 'rgba(34, 211, 238, 0.55)';
-        ctx.shadowBlur = 6;
-        ctx.strokeStyle = '#38d6f5';
-        ctx.lineWidth = 2;
         ctx.beginPath();
         pts.forEach((p, idx) => {
           const px = p.x * w;
@@ -446,8 +447,13 @@ export function AdvancedInspector({
           if (idx === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         });
+        ctx.strokeStyle = 'rgba(56, 214, 245, 0.22)';
+        ctx.lineWidth = 5;
         ctx.stroke();
-        ctx.restore();
+
+        ctx.strokeStyle = '#38d6f5';
+        ctx.lineWidth = 2;
+        ctx.stroke();
 
         pts.forEach((p, idx) => {
           const px = p.x * w;

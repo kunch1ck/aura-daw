@@ -62,6 +62,7 @@ struct WndClassExW {
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 
@@ -92,6 +93,9 @@ const HTBOTTOMRIGHT: isize = 17;
 
 const GWLP_USERDATA: i32 = -21;
 const GW_OWNER: u32 = 4;
+const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
+const HWND_NOTOPMOST: Hwnd = (-2isize) as Hwnd;
+const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
@@ -207,6 +211,7 @@ unsafe extern "system" {
     fn GetSystemMetrics(n_index: i32) -> i32;
 }
 
+#[allow(dead_code)]
 unsafe extern "system" fn find_daw_window_cb(hwnd: Hwnd, l_param: isize) -> i32 {
     unsafe {
         if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() {
@@ -223,6 +228,7 @@ unsafe extern "system" fn find_daw_window_cb(hwnd: Hwnd, l_param: isize) -> i32 
     }
 }
 
+#[allow(dead_code)]
 fn find_daw_owner_hwnd() -> Hwnd {
     let mut found: Hwnd = ptr::null_mut();
     unsafe {
@@ -246,6 +252,9 @@ pub struct WindowCallbackData {
     resizable: bool,
     close_hover: bool,
     close_down: bool,
+    pinned: bool,
+    pin_hover: bool,
+    pin_down: bool,
 }
 
 impl WindowCallbackData {
@@ -259,6 +268,9 @@ impl WindowCallbackData {
             resizable: false,
             close_hover: false,
             close_down: false,
+            pinned: false,
+            pin_hover: false,
+            pin_down: false,
         }
     }
 }
@@ -269,6 +281,17 @@ fn close_rect(rc: &Rect) -> Rect {
         left: (rc.right - BORDER_PX - CLOSE_BTN_W).max(BORDER_PX),
         top: BORDER_PX,
         right: rc.right - BORDER_PX,
+        bottom: HEADER_H,
+    }
+}
+
+#[inline]
+fn pin_rect(rc: &Rect) -> Rect {
+    let c = close_rect(rc);
+    Rect {
+        left: (c.left - 34).max(BORDER_PX),
+        top: BORDER_PX,
+        right: c.left,
         bottom: HEADER_H,
     }
 }
@@ -338,9 +361,23 @@ unsafe fn paint_frame(hwnd: Hwnd, data: *const WindowCallbackData) {
         };
         FillRect(hdc, &dot_rc, br_dot);
 
-        // Кнопка крестика справа
+// Кнопка PIN и крестик справа
         let c_rc = close_rect(&rc);
+        let p_rc = pin_rect(&rc);
         let hovered = !data.is_null() && (*data).close_hover;
+        let pinned = !data.is_null() && (*data).pinned;
+        let p_hov = !data.is_null() && (*data).pin_hover;
+
+        if pinned {
+            let br_pin = CreateSolidBrush(rgb(0x0E, 0x74, 0x90));
+            FillRect(hdc, &p_rc, br_pin);
+            DeleteObject(br_pin);
+        } else if p_hov {
+            let br_pin = CreateSolidBrush(rgb(0x2B, 0x34, 0x47));
+            FillRect(hdc, &p_rc, br_pin);
+            DeleteObject(br_pin);
+        }
+
         if hovered {
             let br_close = CreateSolidBrush(rgb(0xBE, 0x12, 0x3C));
             FillRect(hdc, &c_rc, br_close);
@@ -364,7 +401,7 @@ unsafe fn paint_frame(hwnd: Hwnd, data: *const WindowCallbackData) {
                 let mut text_rc = Rect {
                     left: 23,
                     top: BORDER_PX,
-                    right: c_rc.left - 6,
+                    right: p_rc.left - 6,
                     bottom: HEADER_H - 1,
                 };
                 DrawTextW(
@@ -376,6 +413,21 @@ unsafe fn paint_frame(hwnd: Hwnd, data: *const WindowCallbackData) {
                 );
             }
         }
+
+        // Текст кнопки PIN
+        SetTextColor(
+            hdc,
+            if pinned || p_hov { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x64, 0x74, 0x8B) },
+        );
+        let pin_txt = to_wide("PIN");
+        let mut pr = p_rc;
+        DrawTextW(
+            hdc,
+            pin_txt.as_ptr(),
+            3,
+            &mut pr,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
 
         // Символ крестика
         SetTextColor(
@@ -441,8 +493,9 @@ unsafe extern "system" fn frame_wnd_proc(
                     if bottom { return HTBOTTOM; }
                 }
 
-                let c_rc = close_rect(&rc);
-                if in_rect(&c_rc, pt.x, pt.y) {
+let c_rc = close_rect(&rc);
+                let p_rc = pin_rect(&rc);
+                if in_rect(&c_rc, pt.x, pt.y) || in_rect(&p_rc, pt.x, pt.y) {
                     return HTCLIENT;
                 }
                 if pt.y >= 0 && pt.y < HEADER_H {
@@ -457,9 +510,11 @@ unsafe extern "system" fn frame_wnd_proc(
                     let mut rc: Rect = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
                     let hov = in_rect(&close_rect(&rc), x, y);
-                    if hov != (*ptr).close_hover {
+                    let p_hov = in_rect(&pin_rect(&rc), x, y);
+                    if hov != (*ptr).close_hover || p_hov != (*ptr).pin_hover {
                         (*ptr).close_hover = hov;
-                        if hov {
+                        (*ptr).pin_hover = p_hov;
+                        if hov || p_hov {
                             let mut tme = TrackMouseEventStruct {
                                 cb_size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
                                 dw_flags: TME_LEAVE,
@@ -468,16 +523,22 @@ unsafe extern "system" fn frame_wnd_proc(
                             };
                             TrackMouseEvent(&mut tme);
                         }
-                        let c_rc = close_rect(&rc);
-                        InvalidateRect(hwnd, &c_rc, 0);
+                        InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
                 0
             }
             WM_MOUSELEAVE => {
-                if !ptr.is_null() && ((*ptr).close_hover || (*ptr).close_down) {
+                if !ptr.is_null()
+                    && ((*ptr).close_hover
+                        || (*ptr).close_down
+                        || (*ptr).pin_hover
+                        || (*ptr).pin_down)
+                {
                     (*ptr).close_hover = false;
                     (*ptr).close_down = false;
+                    (*ptr).pin_hover = false;
+                    (*ptr).pin_down = false;
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 0
@@ -490,19 +551,38 @@ unsafe extern "system" fn frame_wnd_proc(
                     GetClientRect(hwnd, &mut rc);
                     if in_rect(&close_rect(&rc), x, y) {
                         (*ptr).close_down = true;
+                    } else if in_rect(&pin_rect(&rc), x, y) {
+                        (*ptr).pin_down = true;
                     }
                 }
                 0
             }
             WM_LBUTTONUP => {
-                if !ptr.is_null() && (*ptr).close_down {
-                    (*ptr).close_down = false;
+                if !ptr.is_null() {
                     let x = (l_param as i16) as i32;
                     let y = ((l_param >> 16) as i16) as i32;
                     let mut rc: Rect = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
-                    if in_rect(&close_rect(&rc), x, y) {
-                        ShowWindow(hwnd, SW_HIDE);
+                    if (*ptr).close_down {
+                        (*ptr).close_down = false;
+                        if in_rect(&close_rect(&rc), x, y) {
+                            ShowWindow(hwnd, SW_HIDE);
+                        }
+                    } else if (*ptr).pin_down {
+                        (*ptr).pin_down = false;
+                        if in_rect(&pin_rect(&rc), x, y) {
+                            (*ptr).pinned = !(*ptr).pinned;
+                            SetWindowPos(
+                                hwnd,
+                                if (*ptr).pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
                     }
                 }
                 0
@@ -610,8 +690,7 @@ pub fn create_plugin_window(
     mut cb_data: Box<WindowCallbackData>,
 ) -> (Hwnd, Box<WindowCallbackData>) {
     let (frame_cls, host_cls) = ensure_classes_registered();
-    let wide_title = to_wide(title);
-    let owner_hwnd = find_daw_owner_hwnd();
+let wide_title = to_wide(title);
 
     let inner_w = client_w.max(200) as i32;
     let inner_h = client_h.max(120) as i32;
@@ -628,7 +707,7 @@ pub fn create_plugin_window(
 
         let h_inst = GetModuleHandleW(ptr::null());
         let outer_hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             frame_cls.as_ptr(),
             wide_title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
@@ -636,7 +715,7 @@ pub fn create_plugin_window(
             if pos_y > 0 { pos_y } else { CW_USEDEFAULT },
             total_w,
             total_h,
-            owner_hwnd,
+            ptr::null_mut(),
             ptr::null_mut(),
             h_inst,
             ptr::null_mut(),
@@ -722,6 +801,15 @@ pub fn show_plugin_window(hwnd: Hwnd) {
     if !outer.is_null() {
         unsafe {
             ShowWindow(outer, SW_SHOW);
+            SetWindowPos(
+                outer,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
             SetForegroundWindow(outer);
         }
     }

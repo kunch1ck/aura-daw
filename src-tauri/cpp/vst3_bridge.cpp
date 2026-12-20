@@ -607,6 +607,12 @@ bool aura_vst3_set_state(AuraVst3Handle* handle, const uint8_t* data, int32_t le
     std::memcpy(&ctrlLen, data + 4 + compLen, 4);
     if (8ULL + compLen + ctrlLen > static_cast<uint64_t>(len)) return false;
 
+    bool wasProcessing = handle->processing;
+    if (handle->processor && wasProcessing) {
+        handle->processor->setProcessing(false);
+        handle->processing = false;
+    }
+
     if (compLen > 0) {
         MemoryStream compStream(const_cast<uint8_t*>(data + 4), static_cast<TSize>(compLen));
         handle->component->setState(&compStream);
@@ -619,6 +625,12 @@ bool aura_vst3_set_state(AuraVst3Handle* handle, const uint8_t* data, int32_t le
     if (ctrlLen > 0 && handle->controller) {
         MemoryStream ctrlStream(const_cast<uint8_t*>(data + 8 + compLen), static_cast<TSize>(ctrlLen));
         handle->controller->setState(&ctrlStream);
+    }
+
+    if (handle->processor && wasProcessing) {
+        if (handle->processor->setProcessing(true) == kResultOk) {
+            handle->processing = true;
+        }
     }
 
     return true;

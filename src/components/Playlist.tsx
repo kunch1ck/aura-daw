@@ -7,6 +7,7 @@ import {
   type AutomationPoint,
   type AutomationTarget,
   type DragPayload,
+  type LoopRange,
   type MixerTrackInfo,
   type PatternData,
   type PlaylistClip,
@@ -30,6 +31,7 @@ interface PlaylistProps {
   lastTouched: LastTouchedParam | null;
   activePatternId: number;
   songMode: boolean;
+  loopRange: LoopRange;
   activeDrag: DragPayload | null;
   externalGhost: PlaylistDropGhost | null;
   onSelectPattern: (id: number) => void;
@@ -42,6 +44,11 @@ interface PlaylistProps {
     audioClips: AudioClipInfo[],
     automationClips: AutomationClipInfo[]
   ) => void;
+  onCopyPlaylist: (
+    patterns: PlaylistClip[],
+    audio: AudioClipInfo[],
+    automation: AutomationClipInfo[]
+  ) => void;
   onUpdateAudioClip: (clip: AudioClipInfo) => void;
   onDropAudioFile: (
     path: string,
@@ -50,12 +57,7 @@ interface PlaylistProps {
     opts?: { mixerTrack?: number; volume?: number; pitchCents?: number }
   ) => void;
   onSeek: (beat: number) => void;
-}
-
-interface PlaylistStateSnapshot {
-  clips: PlaylistClip[];
-  audioClips: AudioClipInfo[];
-  automationClips: AutomationClipInfo[];
+  onSetLoopRange: (loop: LoopRange) => void;
 }
 
 interface AudioPreset {
@@ -91,12 +93,6 @@ const LANE_PALETTE = [
   '#f59e0b',
   '#ec4899',
 ];
-
-let playlistClipboard: {
-  patterns: PlaylistClip[];
-  audio: AudioClipInfo[];
-  automation: AutomationClipInfo[];
-} = { patterns: [], audio: [], automation: [] };
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '').trim();
@@ -195,7 +191,9 @@ function drawDawWaveform(
   maxs: number[],
   rms: number[],
   cw: number,
-  color: string
+  color: string,
+  startFrac: number,
+  endFrac: number
 ) {
   const n = maxs.length;
   if (n === 0 || w < 2) return;
@@ -210,7 +208,9 @@ function drawDawWaveform(
   ctx.fillStyle = hexToRgba(color, 0.2);
   ctx.fillRect(x + visStartPx, midY, visEndPx - visStartPx, 1);
 
-  const binsPerPx = n / w;
+  const idxStart = Math.max(0, Math.min(n - 1, startFrac * (n - 1)));
+  const idxSpan = Math.max(0.5, (endFrac - startFrac) * (n - 1));
+  const binsPerPx = idxSpan / w;
   const peakColor = hexToRgba(color, 0.88);
   const coreColor = 'rgba(255, 255, 255, 0.28)';
 
@@ -220,13 +220,13 @@ function drawDawWaveform(
     let rMax = 0;
 
     if (binsPerPx <= 1.0) {
-      const pos = (px / w) * (n - 1);
+      const pos = idxStart + (px / w) * idxSpan;
       hi = sampleEnvelopeAt(maxs, pos);
       lo = sampleEnvelopeAt(mins, pos);
       rMax = sampleEnvelopeAt(rms, pos);
     } else {
-      const i0 = Math.min(n - 1, Math.max(0, Math.floor((px / w) * n)));
-      const i1 = Math.min(n - 1, Math.max(i0, Math.floor(((px + 1) / w) * n)));
+      const i0 = Math.min(n - 1, Math.max(0, Math.floor(idxStart + (px / w) * idxSpan)));
+      const i1 = Math.min(n - 1, Math.max(i0, Math.floor(idxStart + ((px + 1) / w) * idxSpan)));
       for (let i = i0; i <= i1; i++) {
         if (maxs[i] > hi) hi = maxs[i];
         if (mins[i] < lo) lo = mins[i];
@@ -308,6 +308,19 @@ function IconPaint() {
   );
 }
 
+function IconSlice() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M13.5 2.5L3 13M8 2.5v11"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 function IconErase() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
@@ -332,6 +345,7 @@ export function Playlist({
   lastTouched,
   activePatternId,
   songMode,
+  loopRange,
   activeDrag,
   externalGhost,
   onSelectPattern,
@@ -340,9 +354,11 @@ export function Playlist({
   onDeletePattern,
   onSplitPattern,
   onSetPlaylistState,
+  onCopyPlaylist,
   onUpdateAudioClip,
   onDropAudioFile,
   onSeek,
+  onSetLoopRange,
 }: PlaylistProps) {
   const [pickerTab, setPickerTab] = useState<'patterns' | 'audio' | 'auto'>('patterns');
   const [paintKind, setPaintKind] = useState<'pattern' | 'audio' | 'auto'>('pattern');
@@ -355,7 +371,7 @@ export function Playlist({
   const [audioBank, setAudioBank] = useState<AudioPreset[]>([]);
   const [autoBank, setAutoBank] = useState<AutoPreset[]>([]);
 
-  const [tool, setTool] = useState<'draw' | 'erase'>('draw');
+  const [tool, setTool] = useState<'draw' | 'slice' | 'erase'>('draw');
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [snapBeats, setSnapBeats] = useState<number>(1);
   const [pxPerBeat, setPxPerBeat] = useState<number>(32);
@@ -391,9 +407,6 @@ export function Playlist({
   const localClipsRef = useRef<PlaylistClip[]>(clips);
   const localAudioRef = useRef<AudioClipInfo[]>(audioClips);
   const localAutoRef = useRef<AutomationClipInfo[]>(automationClips);
-  const committedRef = useRef<PlaylistStateSnapshot>({ clips, audioClips, automationClips });
-  const undoStackRef = useRef<PlaylistStateSnapshot[]>([]);
-  const redoStackRef = useRef<PlaylistStateSnapshot[]>([]);
   const selPatRef = useRef<Set<number>>(new Set());
   const selAudRef = useRef<Set<number>>(new Set());
   const selAutoRef = useRef<Set<number>>(new Set());
@@ -402,17 +415,41 @@ export function Playlist({
   const miniMetaRef = useRef({ totalBeats: 64, viewBeats: 16 });
   const miniDraggingRef = useRef(false);
 
+  const rulerScrubRef = useRef<boolean>(false);
+  const loopDragRef = useRef<{ anchorBeat: number; curBeat: number; moved: boolean } | null>(null);
+  const sliceHoverRef = useRef<{ x: number; lane: number; beat: number } | null>(null);
+  const slicingRef = useRef<{
+    active: boolean;
+    changed: boolean;
+    cutBeat: number;
+    prevY: number;
+    slicedIds: Set<string>;
+    deleteSmaller: boolean;
+  }>({ active: false, changed: false, cutBeat: 0, prevY: 0, slicedIds: new Set(), deleteSmaller: false });
+
+  const paintDragRef = useRef<{
+    active: boolean;
+    lane: number;
+    lastBeat: number;
+    stepBeats: number;
+    changed: boolean;
+  } | null>(null);
+
   const marqueeRef = useRef<{
     startX: number;
     startY: number;
     curX: number;
     curY: number;
+    active: boolean;
+    pendingToggle?: { type: 'pattern' | 'audio' | 'auto'; id: number };
   } | null>(null);
 
-  const erasingRef = useRef<{ active: boolean; changed: boolean }>({
-    active: false,
-    changed: false,
-  });
+  const erasingRef = useRef<{
+    active: boolean;
+    changed: boolean;
+    prevX: number;
+    prevY: number;
+  }>({ active: false, changed: false, prevX: 0, prevY: 0 });
 
   const autoNodeDragRef = useRef<{
     clipId: number;
@@ -427,16 +464,37 @@ export function Playlist({
   } | null>(null);
 
   const dragRef = useRef<{
-    kind: 'move' | 'resize';
+    kind: 'move' | 'resize-right' | 'resize-left';
     anchorType: 'pattern' | 'audio' | 'auto';
     anchorId: number;
     anchorStartBeat: number;
     anchorLane: number;
     anchorEndBeat: number;
     beatOffset: number;
-    patOrig: Map<number, { lane: number; start_beat: number; duration_beats: number }>;
-    audOrig: Map<number, { lane: number; start_beat: number; duration_beats: number }>;
-    autoOrig: Map<number, { lane: number; start_beat: number; duration_beats: number }>;
+    patOrig: Map<
+      number,
+      { lane: number; start_beat: number; duration_beats: number; offset_beats: number }
+    >;
+    audOrig: Map<
+      number,
+      {
+        lane: number;
+        start_beat: number;
+        duration_beats: number;
+        offset_beats: number;
+        source_beats: number;
+      }
+    >;
+    autoOrig: Map<
+      number,
+      {
+        lane: number;
+        start_beat: number;
+        duration_beats: number;
+        offset_beats: number;
+        source_beats: number;
+      }
+    >;
   } | null>(null);
 
   const panRef = useRef<{
@@ -475,7 +533,16 @@ export function Playlist({
   };
 
   useEffect(() => {
-    committedRef.current = { clips, audioClips, automationClips };
+    const maxIncoming = Math.max(
+      900000,
+      ...clips.map((c) => c.id),
+      ...audioClips.map((a) => a.id),
+      ...automationClips.map((u) => u.id)
+    );
+    if (nextTempIdRef.current <= maxIncoming) {
+      nextTempIdRef.current = maxIncoming + 1;
+    }
+
     setClipsBoth(clips);
     setAudioBoth(audioClips);
     setAutoBoth(automationClips);
@@ -518,7 +585,7 @@ export function Playlist({
     if (!activeDrag) setInternalGhost(null);
   }, [activeDrag]);
 
-useEffect(() => {
+  useEffect(() => {
     return subscribeTelemetry((t) => {
       if (t.playheadBeats !== playheadRef.current || t.isPlaying !== isPlayingRef.current) {
         dirtyOverlayRef.current = true;
@@ -531,15 +598,8 @@ useEffect(() => {
   const commitPlaylist = (
     nextClips: PlaylistClip[],
     nextAudio: AudioClipInfo[],
-    nextAuto: AutomationClipInfo[],
-    recordUndo = true
+    nextAuto: AutomationClipInfo[]
   ) => {
-    if (recordUndo) {
-      undoStackRef.current.push(committedRef.current);
-      if (undoStackRef.current.length > 50) undoStackRef.current.shift();
-      redoStackRef.current = [];
-    }
-    committedRef.current = { clips: nextClips, audioClips: nextAudio, automationClips: nextAuto };
     setClipsBoth(nextClips);
     setAudioBoth(nextAudio);
     setAutoBoth(nextAuto);
@@ -569,100 +629,21 @@ useEffect(() => {
           );
           return;
         }
-        if (e.code === 'KeyZ' && !e.shiftKey) {
-          e.preventDefault();
-          const prev = undoStackRef.current.pop();
-          if (prev) {
-            redoStackRef.current.push(committedRef.current);
-            setSelBoth(new Set(), new Set(), new Set());
-            commitPlaylist(prev.clips, prev.audioClips, prev.automationClips, false);
-          }
-          return;
-        }
-        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
-          e.preventDefault();
-          const next = redoStackRef.current.pop();
-          if (next) {
-            undoStackRef.current.push(committedRef.current);
-            setSelBoth(new Set(), new Set(), new Set());
-            commitPlaylist(next.clips, next.audioClips, next.automationClips, false);
-          }
-          return;
-        }
         if (e.code === 'KeyC') {
           e.preventDefault();
           const sp = selPatRef.current;
           const sa = selAudRef.current;
           const su = selAutoRef.current;
-          const pList = localClipsRef.current.filter((c) => sp.has(c.id));
-          const aList = localAudioRef.current.filter((a) => sa.has(a.id));
-          const uList = localAutoRef.current.filter((u) => su.has(u.id));
-          if (pList.length > 0 || aList.length > 0 || uList.length > 0) {
-            playlistClipboard = {
-              patterns: pList.map((c) => ({ ...c })),
-              audio: aList.map((a) => ({ ...a })),
-              automation: uList.map((u) => ({
-                ...u,
-                points: u.points.map((pt) => ({ ...pt })),
-              })),
-            };
-          }
-          return;
-        }
-        if (e.code === 'KeyV') {
-          e.preventDefault();
-          const { patterns: cpP, audio: cpA, automation: cpU } = playlistClipboard;
-          if (cpP.length === 0 && cpA.length === 0 && cpU.length === 0) return;
-
-          const allStarts = [
-            ...cpP.map((c) => c.start_beat),
-            ...cpA.map((a) => a.start_beat),
-            ...cpU.map((u) => u.start_beat),
-          ];
-          const allEnds = [
-            ...cpP.map((c) => c.start_beat + c.duration_beats),
-            ...cpA.map((a) => a.start_beat + a.duration_beats),
-            ...cpU.map((u) => u.start_beat + u.duration_beats),
-          ];
-          const minStart = Math.min(...allStarts);
-          const maxEnd = Math.max(...allEnds);
-          const rawSpan = maxEnd - minStart;
-          const shift = Math.max(4, Math.ceil(rawSpan / 4 - 1e-5) * 4);
-
-          const newPatIds = new Set<number>();
-          const newAudIds = new Set<number>();
-          const newAutoIds = new Set<number>();
-          const addedP = cpP.map((c) => {
-            const id = nextTempIdRef.current++;
-            newPatIds.add(id);
-            return { ...c, id, start_beat: c.start_beat + shift };
-          });
-          const addedA = cpA.map((a) => {
-            const id = nextTempIdRef.current++;
-            newAudIds.add(id);
-            return { ...a, id, start_beat: a.start_beat + shift };
-          });
-          const addedU = cpU.map((u) => {
-            const id = nextTempIdRef.current++;
-            newAutoIds.add(id);
-            return {
-              ...u,
-              id,
-              start_beat: u.start_beat + shift,
-              points: u.points.map((pt) => ({ ...pt })),
-            };
-          });
-
-          setSelBoth(newPatIds, newAudIds, newAutoIds);
-          commitPlaylist(
-            [...localClipsRef.current, ...addedP],
-            [...localAudioRef.current, ...addedA],
-            [...localAutoRef.current, ...addedU]
+          onCopyPlaylist(
+            localClipsRef.current.filter((c) => sp.has(c.id)),
+            localAudioRef.current.filter((a) => sa.has(a.id)),
+            localAutoRef.current.filter((u) => su.has(u.id))
           );
           return;
         }
         if (e.code === 'KeyB') {
           e.preventDefault();
+          if (e.repeat) return;
           const sp = selPatRef.current;
           const sa = selAudRef.current;
           const su = selAutoRef.current;
@@ -689,13 +670,24 @@ useEffect(() => {
             ...srcU.map((u) => u.start_beat + u.duration_beats),
           ];
           const minStart = Math.min(...allStarts);
+          const maxStart = Math.max(...allStarts);
           const maxEnd = Math.max(...allEnds);
-          const rawSpan = maxEnd - minStart;
-          const shift = hasSel
-            ? rawSpan < 1
-              ? rawSpan
-              : Math.ceil(rawSpan / 4 - 1e-5) * 4
-            : songAutoLen;
+
+          let shift: number;
+          if (!hasSel) {
+            shift = songAutoLen;
+          } else {
+            // Если это короткие сэмплы (например 4 кика в такте с хвостами 1.3 бита),
+            // дублируем ровно по сетке такта без лишнего пустого разрыва
+            const onlyAudio = srcP.length === 0 && srcU.length === 0 && srcA.length > 0;
+            const spanByStarts = maxStart - minStart;
+            const rawSpan = maxEnd - minStart;
+            if (onlyAudio && maxEnd - maxStart <= 2.0) {
+              shift = Math.max(1, Math.ceil((spanByStarts + snapBeats - 1e-5) / 4) * 4);
+            } else {
+              shift = rawSpan < 1 ? rawSpan : Math.ceil(rawSpan / 4 - 1e-5) * 4;
+            }
+          }
 
           const newPatIds = new Set<number>();
           const newAudIds = new Set<number>();
@@ -732,6 +724,19 @@ useEffect(() => {
         return;
       }
 
+      if (e.code === 'KeyP' || e.code === 'KeyB') {
+        setTool('draw');
+        return;
+      }
+      if (e.code === 'KeyC') {
+        setTool('slice');
+        return;
+      }
+      if (e.code === 'KeyE') {
+        setTool('erase');
+        return;
+      }
+
       if (e.key === 'Delete' || e.key === 'Backspace') {
         const sp = selPatRef.current;
         const sa = selAudRef.current;
@@ -754,11 +759,11 @@ useEffect(() => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFocused, songAutoLen]);
+  }, [isFocused, songAutoLen, snapBeats, onCopyPlaylist]);
 
   const activeGhost = externalGhost ?? internalGhost;
 
-  // 1) Слой статичных клипов, волн и кривых (НЕ тратит CPU во время проигрывания!)
+  // 1) Слой статичных клипов, волн и кривых
   useEffect(() => {
     dirtyRef.current = true;
     dirtyOverlayRef.current = true;
@@ -788,6 +793,10 @@ useEffect(() => {
         miniDraggingRef.current ||
         marqueeRef.current !== null ||
         erasingRef.current.active ||
+        slicingRef.current.active ||
+        sliceHoverRef.current !== null ||
+        loopDragRef.current !== null ||
+        rulerScrubRef.current ||
         dragRef.current !== null ||
         panRef.current !== null ||
         autoNodeDragRef.current !== null ||
@@ -939,7 +948,7 @@ useEffect(() => {
 
       for (const c of localClips) {
         const x = HEADER_W + c.start_beat * pxPerBeat - sx;
-        const w = Math.max(12, c.duration_beats * pxPerBeat);
+        const w = Math.max(8, c.duration_beats * pxPerBeat);
         const y = RULER_H + c.lane * laneHeight - sy + 2;
         const h = laneHeight - 4;
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
@@ -948,6 +957,7 @@ useEffect(() => {
         const pat = patterns.find((p) => p.id === c.pattern_id);
         const color = pat?.color ?? LANE_PALETTE[c.lane % LANE_PALETTE.length];
         const patLen = getPatternAutoLengthBeats(pat);
+        const clipOff = c.offset_beats ?? 0;
 
         ctx.fillStyle = isSel ? 'rgba(82, 24, 48, 0.72)' : hexToRgba(color, 0.17);
         ctx.beginPath();
@@ -967,7 +977,9 @@ useEffect(() => {
 
         ctx.fillStyle = '#f8fafc';
         ctx.font = '600 10px Inter, sans-serif';
-        ctx.fillText(pat ? pat.name : `Pattern ${c.pattern_id + 1}`, x + 7, y + 11);
+        if (w > 24) {
+          ctx.fillText(pat ? pat.name : `Pattern ${c.pattern_id + 1}`, x + 7, y + 11);
+        }
 
         if (pat) {
           ctx.save();
@@ -976,14 +988,19 @@ useEffect(() => {
           ctx.clip();
           ctx.fillStyle = isSel ? '#fda4af' : color;
 
-          const reps = Math.ceil(c.duration_beats / patLen);
-          for (let rep = 0; rep < reps; rep++) {
-            const repOff = rep * patLen;
+          const startRep = Math.floor(clipOff / patLen);
+          const endRep = Math.ceil((clipOff + c.duration_beats) / patLen);
+          for (let rep = startRep; rep < endRep; rep++) {
+            const repOff = rep * patLen - clipOff;
             for (const notes of pat.channel_notes) {
               for (const n of notes) {
-                const nx = x + (repOff + n.start_beat) * pxPerBeat;
-                if (nx > x + w) continue;
-                const nw = Math.max(3, n.duration * pxPerBeat);
+                const ns = repOff + n.start_beat;
+                const ne = ns + n.duration;
+                if (ne <= 0 || ns >= c.duration_beats) continue;
+                const vs = Math.max(0, ns);
+                const ve = Math.min(c.duration_beats, ne);
+                const nx = x + vs * pxPerBeat;
+                const nw = Math.max(2.5, (ve - vs) * pxPerBeat);
                 const ny = y + 18 + ((90 - Math.min(90, Math.max(24, n.key))) / 66) * (h - 23);
                 ctx.fillRect(nx, ny, nw, 2.5);
               }
@@ -995,7 +1012,7 @@ useEffect(() => {
 
       for (const ac of localAudioClips) {
         const x = HEADER_W + ac.start_beat * pxPerBeat - sx;
-        const w = Math.max(14, ac.duration_beats * pxPerBeat);
+        const w = Math.max(8, ac.duration_beats * pxPerBeat);
         const y = RULER_H + ac.lane * laneHeight - sy + 2;
         const h = laneHeight - 4;
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
@@ -1003,6 +1020,11 @@ useEffect(() => {
         const isSel = selAudIds.has(ac.id);
         const isActiveInspector = ac.id === selectedAudioClipId;
         const color = LANE_PALETTE[ac.lane % LANE_PALETTE.length];
+        const acOff = ac.offset_beats ?? 0;
+        const srcBeats =
+          ac.source_beats && ac.source_beats > 0.01 ? ac.source_beats : acOff + ac.duration_beats;
+        const startFrac = Math.min(1, Math.max(0, acOff / srcBeats));
+        const endFrac = Math.min(1, Math.max(startFrac + 0.001, (acOff + ac.duration_beats) / srcBeats));
 
         ctx.fillStyle = isSel ? 'rgba(82, 24, 48, 0.72)' : hexToRgba(color, 0.14);
         ctx.beginPath();
@@ -1024,19 +1046,23 @@ useEffect(() => {
           ac.peaks_max,
           ac.peaks_rms,
           cw,
-          isSel ? '#fb7185' : color
+          isSel ? '#fb7185' : color,
+          startFrac,
+          endFrac
         );
 
         ctx.fillStyle = isSel ? '#f43f5e' : hexToRgba(color, 0.65);
         ctx.fillRect(x, y, w, 15);
         ctx.fillStyle = '#f8fafc';
         ctx.font = '600 10px Inter, sans-serif';
-        const mixLbl = (ac.mixer_track ?? 0) === 0 ? 'M' : `In${ac.mixer_track}`;
-        const pitchLbl =
-          (ac.pitch_cents ?? 0) !== 0
-            ? ` ${ac.pitch_cents! > 0 ? '+' : ''}${Math.round(ac.pitch_cents!)}ct`
-            : '';
-        ctx.fillText(`${ac.name} [${mixLbl}${pitchLbl}]`, x + 6, y + 11);
+        if (w > 24) {
+          const mixLbl = (ac.mixer_track ?? 0) === 0 ? 'M' : `In${ac.mixer_track}`;
+          const pitchLbl =
+            (ac.pitch_cents ?? 0) !== 0
+              ? ` ${ac.pitch_cents! > 0 ? '+' : ''}${Math.round(ac.pitch_cents!)}ct`
+              : '';
+          ctx.fillText(`${ac.name} [${mixLbl}${pitchLbl}]`, x + 6, y + 11);
+        }
         ctx.restore();
 
         ctx.strokeStyle = isSel
@@ -1052,7 +1078,7 @@ useEffect(() => {
 
       for (const auc of localAutoClips) {
         const x = HEADER_W + auc.start_beat * pxPerBeat - sx;
-        const w = Math.max(14, auc.duration_beats * pxPerBeat);
+        const w = Math.max(8, auc.duration_beats * pxPerBeat);
         const y = RULER_H + auc.lane * laneHeight - sy + 2;
         const h = laneHeight - 4;
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
@@ -1060,6 +1086,9 @@ useEffect(() => {
         const isSel = selAutoIds.has(auc.id);
         const isEdited = auc.id === selectedAutoClipId;
         const color = auc.color || LANE_PALETTE[auc.lane % LANE_PALETTE.length];
+        const aucOff = auc.offset_beats ?? 0;
+        const srcBeats =
+          auc.source_beats && auc.source_beats > 0.01 ? auc.source_beats : aucOff + auc.duration_beats;
 
         ctx.fillStyle = isSel ? 'rgba(82, 24, 48, 0.72)' : hexToRgba(color, 0.14);
         ctx.beginPath();
@@ -1075,7 +1104,9 @@ useEffect(() => {
         ctx.fillRect(x, y, w, 15);
         ctx.fillStyle = '#f8fafc';
         ctx.font = '600 10px Inter, sans-serif';
-        ctx.fillText(`📈 ${auc.name}`, x + 6, y + 11);
+        if (w > 24) {
+          ctx.fillText(`📈 ${auc.name}`, x + 6, y + 11);
+        }
 
         const cyTop = y + 18;
         const cyBot = y + h - 5;
@@ -1087,9 +1118,10 @@ useEffect(() => {
           ctx.beginPath();
           ctx.moveTo(x, cyBot + 4);
           for (let s = 0; s <= steps; s++) {
-            const nx = s / steps;
+            const localB = aucOff + (s / steps) * auc.duration_beats;
+            const nx = Math.min(1, Math.max(0, localB / Math.max(0.01, srcBeats)));
             const ny = evalAutomationPoints(auc.points, nx);
-            ctx.lineTo(x + nx * w, cyBot - ny * curveH);
+            ctx.lineTo(x + (s / steps) * w, cyBot - ny * curveH);
           }
           ctx.lineTo(x + w, cyBot + 4);
           ctx.closePath();
@@ -1100,9 +1132,10 @@ useEffect(() => {
           ctx.lineWidth = 2;
           ctx.beginPath();
           for (let s = 0; s <= steps; s++) {
-            const nx = s / steps;
+            const localB = aucOff + (s / steps) * auc.duration_beats;
+            const nx = Math.min(1, Math.max(0, localB / Math.max(0.01, srcBeats)));
             const ny = evalAutomationPoints(auc.points, nx);
-            const px = x + nx * w;
+            const px = x + (s / steps) * w;
             const py = cyBot - ny * curveH;
             if (s === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
@@ -1112,21 +1145,27 @@ useEffect(() => {
           if (w > 22) {
             for (let i = 0; i < auc.points.length; i++) {
               const p = auc.points[i];
-              const px = x + p.x * w;
+              const localBeat = p.x * srcBeats - aucOff;
+              if (localBeat < -0.001 || localBeat > auc.duration_beats + 0.001) continue;
+              const px = x + (localBeat / auc.duration_beats) * w;
               const py = cyBot - p.y * curveH;
 
-              if (i < auc.points.length - 1 && (auc.points[i + 1].x - p.x) * w > 26) {
-                const mx = (p.x + auc.points[i + 1].x) * 0.5;
-                const my = evalAutomationPoints(auc.points, mx);
-                const hx = x + mx * w;
-                const hy = cyBot - my * curveH;
-                ctx.fillStyle = '#14171f';
-                ctx.strokeStyle = '#e2e8f0';
-                ctx.lineWidth = 1.3;
-                ctx.beginPath();
-                ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.stroke();
+              if (i < auc.points.length - 1) {
+                const nextLocal = auc.points[i + 1].x * srcBeats - aucOff;
+                const segPx = ((nextLocal - localBeat) / auc.duration_beats) * w;
+                if (segPx > 26 && nextLocal <= auc.duration_beats + 0.001) {
+                  const mx = (p.x + auc.points[i + 1].x) * 0.5;
+                  const my = evalAutomationPoints(auc.points, mx);
+                  const hx = x + (((mx * srcBeats - aucOff) / auc.duration_beats) * w);
+                  const hy = cyBot - my * curveH;
+                  ctx.fillStyle = '#14171f';
+                  ctx.strokeStyle = '#e2e8f0';
+                  ctx.lineWidth = 1.3;
+                  ctx.beginPath();
+                  ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+                  ctx.fill();
+                  ctx.stroke();
+                }
               }
 
               ctx.fillStyle =
@@ -1150,6 +1189,23 @@ useEffect(() => {
         ctx.beginPath();
         ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 5);
         ctx.stroke();
+      }
+
+      if (sliceHoverRef.current && (tool === 'slice' || slicingRef.current.active)) {
+        const cutBeat = slicingRef.current.active
+          ? slicingRef.current.cutBeat
+          : sliceHoverRef.current.beat;
+        const cx = HEADER_W + cutBeat * pxPerBeat - sx;
+        if (cx >= HEADER_W && cx <= cw) {
+          ctx.strokeStyle = '#f97316';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(cx, RULER_H);
+          ctx.lineTo(cx, ch);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
 
       if (activeAutoTooltip) {
@@ -1193,7 +1249,7 @@ useEffect(() => {
       }
 
       const mq = marqueeRef.current;
-      if (mq) {
+      if (mq && mq.active) {
         const mx = Math.min(mq.startX, mq.curX);
         const my = Math.min(mq.startY, mq.curY);
         const mw = Math.abs(mq.curX - mq.startX);
@@ -1222,6 +1278,25 @@ useEffect(() => {
         const bx = HEADER_W + b * pxPerBeat - sx;
         if (bx >= HEADER_W - 10 && bx <= cw) {
           ctx.fillText(`${b / 4 + 1}`, bx + 4, 15);
+        }
+      }
+
+      const liveLoop = loopDragRef.current
+        ? {
+            enabled: true,
+            startBeat: Math.min(loopDragRef.current.anchorBeat, loopDragRef.current.curBeat),
+            endBeat: Math.max(loopDragRef.current.anchorBeat, loopDragRef.current.curBeat),
+          }
+        : loopRange;
+
+      if (liveLoop.enabled && liveLoop.endBeat > liveLoop.startBeat) {
+        const lx1 = Math.max(HEADER_W, HEADER_W + liveLoop.startBeat * pxPerBeat - sx);
+        const lx2 = Math.min(cw, HEADER_W + liveLoop.endBeat * pxPerBeat - sx);
+        if (lx2 > lx1) {
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.34)';
+          ctx.fillRect(lx1, 0, lx2 - lx1, RULER_H);
+          ctx.fillStyle = '#f87171';
+          ctx.fillRect(lx1, 0, lx2 - lx1, 3);
         }
       }
 
@@ -1304,9 +1379,11 @@ useEffect(() => {
     pxPerBeat,
     laneHeight,
     activeGhost,
+    loopRange,
+    tool,
   ]);
 
-  // 2) Отдельный сверхбыстрый 60 FPS слой только для плейхеда (0.03 мс на кадр!)
+  // 2) Отдельный быстрый слой только для плейхеда
   useEffect(() => {
     dirtyOverlayRef.current = true;
     let raf = 0;
@@ -1365,7 +1442,7 @@ useEffect(() => {
         pctx.scale(dpr, dpr);
         pctx.clearRect(0, 0, cw, ch);
         if (songMode) {
-          const px = HEADER_W + (curBeat % songAutoLen) * pxPerBeat - sx;
+          const px = HEADER_W + curBeat * pxPerBeat - sx;
           if (px >= HEADER_W && px <= cw) {
             pctx.strokeStyle = '#e2e8f0';
             pctx.lineWidth = 1.6;
@@ -1393,7 +1470,7 @@ useEffect(() => {
         mctx.clearRect(0, 0, mw, mh);
         if (songMode) {
           const { totalBeats } = miniMetaRef.current;
-          const mpx = ((curBeat % songAutoLen) / totalBeats) * mw;
+          const mpx = (curBeat / totalBeats) * mw;
           mctx.strokeStyle = '#ffffff';
           mctx.lineWidth = 1.4;
           mctx.beginPath();
@@ -1453,6 +1530,12 @@ useEffect(() => {
     const beat = Math.max(0, (x - HEADER_W + scrollRef.current.x) / pxPerBeat);
     const lane = Math.max(0, Math.floor((y - RULER_H + scrollRef.current.y) / laneHeight));
     return { lane, beat, x, y };
+  };
+
+  const coordsFromCanvasXY = (x: number, y: number) => {
+    const beat = Math.max(0, (x - HEADER_W + scrollRef.current.x) / pxPerBeat);
+    const lane = Math.max(0, Math.floor((y - RULER_H + scrollRef.current.y) / laneHeight));
+    return { lane, beat };
   };
 
   const panFromMiniMap = (clientX: number) => {
@@ -1565,6 +1648,8 @@ useEffect(() => {
       lane,
       start_beat: 0,
       duration_beats: 8,
+      offset_beats: 0,
+      source_beats: 8,
       target,
       min_val: minVal,
       max_val: maxVal,
@@ -1620,8 +1705,221 @@ useEffect(() => {
     }
   };
 
+  const eraseSegment = (x0: number, y0: number, x1: number, y1: number) => {
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    const steps = Math.max(1, Math.ceil(dist / 6));
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const sx = x0 + (x1 - x0) * t;
+      const sy = y0 + (y1 - y0) * t;
+      if (sx < HEADER_W || sy < RULER_H) continue;
+      const { lane, beat } = coordsFromCanvasXY(sx, sy);
+      eraseClipAt(lane, beat);
+    }
+  };
+
+  const sliceAtLaneBeat = (lane: number, cutBeat: number, deleteSmaller: boolean) => {
+    const sliceEps = 0.02;
+    const sliced = slicingRef.current.slicedIds;
+
+    // 1. Pattern clips
+    let patChanged = false;
+    const nextPats: PlaylistClip[] = [];
+    for (const c of localClipsRef.current) {
+      const key = `p:${c.id}`;
+      const cEnd = c.start_beat + c.duration_beats;
+      if (
+        !sliced.has(key) &&
+        c.lane === lane &&
+        cutBeat > c.start_beat + sliceEps &&
+        cutBeat < cEnd - sliceEps
+      ) {
+        const leftDur = cutBeat - c.start_beat;
+        const rightDur = cEnd - cutBeat;
+        const origOff = c.offset_beats ?? 0;
+        const leftPart: PlaylistClip = {
+          ...c,
+          duration_beats: leftDur,
+          offset_beats: origOff,
+        };
+        const rightId = nextTempIdRef.current++;
+        const rightPart: PlaylistClip = {
+          ...c,
+          id: rightId,
+          start_beat: cutBeat,
+          duration_beats: rightDur,
+          offset_beats: origOff + leftDur,
+        };
+        sliced.add(key);
+        sliced.add(`p:${rightId}`);
+        patChanged = true;
+        if (deleteSmaller) {
+          nextPats.push(leftDur >= rightDur ? leftPart : rightPart);
+        } else {
+          nextPats.push(leftPart, rightPart);
+        }
+      } else {
+        nextPats.push(c);
+      }
+    }
+    if (patChanged) {
+      setClipsBoth(nextPats);
+      slicingRef.current.changed = true;
+    }
+
+    // 2. Audio clips
+    let audChanged = false;
+    const nextAuds: AudioClipInfo[] = [];
+    for (const a of localAudioRef.current) {
+      const key = `a:${a.id}`;
+      const aEnd = a.start_beat + a.duration_beats;
+      if (
+        !sliced.has(key) &&
+        a.lane === lane &&
+        cutBeat > a.start_beat + sliceEps &&
+        cutBeat < aEnd - sliceEps
+      ) {
+        const leftDur = cutBeat - a.start_beat;
+        const rightDur = aEnd - cutBeat;
+        const origOff = a.offset_beats ?? 0;
+        const srcBeats =
+          a.source_beats && a.source_beats > 0.01 ? a.source_beats : origOff + a.duration_beats;
+        const leftPart: AudioClipInfo = {
+          ...a,
+          duration_beats: leftDur,
+          offset_beats: origOff,
+          source_beats: srcBeats,
+        };
+        const rightId = nextTempIdRef.current++;
+        const rightPart: AudioClipInfo = {
+          ...a,
+          id: rightId,
+          start_beat: cutBeat,
+          duration_beats: rightDur,
+          offset_beats: origOff + leftDur,
+          source_beats: srcBeats,
+        };
+        sliced.add(key);
+        sliced.add(`a:${rightId}`);
+        audChanged = true;
+        if (deleteSmaller) {
+          nextAuds.push(leftDur >= rightDur ? leftPart : rightPart);
+        } else {
+          nextAuds.push(leftPart, rightPart);
+        }
+      } else {
+        nextAuds.push(a);
+      }
+    }
+    if (audChanged) {
+      setAudioBoth(nextAuds);
+      slicingRef.current.changed = true;
+    }
+
+    // 3. Automation clips
+    let autoChanged = false;
+    const nextAutos: AutomationClipInfo[] = [];
+    for (const u of localAutoRef.current) {
+      const key = `u:${u.id}`;
+      const uEnd = u.start_beat + u.duration_beats;
+      if (
+        !sliced.has(key) &&
+        u.lane === lane &&
+        cutBeat > u.start_beat + sliceEps &&
+        cutBeat < uEnd - sliceEps
+      ) {
+        const leftDur = cutBeat - u.start_beat;
+        const rightDur = uEnd - cutBeat;
+        const origOff = u.offset_beats ?? 0;
+        const srcBeats =
+          u.source_beats && u.source_beats > 0.01 ? u.source_beats : origOff + u.duration_beats;
+        const leftPart: AutomationClipInfo = {
+          ...u,
+          duration_beats: leftDur,
+          offset_beats: origOff,
+          source_beats: srcBeats,
+        };
+        const rightId = nextTempIdRef.current++;
+        const rightPart: AutomationClipInfo = {
+          ...u,
+          id: rightId,
+          start_beat: cutBeat,
+          duration_beats: rightDur,
+          offset_beats: origOff + leftDur,
+          source_beats: srcBeats,
+          points: u.points.map((pt) => ({ ...pt })),
+        };
+        sliced.add(key);
+        sliced.add(`u:${rightId}`);
+        autoChanged = true;
+        if (deleteSmaller) {
+          nextAutos.push(leftDur >= rightDur ? leftPart : rightPart);
+        } else {
+          nextAutos.push(leftPart, rightPart);
+        }
+      } else {
+        nextAutos.push(u);
+      }
+    }
+    if (autoChanged) {
+      setAutoBoth(nextAutos);
+      slicingRef.current.changed = true;
+    }
+  };
+
+  const sliceSweepY = (y0: number, y1: number) => {
+    const cutBeat = slicingRef.current.cutBeat;
+    const minY = Math.max(RULER_H, Math.min(y0, y1));
+    const maxY = Math.max(RULER_H, Math.max(y0, y1));
+    const laneA = Math.max(0, Math.floor((minY - RULER_H + scrollRef.current.y) / laneHeight));
+    const laneB = Math.max(0, Math.floor((maxY - RULER_H + scrollRef.current.y) / laneHeight));
+    for (let ln = laneA; ln <= laneB; ln++) {
+      sliceAtLaneBeat(ln, cutBeat, slicingRef.current.deleteSmaller);
+    }
+  };
+
   const finishInteraction = () => {
     setActiveAutoTooltip(null);
+    rulerScrubRef.current = false;
+
+    if (loopDragRef.current) {
+      const ld = loopDragRef.current;
+      loopDragRef.current = null;
+      dirtyRef.current = true;
+      if (!ld.moved) {
+        onSetLoopRange({ ...loopRange, enabled: false });
+      } else {
+        const s = Math.min(ld.anchorBeat, ld.curBeat);
+        let e = Math.max(ld.anchorBeat, ld.curBeat);
+        if (e - s < snapBeats) e = s + Math.max(1, snapBeats);
+        onSetLoopRange({ enabled: true, startBeat: s, endBeat: e });
+        onSeek(s);
+      }
+    }
+
+    if (slicingRef.current.active) {
+      const changed = slicingRef.current.changed;
+      slicingRef.current = {
+        active: false,
+        changed: false,
+        cutBeat: 0,
+        prevY: 0,
+        slicedIds: new Set(),
+        deleteSmaller: false,
+      };
+      dirtyRef.current = true;
+      if (changed) {
+        commitPlaylist(localClipsRef.current, localAudioRef.current, localAutoRef.current);
+      }
+    }
+
+    if (paintDragRef.current) {
+      const changed = paintDragRef.current.changed;
+      paintDragRef.current = null;
+      if (changed) {
+        commitPlaylist(localClipsRef.current, localAudioRef.current, localAutoRef.current);
+      }
+    }
 
     if (autoNodeDragRef.current) {
       autoNodeDragRef.current = null;
@@ -1633,13 +1931,33 @@ useEffect(() => {
     }
     if (erasingRef.current.active) {
       const changed = erasingRef.current.changed;
-      erasingRef.current = { active: false, changed: false };
+      erasingRef.current = { active: false, changed: false, prevX: 0, prevY: 0 };
       if (changed) {
         commitPlaylist(localClipsRef.current, localAudioRef.current, localAutoRef.current);
       }
     }
     if (marqueeRef.current) {
+      const mq = marqueeRef.current;
       marqueeRef.current = null;
+      if (!mq.active && mq.pendingToggle) {
+        const pt = mq.pendingToggle;
+        if (pt.type === 'auto') {
+          const nextU = new Set(selAutoRef.current);
+          if (nextU.has(pt.id)) nextU.delete(pt.id);
+          else nextU.add(pt.id);
+          setSelBoth(selPatRef.current, selAudRef.current, nextU);
+        } else if (pt.type === 'audio') {
+          const nextA = new Set(selAudRef.current);
+          if (nextA.has(pt.id)) nextA.delete(pt.id);
+          else nextA.add(pt.id);
+          setSelBoth(selPatRef.current, nextA, selAutoRef.current);
+        } else {
+          const nextP = new Set(selPatRef.current);
+          if (nextP.has(pt.id)) nextP.delete(pt.id);
+          else nextP.add(pt.id);
+          setSelBoth(nextP, selAudRef.current, selAutoRef.current);
+        }
+      }
       dirtyRef.current = true;
     }
     if (dragRef.current) {
@@ -1663,18 +1981,23 @@ useEffect(() => {
     for (let ci = localAutoRef.current.length - 1; ci >= 0; ci--) {
       const auc = localAutoRef.current[ci];
       const x = HEADER_W + auc.start_beat * pxPerBeat - sx;
-      const w = Math.max(14, auc.duration_beats * pxPerBeat);
+      const w = Math.max(8, auc.duration_beats * pxPerBeat);
       const y = RULER_H + auc.lane * laneHeight - sy + 2;
       const h = laneHeight - 4;
       if (mouseX < x - 6 || mouseX > x + w + 6 || mouseY < y || mouseY > y + h) continue;
 
+      const aucOff = auc.offset_beats ?? 0;
+      const srcBeats =
+        auc.source_beats && auc.source_beats > 0.01 ? auc.source_beats : aucOff + auc.duration_beats;
       const cyTop = y + 18;
       const cyBot = y + h - 5;
       const curveH = Math.max(6, cyBot - cyTop);
 
       for (let i = 0; i < auc.points.length; i++) {
         const p = auc.points[i];
-        const px = x + p.x * w;
+        const localBeat = p.x * srcBeats - aucOff;
+        if (localBeat < -0.001 || localBeat > auc.duration_beats + 0.001) continue;
+        const px = x + (localBeat / auc.duration_beats) * w;
         const py = cyBot - p.y * curveH;
         if (Math.hypot(mouseX - px, mouseY - py) <= 8) {
           return { kind: 'node' as const, clip: auc, pointIndex: i, px, py };
@@ -1682,10 +2005,12 @@ useEffect(() => {
       }
 
       for (let i = 0; i < auc.points.length - 1; i++) {
-        if ((auc.points[i + 1].x - auc.points[i].x) * w <= 26) continue;
+        const lb0 = auc.points[i].x * srcBeats - aucOff;
+        const lb1 = auc.points[i + 1].x * srcBeats - aucOff;
+        if (((lb1 - lb0) / auc.duration_beats) * w <= 26) continue;
         const mx = (auc.points[i].x + auc.points[i + 1].x) * 0.5;
         const my = evalAutomationPoints(auc.points, mx);
-        const hx = x + mx * w;
+        const hx = x + ((mx * srcBeats - aucOff) / auc.duration_beats) * w;
         const hy = cyBot - my * curveH;
         if (Math.hypot(mouseX - hx, mouseY - hy) <= 8) {
           return { kind: 'tension' as const, clip: auc, pointIndex: i, px: hx, py: hy };
@@ -1726,7 +2051,22 @@ useEffect(() => {
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
 
     if (x >= HEADER_W && y <= RULER_H) {
-      onSeek(beat);
+      if (e.button === 2) {
+        if (loopRange.enabled) onSetLoopRange({ ...loopRange, enabled: false });
+        return;
+      }
+      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+        const bSnap = snapFloorVal(beat, e.altKey);
+        loopDragRef.current = { anchorBeat: bSnap, curBeat: bSnap, moved: false };
+        dirtyRef.current = true;
+        attachWindowMouseUp();
+        return;
+      }
+      if (e.button === 0) {
+        rulerScrubRef.current = true;
+        onSeek(Math.max(0, beat));
+        attachWindowMouseUp();
+      }
       return;
     }
 
@@ -1739,8 +2079,31 @@ useEffect(() => {
     }
     if (x < HEADER_W || y < RULER_H) return;
 
+    if (e.button === 2 || tool === 'erase') {
+      erasingRef.current = { active: true, changed: false, prevX: x, prevY: y };
+      eraseClipAt(lane, beat);
+      attachWindowMouseUp();
+      return;
+    }
+
+    if (e.button === 0 && tool === 'slice' && !e.ctrlKey && !e.metaKey) {
+      const cutBeat = snapBeatVal(beat, e.altKey);
+      slicingRef.current = {
+        active: true,
+        changed: false,
+        cutBeat,
+        prevY: y,
+        slicedIds: new Set(),
+        deleteSmaller: e.shiftKey,
+      };
+      sliceAtLaneBeat(lane, cutBeat, e.shiftKey);
+      dirtyRef.current = true;
+      attachWindowMouseUp();
+      return;
+    }
+
     const handleHit = hitTestAutomationHandles(x, y);
-    if (handleHit) {
+    if (handleHit && !e.ctrlKey && !e.metaKey) {
       setSelectedAutoClipId(handleHit.clip.id);
       setSelectedAutoKey(automationTargetKey(handleHit.clip.target));
       setPaintKind('auto');
@@ -1758,21 +2121,6 @@ useEffect(() => {
               )
             );
           }
-        } else {
-          commitPlaylist(
-            localClipsRef.current,
-            localAudioRef.current,
-            localAutoRef.current.map((c) =>
-              c.id === handleHit.clip.id
-                ? {
-                    ...c,
-                    points: c.points.map((pt, idx) =>
-                      idx === handleHit.pointIndex ? { ...pt, tension: 0 } : pt
-                    ),
-                  }
-                : c
-            )
-          );
         }
         return;
       }
@@ -1807,13 +2155,6 @@ useEffect(() => {
       }
     }
 
-    if (e.button === 2 || tool === 'erase') {
-      erasingRef.current = { active: true, changed: false };
-      eraseClipAt(lane, beat);
-      attachWindowMouseUp();
-      return;
-    }
-
     if (e.button !== 0) return;
 
     const hitAuto = [...localAutoRef.current]
@@ -1836,18 +2177,45 @@ useEffect(() => {
                 c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats
             );
 
-    if (hitAuto && e.shiftKey) {
+    // Ctrl + Drag работает ВСЕГДА как рамка выделения (даже если старт был поверх клипа!)
+    if (e.ctrlKey || e.metaKey) {
+      const pendingToggle = hitAuto
+        ? { type: 'auto' as const, id: hitAuto.id }
+        : hitAudio
+          ? { type: 'audio' as const, id: hitAudio.id }
+          : hitPat
+            ? { type: 'pattern' as const, id: hitPat.id }
+            : undefined;
+      marqueeRef.current = {
+        startX: x,
+        startY: y,
+        curX: x,
+        curY: y,
+        active: false,
+        pendingToggle,
+      };
+      attachWindowMouseUp();
+      return;
+    }
+
+    if (hitAuto && e.shiftKey && !e.altKey) {
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
       const cx = HEADER_W + hitAuto.start_beat * pxPerBeat - sx;
-      const cw = Math.max(14, hitAuto.duration_beats * pxPerBeat);
+      const cw = Math.max(8, hitAuto.duration_beats * pxPerBeat);
       const cy = RULER_H + hitAuto.lane * laneHeight - sy + 2;
       const ch = laneHeight - 4;
       const cyTop = cy + 18;
       const cyBot = cy + ch - 5;
       const curveH = Math.max(6, cyBot - cyTop);
 
-      const nx = Math.min(0.995, Math.max(0.005, (x - cx) / cw));
+      const aucOff = hitAuto.offset_beats ?? 0;
+      const srcBeats =
+        hitAuto.source_beats && hitAuto.source_beats > 0.01
+          ? hitAuto.source_beats
+          : aucOff + hitAuto.duration_beats;
+      const localBeat = Math.max(0, Math.min(hitAuto.duration_beats, (x - cx) / pxPerBeat));
+      const nx = Math.min(0.995, Math.max(0.005, (aucOff + localBeat) / Math.max(0.01, srcBeats)));
       const ny = Math.min(1, Math.max(0, (cyBot - y) / curveH));
       const nextPts = [...hitAuto.points, { x: nx, y: ny, tension: 0 }].sort((a, b) => a.x - b.x);
       const newIdx = nextPts.findIndex((p) => p.x === nx && p.y === ny);
@@ -1871,8 +2239,16 @@ useEffect(() => {
     if (hitAuto && e.altKey) {
       const sx = scrollRef.current.x;
       const cx = HEADER_W + hitAuto.start_beat * pxPerBeat - sx;
-      const cw = Math.max(14, hitAuto.duration_beats * pxPerBeat);
-      const nx = Math.min(1, Math.max(0, (x - cx) / cw));
+      const cw = Math.max(8, hitAuto.duration_beats * pxPerBeat);
+      const aucOff = hitAuto.offset_beats ?? 0;
+      const srcBeats =
+        hitAuto.source_beats && hitAuto.source_beats > 0.01
+          ? hitAuto.source_beats
+          : aucOff + hitAuto.duration_beats;
+      const nx = Math.min(
+        1,
+        Math.max(0, (aucOff + ((x - cx) / cw) * hitAuto.duration_beats) / Math.max(0.01, srcBeats))
+      );
       let segIdx = 0;
       for (let i = 0; i < hitAuto.points.length - 1; i++) {
         if (nx >= hitAuto.points[i].x && nx <= hitAuto.points[i + 1].x) {
@@ -1888,34 +2264,6 @@ useEffect(() => {
         origTension: hitAuto.points[segIdx]?.tension ?? 0,
       };
       attachWindowMouseUp();
-      return;
-    }
-
-    if (e.ctrlKey || e.metaKey) {
-      if (hitAuto) {
-        const nextU = new Set(selAutoRef.current);
-        if (nextU.has(hitAuto.id)) nextU.delete(hitAuto.id);
-        else nextU.add(hitAuto.id);
-        setSelBoth(selPatRef.current, selAudRef.current, nextU);
-        setSelectedAutoClipId(hitAuto.id);
-        setSelectedAutoKey(automationTargetKey(hitAuto.target));
-      } else if (hitAudio) {
-        const nextA = new Set(selAudRef.current);
-        if (nextA.has(hitAudio.id)) nextA.delete(hitAudio.id);
-        else nextA.add(hitAudio.id);
-        setSelBoth(selPatRef.current, nextA, selAutoRef.current);
-        setSelectedAudioClipId(hitAudio.id);
-        setSelectedAudioPath(hitAudio.file_path);
-      } else if (hitPat) {
-        const nextP = new Set(selPatRef.current);
-        if (nextP.has(hitPat.id)) nextP.delete(hitPat.id);
-        else nextP.add(hitPat.id);
-        setSelBoth(nextP, selAudRef.current, selAutoRef.current);
-      } else {
-        marqueeRef.current = { startX: x, startY: y, curX: x, curY: y };
-        setSelBoth(new Set(), new Set(), new Set());
-        attachWindowMouseUp();
-      }
       return;
     }
 
@@ -1956,31 +2304,191 @@ useEffect(() => {
       }
 
       const anchor = hitAuto ?? hitAudio ?? hitPat!;
+      const leftEdgeX = HEADER_W + anchor.start_beat * pxPerBeat - scrollRef.current.x;
       const rightEdgeX =
         HEADER_W + (anchor.start_beat + anchor.duration_beats) * pxPerBeat - scrollRef.current.x;
-      const isResize = x >= rightEdgeX - 8 && x <= rightEdgeX + 2;
+      const clipW = rightEdgeX - leftEdgeX;
 
-      const patOrig = new Map<number, { lane: number; start_beat: number; duration_beats: number }>();
+      const isResizeRight = clipW >= 16 && x >= rightEdgeX - 7 && x <= rightEdgeX + 2;
+      const isResizeLeft = !isResizeRight && clipW >= 20 && x >= leftEdgeX - 2 && x <= leftEdgeX + 7;
+
+      // Shift + Drag на клипе = мгновенное клонирование (как в FL Studio!)
+      if (e.shiftKey && !isResizeLeft && !isResizeRight) {
+        const cloneSp = new Set<number>();
+        const cloneSa = new Set<number>();
+        const cloneSu = new Set<number>();
+        const clonedP: PlaylistClip[] = [];
+        const clonedA: AudioClipInfo[] = [];
+        const clonedU: AutomationClipInfo[] = [];
+        let clonedAnchorId = anchor.id;
+
+        for (const c of localClipsRef.current) {
+          if (sp.has(c.id)) {
+            const nid = nextTempIdRef.current++;
+            if (anchor === c) clonedAnchorId = nid;
+            cloneSp.add(nid);
+            clonedP.push({ ...c, id: nid });
+          }
+        }
+        for (const a of localAudioRef.current) {
+          if (sa.has(a.id)) {
+            const nid = nextTempIdRef.current++;
+            if (anchor === a) clonedAnchorId = nid;
+            cloneSa.add(nid);
+            clonedA.push({ ...a, id: nid });
+          }
+        }
+        for (const u of localAutoRef.current) {
+          if (su.has(u.id)) {
+            const nid = nextTempIdRef.current++;
+            if (anchor === u) clonedAnchorId = nid;
+            cloneSu.add(nid);
+            clonedU.push({ ...u, id: nid, points: u.points.map((pt) => ({ ...pt })) });
+          }
+        }
+
+        const allP = [...localClipsRef.current, ...clonedP];
+        const allA = [...localAudioRef.current, ...clonedA];
+        const allU = [...localAutoRef.current, ...clonedU];
+        setClipsBoth(allP);
+        setAudioBoth(allA);
+        setAutoBoth(allU);
+        setSelBoth(cloneSp, cloneSa, cloneSu);
+        sp = cloneSp;
+        sa = cloneSa;
+        su = cloneSu;
+        anchor.id; // keep reference check clean
+
+        const patOrig = new Map<
+          number,
+          { lane: number; start_beat: number; duration_beats: number; offset_beats: number }
+        >();
+        for (const c of clonedP) {
+          patOrig.set(c.id, {
+            lane: c.lane,
+            start_beat: c.start_beat,
+            duration_beats: c.duration_beats,
+            offset_beats: c.offset_beats ?? 0,
+          });
+        }
+        const audOrig = new Map<
+          number,
+          {
+            lane: number;
+            start_beat: number;
+            duration_beats: number;
+            offset_beats: number;
+            source_beats: number;
+          }
+        >();
+        for (const a of clonedA) {
+          const off = a.offset_beats ?? 0;
+          audOrig.set(a.id, {
+            lane: a.lane,
+            start_beat: a.start_beat,
+            duration_beats: a.duration_beats,
+            offset_beats: off,
+            source_beats: a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+          });
+        }
+        const autoOrig = new Map<
+          number,
+          {
+            lane: number;
+            start_beat: number;
+            duration_beats: number;
+            offset_beats: number;
+            source_beats: number;
+          }
+        >();
+        for (const u of clonedU) {
+          const off = u.offset_beats ?? 0;
+          autoOrig.set(u.id, {
+            lane: u.lane,
+            start_beat: u.start_beat,
+            duration_beats: u.duration_beats,
+            offset_beats: off,
+            source_beats: u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
+          });
+        }
+
+        dragRef.current = {
+          kind: 'move',
+          anchorType: hitAuto ? 'auto' : hitAudio ? 'audio' : 'pattern',
+          anchorId: clonedAnchorId,
+          anchorStartBeat: anchor.start_beat,
+          anchorLane: anchor.lane,
+          anchorEndBeat: anchor.start_beat + anchor.duration_beats,
+          beatOffset: beat - anchor.start_beat,
+          patOrig,
+          audOrig,
+          autoOrig,
+        };
+        attachWindowMouseUp();
+        return;
+      }
+
+      const patOrig = new Map<
+        number,
+        { lane: number; start_beat: number; duration_beats: number; offset_beats: number }
+      >();
       for (const c of localClipsRef.current) {
         if (sp.has(c.id)) {
-          patOrig.set(c.id, { lane: c.lane, start_beat: c.start_beat, duration_beats: c.duration_beats });
+          patOrig.set(c.id, {
+            lane: c.lane,
+            start_beat: c.start_beat,
+            duration_beats: c.duration_beats,
+            offset_beats: c.offset_beats ?? 0,
+          });
         }
       }
-      const audOrig = new Map<number, { lane: number; start_beat: number; duration_beats: number }>();
+      const audOrig = new Map<
+        number,
+        {
+          lane: number;
+          start_beat: number;
+          duration_beats: number;
+          offset_beats: number;
+          source_beats: number;
+        }
+      >();
       for (const a of localAudioRef.current) {
         if (sa.has(a.id)) {
-          audOrig.set(a.id, { lane: a.lane, start_beat: a.start_beat, duration_beats: a.duration_beats });
+          const off = a.offset_beats ?? 0;
+          audOrig.set(a.id, {
+            lane: a.lane,
+            start_beat: a.start_beat,
+            duration_beats: a.duration_beats,
+            offset_beats: off,
+            source_beats: a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+          });
         }
       }
-      const autoOrig = new Map<number, { lane: number; start_beat: number; duration_beats: number }>();
+      const autoOrig = new Map<
+        number,
+        {
+          lane: number;
+          start_beat: number;
+          duration_beats: number;
+          offset_beats: number;
+          source_beats: number;
+        }
+      >();
       for (const u of localAutoRef.current) {
         if (su.has(u.id)) {
-          autoOrig.set(u.id, { lane: u.lane, start_beat: u.start_beat, duration_beats: u.duration_beats });
+          const off = u.offset_beats ?? 0;
+          autoOrig.set(u.id, {
+            lane: u.lane,
+            start_beat: u.start_beat,
+            duration_beats: u.duration_beats,
+            offset_beats: off,
+            source_beats: u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
+          });
         }
       }
 
       dragRef.current = {
-        kind: isResize ? 'resize' : 'move',
+        kind: isResizeLeft ? 'resize-left' : isResizeRight ? 'resize-right' : 'move',
         anchorType: hitAuto ? 'auto' : hitAudio ? 'audio' : 'pattern',
         anchorId: anchor.id,
         anchorStartBeat: anchor.start_beat,
@@ -2009,6 +2517,8 @@ useEffect(() => {
           lane,
           start_beat: startBeat,
           duration_beats: 8,
+          offset_beats: 0,
+          source_beats: 8,
           target: preset.target,
           min_val: preset.min_val,
           max_val: preset.max_val,
@@ -2034,17 +2544,28 @@ useEffect(() => {
     }
 
     const pat = patterns.find((p) => p.id === activePatternId);
+    const dur = getPatternAutoLengthBeats(pat);
     const newClip: PlaylistClip = {
       id: nextTempIdRef.current++,
       pattern_id: activePatternId,
       lane,
       start_beat: startBeat,
-      duration_beats: getPatternAutoLengthBeats(pat),
+      duration_beats: dur,
+      offset_beats: 0,
     };
-    commitPlaylist([...localClipsRef.current, newClip], localAudioRef.current, localAutoRef.current);
+    setClipsBoth([...localClipsRef.current, newClip]);
+    paintDragRef.current = {
+      active: true,
+      lane,
+      lastBeat: startBeat,
+      stepBeats: dur,
+      changed: true,
+    };
+    attachWindowMouseUp();
   };
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (tool === 'slice') return;
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
     if (x < HEADER_W || y < RULER_H) return;
 
@@ -2055,14 +2576,19 @@ useEffect(() => {
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
       const cx = HEADER_W + hitAuto.start_beat * pxPerBeat - sx;
-      const cw = Math.max(14, hitAuto.duration_beats * pxPerBeat);
       const cy = RULER_H + hitAuto.lane * laneHeight - sy + 2;
       const ch = laneHeight - 4;
       const cyTop = cy + 18;
       const cyBot = cy + ch - 5;
       const curveH = Math.max(6, cyBot - cyTop);
 
-      const nx = Math.min(0.995, Math.max(0.005, (x - cx) / cw));
+      const aucOff = hitAuto.offset_beats ?? 0;
+      const srcBeats =
+        hitAuto.source_beats && hitAuto.source_beats > 0.01
+          ? hitAuto.source_beats
+          : aucOff + hitAuto.duration_beats;
+      const localBeat = Math.max(0, Math.min(hitAuto.duration_beats, (x - cx) / pxPerBeat));
+      const nx = Math.min(0.995, Math.max(0.005, (aucOff + localBeat) / Math.max(0.01, srcBeats)));
       const ny = Math.min(1, Math.max(0, (cyBot - y) / curveH));
       const nextPts = [...hitAuto.points, { x: nx, y: ny, tension: 0 }].sort((a, b) => a.x - b.x);
       setSelectedAutoClipId(hitAuto.id);
@@ -2104,6 +2630,54 @@ useEffect(() => {
 
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
 
+    if (rulerScrubRef.current) {
+      onSeek(Math.max(0, beat));
+      return;
+    }
+
+    if (loopDragRef.current) {
+      const cur = snapBeatVal(beat, e.altKey);
+      if (cur !== loopDragRef.current.curBeat) {
+        loopDragRef.current.moved = true;
+        loopDragRef.current.curBeat = cur;
+        dirtyRef.current = true;
+      }
+      return;
+    }
+
+    if (slicingRef.current.active) {
+      sliceSweepY(slicingRef.current.prevY, y);
+      slicingRef.current.prevY = y;
+      dirtyRef.current = true;
+      return;
+    }
+
+    if (paintDragRef.current?.active) {
+      const pd = paintDragRef.current;
+      const curBeat = snapFloorVal(beat, e.altKey);
+      if (Math.abs(curBeat - pd.lastBeat) >= pd.stepBeats - 0.01) {
+        const nextBeat =
+          curBeat > pd.lastBeat ? pd.lastBeat + pd.stepBeats : Math.max(0, pd.lastBeat - pd.stepBeats);
+        const alreadyThere = localClipsRef.current.some(
+          (c) => c.lane === pd.lane && Math.abs(c.start_beat - nextBeat) < 0.05
+        );
+        if (!alreadyThere) {
+          const newClip: PlaylistClip = {
+            id: nextTempIdRef.current++,
+            pattern_id: activePatternId,
+            lane: pd.lane,
+            start_beat: nextBeat,
+            duration_beats: pd.stepBeats,
+            offset_beats: 0,
+          };
+          setClipsBoth([...localClipsRef.current, newClip]);
+          pd.changed = true;
+        }
+        pd.lastBeat = nextBeat;
+      }
+      return;
+    }
+
     if (autoNodeDragRef.current) {
       const { clipId, pointIndex } = autoNodeDragRef.current;
       const clip = localAutoRef.current.find((c) => c.id === clipId);
@@ -2120,6 +2694,12 @@ useEffect(() => {
       const pts = [...clip.points];
       let nx = pts[pointIndex].x;
 
+      const aucOff = clip.offset_beats ?? 0;
+      const srcBeats =
+        clip.source_beats && clip.source_beats > 0.01
+          ? clip.source_beats
+          : aucOff + clip.duration_beats;
+
       if (pointIndex === 0) {
         nx = 0;
       } else if (pointIndex === pts.length - 1) {
@@ -2129,7 +2709,7 @@ useEffect(() => {
         if (snapEnabled && !e.altKey) {
           localBeat = Math.round(localBeat / snapBeats) * snapBeats;
         }
-        const rawX = localBeat / Math.max(0.05, clip.duration_beats);
+        const rawX = (aucOff + localBeat) / Math.max(0.05, srcBeats);
         const minX = pts[pointIndex - 1].x + 0.005;
         const maxX = pts[pointIndex + 1].x - 0.005;
         nx = Math.min(maxX, Math.max(minX, rawX));
@@ -2170,25 +2750,33 @@ useEffect(() => {
     }
 
     if (erasingRef.current.active) {
-      eraseClipAt(lane, beat);
+      eraseSegment(erasingRef.current.prevX, erasingRef.current.prevY, x, y);
+      erasingRef.current.prevX = x;
+      erasingRef.current.prevY = y;
       return;
     }
 
     if (marqueeRef.current) {
-      marqueeRef.current.curX = x;
-      marqueeRef.current.curY = y;
+      const mq = marqueeRef.current;
+      if (!mq.active && Math.hypot(x - mq.startX, y - mq.startY) >= 4) {
+        mq.active = true;
+      }
+      mq.curX = x;
+      mq.curY = y;
+      if (!mq.active) return;
+
       dirtyRef.current = true;
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
-      const minX = Math.min(marqueeRef.current.startX, x);
-      const maxX = Math.max(marqueeRef.current.startX, x);
-      const minY = Math.min(marqueeRef.current.startY, y);
-      const maxY = Math.max(marqueeRef.current.startY, y);
+      const minX = Math.min(mq.startX, x);
+      const maxX = Math.max(mq.startX, x);
+      const minY = Math.min(mq.startY, y);
+      const maxY = Math.max(mq.startY, y);
 
       const nextP = new Set<number>();
       for (const c of localClipsRef.current) {
         const cx1 = HEADER_W + c.start_beat * pxPerBeat - sx;
-        const cx2 = cx1 + Math.max(12, c.duration_beats * pxPerBeat);
+        const cx2 = cx1 + Math.max(8, c.duration_beats * pxPerBeat);
         const cy1 = RULER_H + c.lane * laneHeight - sy + 2;
         const cy2 = cy1 + (laneHeight - 4);
         if (cx2 >= minX && cx1 <= maxX && cy2 >= minY && cy1 <= maxY) nextP.add(c.id);
@@ -2197,7 +2785,7 @@ useEffect(() => {
       const nextA = new Set<number>();
       for (const a of localAudioRef.current) {
         const ax1 = HEADER_W + a.start_beat * pxPerBeat - sx;
-        const ax2 = ax1 + Math.max(14, a.duration_beats * pxPerBeat);
+        const ax2 = ax1 + Math.max(8, a.duration_beats * pxPerBeat);
         const ay1 = RULER_H + a.lane * laneHeight - sy + 2;
         const ay2 = ay1 + (laneHeight - 4);
         if (ax2 >= minX && ax1 <= maxX && ay2 >= minY && ay1 <= maxY) nextA.add(a.id);
@@ -2206,7 +2794,7 @@ useEffect(() => {
       const nextU = new Set<number>();
       for (const u of localAutoRef.current) {
         const ux1 = HEADER_W + u.start_beat * pxPerBeat - sx;
-        const ux2 = ux1 + Math.max(14, u.duration_beats * pxPerBeat);
+        const ux2 = ux1 + Math.max(8, u.duration_beats * pxPerBeat);
         const uy1 = RULER_H + u.lane * laneHeight - sy + 2;
         const uy2 = uy1 + (laneHeight - 4);
         if (ux2 >= minX && ux1 <= maxX && uy2 >= minY && uy1 <= maxY) nextU.add(u.id);
@@ -2216,29 +2804,125 @@ useEffect(() => {
     }
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (drag) {
+      if (drag.kind === 'move') {
+        const targetBeat = snapBeatVal(beat - drag.beatOffset, e.altKey);
+        const rawDeltaBeat = targetBeat - drag.anchorStartBeat;
+        const rawDeltaLane = lane - drag.anchorLane;
 
-    if (drag.kind === 'move') {
-      const targetBeat = snapBeatVal(beat - drag.beatOffset, e.altKey);
-      const rawDeltaBeat = targetBeat - drag.anchorStartBeat;
-      const rawDeltaLane = lane - drag.anchorLane;
+        let minStart = Infinity;
+        let minLane = Infinity;
+        for (const o of drag.patOrig.values()) {
+          if (o.start_beat < minStart) minStart = o.start_beat;
+          if (o.lane < minLane) minLane = o.lane;
+        }
+        for (const o of drag.audOrig.values()) {
+          if (o.start_beat < minStart) minStart = o.start_beat;
+          if (o.lane < minLane) minLane = o.lane;
+        }
+        for (const o of drag.autoOrig.values()) {
+          if (o.start_beat < minStart) minStart = o.start_beat;
+          if (o.lane < minLane) minLane = o.lane;
+        }
+        const deltaBeat = Math.max(-minStart, rawDeltaBeat);
+        const deltaLane = Math.max(-minLane, rawDeltaLane);
 
-      let minStart = Infinity;
-      let minLane = Infinity;
-      for (const o of drag.patOrig.values()) {
-        if (o.start_beat < minStart) minStart = o.start_beat;
-        if (o.lane < minLane) minLane = o.lane;
+        setClipsBoth(
+          localClipsRef.current.map((c) => {
+            const o = drag.patOrig.get(c.id);
+            if (!o) return c;
+            return {
+              ...c,
+              lane: Math.max(0, o.lane + deltaLane),
+              start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            };
+          })
+        );
+        setAudioBoth(
+          localAudioRef.current.map((a) => {
+            const o = drag.audOrig.get(a.id);
+            if (!o) return a;
+            return {
+              ...a,
+              lane: Math.max(0, o.lane + deltaLane),
+              start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            };
+          })
+        );
+        setAutoBoth(
+          localAutoRef.current.map((u) => {
+            const o = drag.autoOrig.get(u.id);
+            if (!o) return u;
+            return {
+              ...u,
+              lane: Math.max(0, o.lane + deltaLane),
+              start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            };
+          })
+        );
+        return;
       }
-      for (const o of drag.audOrig.values()) {
-        if (o.start_beat < minStart) minStart = o.start_beat;
-        if (o.lane < minLane) minLane = o.lane;
+
+      const anchorOrig =
+        drag.anchorType === 'auto'
+          ? drag.autoOrig.get(drag.anchorId)
+          : drag.anchorType === 'audio'
+            ? drag.audOrig.get(drag.anchorId)
+            : drag.patOrig.get(drag.anchorId);
+      if (!anchorOrig) return;
+
+      const minDur = snapEnabled && !e.altKey ? snapBeats : 0.05;
+
+      if (drag.kind === 'resize-left') {
+        const targetStart = snapBeatVal(beat, e.altKey);
+        const rawDelta = targetStart - anchorOrig.start_beat;
+
+        setClipsBoth(
+          localClipsRef.current.map((c) => {
+            const o = drag.patOrig.get(c.id);
+            if (!o) return c;
+            const d = Math.min(o.duration_beats - minDur, Math.max(-o.offset_beats, rawDelta));
+            return {
+              ...c,
+              start_beat: Math.max(0, Math.round((o.start_beat + d) * 1000) / 1000),
+              offset_beats: Math.max(0, Math.round((o.offset_beats + d) * 1000) / 1000),
+              duration_beats: Math.max(minDur, Math.round((o.duration_beats - d) * 1000) / 1000),
+            };
+          })
+        );
+        setAudioBoth(
+          localAudioRef.current.map((a) => {
+            const o = drag.audOrig.get(a.id);
+            if (!o) return a;
+            const d = Math.min(o.duration_beats - minDur, Math.max(-o.offset_beats, rawDelta));
+            return {
+              ...a,
+              start_beat: Math.max(0, Math.round((o.start_beat + d) * 1000) / 1000),
+              offset_beats: Math.max(0, Math.round((o.offset_beats + d) * 1000) / 1000),
+              duration_beats: Math.max(minDur, Math.round((o.duration_beats - d) * 1000) / 1000),
+            };
+          })
+        );
+        setAutoBoth(
+          localAutoRef.current.map((u) => {
+            const o = drag.autoOrig.get(u.id);
+            if (!o) return u;
+            const d = Math.min(o.duration_beats - minDur, Math.max(-o.offset_beats, rawDelta));
+            return {
+              ...u,
+              start_beat: Math.max(0, Math.round((o.start_beat + d) * 1000) / 1000),
+              offset_beats: Math.max(0, Math.round((o.offset_beats + d) * 1000) / 1000),
+              duration_beats: Math.max(minDur, Math.round((o.duration_beats - d) * 1000) / 1000),
+            };
+          })
+        );
+        return;
       }
-      for (const o of drag.autoOrig.values()) {
-        if (o.start_beat < minStart) minStart = o.start_beat;
-        if (o.lane < minLane) minLane = o.lane;
-      }
-      const deltaBeat = Math.max(-minStart, rawDeltaBeat);
-      const deltaLane = Math.max(-minLane, rawDeltaLane);
+
+      // resize-right
+      const targetEnd = snapBeatVal(beat, e.altKey);
+      const newDur = Math.max(minDur, targetEnd - anchorOrig.start_beat);
+      const deltaDur = newDur - anchorOrig.duration_beats;
 
       setClipsBoth(
         localClipsRef.current.map((c) => {
@@ -2246,8 +2930,7 @@ useEffect(() => {
           if (!o) return c;
           return {
             ...c,
-            lane: Math.max(0, o.lane + deltaLane),
-            start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
           };
         })
       );
@@ -2255,10 +2938,13 @@ useEffect(() => {
         localAudioRef.current.map((a) => {
           const o = drag.audOrig.get(a.id);
           if (!o) return a;
+          const maxDur = Math.max(minDur, o.source_beats - o.offset_beats);
           return {
             ...a,
-            lane: Math.max(0, o.lane + deltaLane),
-            start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            duration_beats: Math.min(
+              maxDur,
+              Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000)
+            ),
           };
         })
       );
@@ -2266,59 +2952,55 @@ useEffect(() => {
         localAutoRef.current.map((u) => {
           const o = drag.autoOrig.get(u.id);
           if (!o) return u;
+          const nextD = Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000);
           return {
             ...u,
-            lane: Math.max(0, o.lane + deltaLane),
-            start_beat: Math.max(0, Math.round((o.start_beat + deltaBeat) * 1000) / 1000),
+            duration_beats: nextD,
+            source_beats: Math.max(o.source_beats, o.offset_beats + nextD),
           };
         })
       );
       return;
     }
 
-    const anchorOrig =
-      drag.anchorType === 'auto'
-        ? drag.autoOrig.get(drag.anchorId)
-        : drag.anchorType === 'audio'
-          ? drag.audOrig.get(drag.anchorId)
-          : drag.patOrig.get(drag.anchorId);
-    if (!anchorOrig) return;
+    // Обычное наведение: курсор + линия ножа
+    if (tool === 'slice' && x >= HEADER_W && y > RULER_H) {
+      sliceHoverRef.current = { x, lane, beat: snapBeatVal(beat, e.altKey) };
+      dirtyRef.current = true;
+      if (canvasRef.current) canvasRef.current.style.cursor = 'crosshair';
+      return;
+    }
 
-    const minDur = snapEnabled && !e.altKey ? snapBeats : 0.05;
-    const targetEnd = snapBeatVal(beat, e.altKey);
-    const newDur = Math.max(minDur, targetEnd - anchorOrig.start_beat);
-    const deltaDur = newDur - anchorOrig.duration_beats;
+    if (sliceHoverRef.current) {
+      sliceHoverRef.current = null;
+      dirtyRef.current = true;
+    }
 
-    setClipsBoth(
-      localClipsRef.current.map((c) => {
-        const o = drag.patOrig.get(c.id);
-        if (!o) return c;
-        return {
-          ...c,
-          duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
-        };
-      })
-    );
-    setAudioBoth(
-      localAudioRef.current.map((a) => {
-        const o = drag.audOrig.get(a.id);
-        if (!o) return a;
-        return {
-          ...a,
-          duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
-        };
-      })
-    );
-    setAutoBoth(
-      localAutoRef.current.map((u) => {
-        const o = drag.autoOrig.get(u.id);
-        if (!o) return u;
-        return {
-          ...u,
-          duration_beats: Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000),
-        };
-      })
-    );
+    if (canvasRef.current) {
+      if (y <= RULER_H && x >= HEADER_W) {
+        canvasRef.current.style.cursor = 'ew-resize';
+      } else if (x >= HEADER_W && y > RULER_H) {
+        const hit =
+          [...localAutoRef.current, ...localAudioRef.current, ...localClipsRef.current].find(
+            (c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats
+          );
+        if (hit && tool === 'draw') {
+          const lx = HEADER_W + hit.start_beat * pxPerBeat - scrollRef.current.x;
+          const rx =
+            HEADER_W + (hit.start_beat + hit.duration_beats) * pxPerBeat - scrollRef.current.x;
+          const cw = rx - lx;
+          if ((cw >= 16 && x >= rx - 7) || (cw >= 20 && x <= lx + 7)) {
+            canvasRef.current.style.cursor = 'ew-resize';
+          } else {
+            canvasRef.current.style.cursor = 'grab';
+          }
+        } else {
+          canvasRef.current.style.cursor = tool === 'erase' ? 'not-allowed' : 'crosshair';
+        }
+      } else {
+        canvasRef.current.style.cursor = 'default';
+      }
+    }
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -2431,7 +3113,7 @@ useEffect(() => {
   const totalSel = selPatIds.size + selAudIds.size + selAutoIds.size;
   const selTrackName = mixerTracks.find((m) => m.id === selectedMixerTrackId)?.name ?? 'Master';
 
-return (
+  return (
     <div className="plx-root">
       <aside className="plx-picker">
         <div className="plx-picker-top">
@@ -2617,14 +3299,21 @@ return (
             <button
               className={`plx-tool-btn ${tool === 'draw' ? 'active' : ''}`}
               onClick={() => setTool('draw')}
-              title="Paint (рисовать и двигать клипы)"
+              title="Paint / Draw (P / B): рисовать, двигать, тянуть края"
             >
               <IconPaint />
             </button>
             <button
+              className={`plx-tool-btn ${tool === 'slice' ? 'active' : ''}`}
+              onClick={() => setTool('slice')}
+              title="Нож / Slice (C): разрезать клипы (Shift+клик — удалить меньшую часть)"
+            >
+              <IconSlice />
+            </button>
+            <button
               className={`plx-tool-btn ${tool === 'erase' ? 'active' : ''}`}
               onClick={() => setTool('erase')}
-              title="Erase (удалять клипы)"
+              title="Erase (E или ПКМ): удалять клипы"
             >
               <IconErase />
             </button>
@@ -2805,7 +3494,6 @@ return (
           </div>
         )}
 
-        {/* Верхняя полоса с Minimap + оверлей плейхеда */}
         <div className="plx-minimap-row">
           <div className="plx-minimap-corner">
             <span>❖ Arrangement</span>
@@ -2838,7 +3526,6 @@ return (
           </div>
         </div>
 
-        {/* Основная сетка дорожек + оверлей плейхеда */}
         <div
           className="plx-canvas-wrap"
           ref={wrapRef}
@@ -2861,7 +3548,13 @@ return (
             onDoubleClick={handleDoubleClick}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
-            onMouseLeave={() => setInternalGhost(null)}
+            onMouseLeave={() => {
+              setInternalGhost(null);
+              if (sliceHoverRef.current) {
+                sliceHoverRef.current = null;
+                dirtyRef.current = true;
+              }
+            }}
           />
           <canvas
             ref={playheadCanvasRef}
@@ -2875,10 +3568,9 @@ return (
           />
         </div>
 
-        {/* Нижняя полоса со слайдером зума 1-в-1 со скрином */}
         <div className="plx-bottom-bar">
           <span className="plx-hint">
-            СКМ: камера · Ctrl+ЛКМ: рамка · Shift+Клик / 2×Клик: +точка автоматизации · Alt: изгиб
+            P: Кисть · C: Нож · E/ПКМ: Ластик · Shift+Drag: Клон · Ctrl+ЛКМ по линейке: Цикл
           </span>
           <div className="plx-zoom-wrap">
             <button

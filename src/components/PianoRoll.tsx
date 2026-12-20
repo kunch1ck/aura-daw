@@ -8,6 +8,7 @@ import {
   type PatternData,
   type PianoNote,
   type PlaylistClip,
+  type LoopRange,
 } from '../types/audio';
 
 interface PianoRollProps {
@@ -18,6 +19,10 @@ interface PianoRollProps {
   songMode: boolean;
   clips: PlaylistClip[];
   audioClips: AudioClipInfo[];
+  loopRange: LoopRange;
+  onCopyNotes: (notes: PianoNote[]) => void;
+  onSetLoopRange: (loop: LoopRange) => void;
+  onSeek: (beat: number) => void;
   onSelectChannel: (channelId: number) => void;
   onUpdateNotes: (patternId: number, channelId: number, notes: PianoNote[]) => void;
 }
@@ -41,8 +46,6 @@ const MIN_KEY = 24;
 const MAX_KEY = 95;
 const PIANO_W = 58;
 const RULER_H = 22;
-
-let sharedClipboard: PianoNote[] = [];
 
 function isNoteInScale(midi: number, root: number, scaleName: string): boolean {
   if (scaleName === 'Off') return true;
@@ -137,6 +140,10 @@ export function PianoRoll({
   audioClips,
   onSelectChannel,
   onUpdateNotes,
+  loopRange, 
+  onSetLoopRange, 
+  onSeek,
+  onCopyNotes,
 }: PianoRollProps) {
   const [tool, setTool] = useState<'draw' | 'erase'>('draw');
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
@@ -150,7 +157,10 @@ export function PianoRoll({
   const [localNotes, setLocalNotes] = useState<PianoNote[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
+
   const gridCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const playheadCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const velPlayheadRef = useRef<HTMLCanvasElement | null>(null);
   const velCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const gridWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -170,7 +180,9 @@ export function PianoRoll({
   const localNotesRef = useRef<PianoNote[]>([]);
   const committedNotesRef = useRef<PianoNote[]>([]);
   const selectedIdsRef = useRef<Set<number>>(new Set());
-  const historyRef = useRef<Map<string, { undo: PianoNote[][]; redo: PianoNote[][] }>>(new Map());
+
+  const rulerScrubRef = useRef<boolean>(false);
+  const loopDragRef = useRef<{ anchorBeat: number; curBeat: number; moved: boolean } | null>(null);
 
   const marqueeRef = useRef<{
     startX: number;
@@ -178,6 +190,17 @@ export function PianoRoll({
     curX: number;
     curY: number;
   } | null>(null);
+
+  const activeClipOffset = (() => {
+    if (!songMode || !pattern) return 0;
+    const matchClips = clips.filter((c) => c.pattern_id === pattern.id);
+    if (matchClips.length === 0) return 0;
+    const cur = playheadBeatsRef.current;
+    const inside = matchClips.find(
+      (c) => cur >= c.start_beat && cur < c.start_beat + c.duration_beats
+    );
+    return (inside ?? matchClips[0]).start_beat;
+  })();
 
   const erasingRef = useRef<{ active: boolean; changed: boolean }>({
     active: false,
@@ -225,24 +248,9 @@ export function PianoRoll({
     nextNoteIdRef.current = maxId + 1;
   }, [channel?.id, pattern?.id, pattern?.channel_notes]);
 
-  const getHistoryBucket = () => {
-    const key = `${pattern?.id ?? 0}:${channel?.id ?? 0}`;
-    let bucket = historyRef.current.get(key);
-    if (!bucket) {
-      bucket = { undo: [], redo: [] };
-      historyRef.current.set(key, bucket);
-    }
-    return bucket;
-  };
 
-  const commitNotes = (notes: PianoNote[], recordUndo = true) => {
+  const commitNotes = (notes: PianoNote[]) => {
     if (!channel || !pattern) return;
-    if (recordUndo) {
-      const bucket = getHistoryBucket();
-      bucket.undo.push(committedNotesRef.current);
-      if (bucket.undo.length > 60) bucket.undo.shift();
-      bucket.redo = [];
-    }
     committedNotesRef.current = notes;
     updateLocalNotes(notes);
     onUpdateNotes(pattern.id, channel.id, notes);
@@ -268,28 +276,6 @@ export function PianoRoll({
           updateSelectedIds(new Set(localNotesRef.current.map((n) => n.id)));
           return;
         }
-        if (e.code === 'KeyZ' && !e.shiftKey) {
-          e.preventDefault();
-          const bucket = getHistoryBucket();
-          const prev = bucket.undo.pop();
-          if (prev) {
-            bucket.redo.push(committedNotesRef.current);
-            updateSelectedIds(new Set());
-            commitNotes(prev, false);
-          }
-          return;
-        }
-        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
-          e.preventDefault();
-          const bucket = getHistoryBucket();
-          const next = bucket.redo.pop();
-          if (next) {
-            bucket.undo.push(committedNotesRef.current);
-            updateSelectedIds(new Set());
-            commitNotes(next, false);
-          }
-          return;
-        }
         if (e.code === 'KeyC') {
           e.preventDefault();
           const sel = selectedIdsRef.current;
@@ -297,34 +283,7 @@ export function PianoRoll({
             sel.size > 0
               ? localNotesRef.current.filter((n) => sel.has(n.id))
               : localNotesRef.current;
-          if (src.length > 0) {
-            sharedClipboard = src.map((n) => ({ ...n }));
-          }
-          return;
-        }
-        if (e.code === 'KeyV') {
-          e.preventDefault();
-          if (sharedClipboard.length === 0) return;
-          const minStart = Math.min(...sharedClipboard.map((n) => n.start_beat));
-          const maxEnd = Math.max(...sharedClipboard.map((n) => n.start_beat + n.duration));
-          const rawSpan = maxEnd - minStart;
-          const span = rawSpan < 1 ? rawSpan : Math.ceil(rawSpan - 1e-5);
-
-          const collides = sharedClipboard.every((cn) =>
-            localNotesRef.current.some(
-              (en) => en.key === cn.key && Math.abs(en.start_beat - cn.start_beat) < 0.01
-            )
-          );
-          const offset = collides ? span : 0;
-
-          const newIds = new Set<number>();
-          const pasted = sharedClipboard.map((n) => {
-            const id = nextNoteIdRef.current++;
-            newIds.add(id);
-            return { ...n, id, start_beat: n.start_beat + offset };
-          });
-          updateSelectedIds(newIds);
-          commitNotes([...localNotesRef.current, ...pasted]);
+          onCopyNotes(src);
           return;
         }
         if (e.code === 'KeyB') {
@@ -398,6 +357,116 @@ export function PianoRoll({
   }, [isFocused, channel?.id, pattern?.id, autoLenBeats]);
 
   useEffect(() => {
+    let raf = 0;
+    let lastDraw = { beat: -1, sx: -1, w: 0, h: 0, songMode: true };
+
+    const drawPlayhead = () => {
+      const pCanvas = playheadCanvasRef.current;
+      const vpCanvas = velPlayheadRef.current;
+      const wrap = gridWrapRef.current;
+      if (!pCanvas || !vpCanvas || !wrap) {
+        raf = requestAnimationFrame(drawPlayhead);
+        return;
+      }
+
+      const dpr = window.devicePixelRatio || 1;
+      const cw = Math.max(300, wrap.clientWidth);
+      const ch = Math.max(150, wrap.clientHeight);
+      const vh = 66;
+      const sx = scrollRef.current.x;
+      const curBeat = playheadBeatsRef.current;
+
+      const changed =
+        isPlayingRef.current ||
+        curBeat !== lastDraw.beat ||
+        sx !== lastDraw.sx ||
+        cw !== lastDraw.w ||
+        ch !== lastDraw.h ||
+        songMode !== lastDraw.songMode;
+
+      if (!changed) {
+        raf = requestAnimationFrame(drawPlayhead);
+        return;
+      }
+      lastDraw = { beat: curBeat, sx, w: cw, h: ch, songMode };
+
+      if (pCanvas.width !== Math.floor(cw * dpr) || pCanvas.height !== Math.floor(ch * dpr)) {
+        pCanvas.width = Math.floor(cw * dpr);
+        pCanvas.height = Math.floor(ch * dpr);
+        pCanvas.style.width = `${cw}px`;
+        pCanvas.style.height = `${ch}px`;
+      }
+      if (vpCanvas.width !== Math.floor(cw * dpr) || vpCanvas.height !== Math.floor(vh * dpr)) {
+        vpCanvas.width = Math.floor(cw * dpr);
+        vpCanvas.height = Math.floor(vh * dpr);
+        vpCanvas.style.width = `${cw}px`;
+        vpCanvas.style.height = `${vh}px`;
+      }
+
+      const activeBeats: number[] = [];
+      if (pattern && (isPlayingRef.current || curBeat > 0)) {
+        if (!songMode) {
+          activeBeats.push(((curBeat % autoLenBeats) + autoLenBeats) % autoLenBeats);
+        } else {
+          const songBeat = ((curBeat % songAutoLen) + songAutoLen) % songAutoLen;
+          for (const c of clips) {
+            if (
+              c.pattern_id === pattern.id &&
+              songBeat >= c.start_beat &&
+              songBeat < c.start_beat + c.duration_beats
+            ) {
+              activeBeats.push((songBeat - c.start_beat) % autoLenBeats);
+            }
+          }
+        }
+      }
+
+      const pctx = pCanvas.getContext('2d');
+      if (pctx) {
+        pctx.save();
+        pctx.scale(dpr, dpr);
+        pctx.clearRect(0, 0, cw, ch);
+        for (const localBeat of activeBeats) {
+          const px = PIANO_W + localBeat * pxPerBeat - sx;
+          if (px >= PIANO_W && px <= cw) {
+            pctx.strokeStyle = 'rgba(226, 232, 240, 0.8)';
+            pctx.lineWidth = 1.5;
+            pctx.beginPath();
+            pctx.moveTo(px, RULER_H);
+            pctx.lineTo(px, ch);
+            pctx.stroke();
+          }
+        }
+        pctx.restore();
+      }
+
+      const vctx = vpCanvas.getContext('2d');
+      if (vctx) {
+        vctx.save();
+        vctx.scale(dpr, dpr);
+        vctx.clearRect(0, 0, cw, vh);
+        for (const localBeat of activeBeats) {
+          const px = PIANO_W + localBeat * pxPerBeat - sx;
+          if (px >= PIANO_W && px <= cw) {
+            vctx.strokeStyle = 'rgba(226, 232, 240, 0.8)';
+            vctx.lineWidth = 1.5;
+            vctx.beginPath();
+            vctx.moveTo(px, 0);
+            vctx.lineTo(px, vh);
+            vctx.stroke();
+          }
+        }
+        vctx.restore();
+      }
+
+      raf = requestAnimationFrame(drawPlayhead);
+    };
+
+    raf = requestAnimationFrame(drawPlayhead);
+    return () => cancelAnimationFrame(raf);
+  }, [autoLenBeats, songAutoLen, songMode, clips, pattern, pxPerBeat]);
+
+  useEffect(() => {
     return subscribeTelemetry((t) => {
       playheadBeatsRef.current = t.playheadBeats;
       isPlayingRef.current = t.isPlaying;
@@ -445,17 +514,17 @@ export function PianoRoll({
         cw !== lastSizeRef.current.w ||
         ch !== lastSizeRef.current.h ||
         dpr !== lastSizeRef.current.dpr;
-      const playheadChanged = playheadBeatsRef.current !== lastPlayheadDrawnRef.current;
       const interacting =
-        isPlayingRef.current ||
         velDraggingRef.current ||
         dragRef.current !== null ||
         marqueeRef.current !== null ||
         erasingRef.current.active ||
         panRef.current !== null ||
-        auditionKeyRef.current !== null;
+        auditionKeyRef.current !== null ||
+        rulerScrubRef.current ||
+        loopDragRef.current !== null;
 
-      if (!dirtyRef.current && !sizeChanged && !playheadChanged && !interacting) {
+      if (!dirtyRef.current && !sizeChanged && !interacting) {
         raf = requestAnimationFrame(draw);
         return;
       }
@@ -664,19 +733,6 @@ export function PianoRoll({
         ctx.strokeRect(mx, my, mw, mh);
       }
 
-      for (const localBeat of activeBeats) {
-        const px = PIANO_W + localBeat * pxPerBeat - sx;
-        if (px >= PIANO_W && px <= cw) {
-          ctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(px, RULER_H);
-          ctx.lineTo(px, ch);
-          ctx.stroke();
-        }
-      }
-      ctx.restore();
-
       // === ВЕРХНЯЯ ЛИНЕЙКА С РИСКАМИ (1, 2, 3...) ===
       ctx.fillStyle = '#171a21';
       ctx.fillRect(PIANO_W, 0, cw - PIANO_W, RULER_H);
@@ -703,18 +759,31 @@ export function PianoRoll({
         }
       }
 
-      for (const localBeat of activeBeats) {
-        const px = PIANO_W + localBeat * pxPerBeat - sx;
-        if (px >= PIANO_W - 6 && px <= cw + 6) {
-          ctx.fillStyle = '#e2e8f0';
-          ctx.beginPath();
-          ctx.moveTo(px, 13);
-          ctx.lineTo(px + 6, 17);
-          ctx.lineTo(px, 22);
-          ctx.closePath();
-          ctx.fill();
+      const liveLoop = loopDragRef.current
+        ? {
+            enabled: true,
+            startBeat: Math.min(loopDragRef.current.anchorBeat, loopDragRef.current.curBeat),
+            endBeat: Math.max(loopDragRef.current.anchorBeat, loopDragRef.current.curBeat),
+          }
+        : loopRange.enabled
+          ? {
+              enabled: true,
+              startBeat: loopRange.startBeat - activeClipOffset,
+              endBeat: loopRange.endBeat - activeClipOffset,
+            }
+          : null;
+
+      if (liveLoop && liveLoop.endBeat > liveLoop.startBeat) {
+        const lx1 = Math.max(PIANO_W, PIANO_W + liveLoop.startBeat * pxPerBeat - sx);
+        const lx2 = Math.min(cw, PIANO_W + liveLoop.endBeat * pxPerBeat - sx);
+        if (lx2 > lx1) {
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.34)';
+          ctx.fillRect(lx1, 0, lx2 - lx1, RULER_H);
+          ctx.fillStyle = '#f87171';
+          ctx.fillRect(lx1, 0, lx2 - lx1, 3);
         }
       }
+
 
       // === НАСТОЯЩАЯ 3D-КЛАВИАТУРА ПИАНИНО СЛЕВА ===
       ctx.save();
@@ -897,17 +966,6 @@ export function PianoRoll({
         vctx.stroke();
       }
 
-      for (const localBeat of activeBeats) {
-        const px = PIANO_W + localBeat * pxPerBeat - sx;
-        if (px >= PIANO_W && px <= cw) {
-          vctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
-          vctx.lineWidth = 1.5;
-          vctx.beginPath();
-          vctx.moveTo(px, 0);
-          vctx.lineTo(px, vh);
-          vctx.stroke();
-        }
-      }
       vctx.restore();
       vctx.restore();
 
@@ -934,6 +992,8 @@ export function PianoRoll({
     scaleLock,
     scaleRoot,
     scaleName,
+    loopRange,
+    activeClipOffset,
   ]);
 
   const coordsFromClient = (clientX: number, clientY: number) => {
@@ -988,6 +1048,26 @@ export function PianoRoll({
 
   const finishInteraction = () => {
     audition(null);
+
+    rulerScrubRef.current = false;
+    if (loopDragRef.current) {
+      const ld = loopDragRef.current;
+      loopDragRef.current = null;
+      dirtyRef.current = true;
+      if (!ld.moved) {
+        onSetLoopRange({ ...loopRange, enabled: false });
+      } else {
+        const s = Math.min(ld.anchorBeat, ld.curBeat);
+        let e = Math.max(ld.anchorBeat, ld.curBeat);
+        if (e - s < snapDiv) e = s + 1;
+        onSetLoopRange({
+          enabled: true,
+          startBeat: activeClipOffset + s,
+          endBeat: activeClipOffset + e,
+        });
+        onSeek(activeClipOffset + s);
+      }
+    }
 
     if (erasingRef.current.active) {
       const changed = erasingRef.current.changed;
@@ -1050,6 +1130,25 @@ export function PianoRoll({
     if (x < PIANO_W && y > RULER_H) {
       audition(key);
       attachWindowMouseUp();
+      return;
+    }
+    if (x >= PIANO_W && y <= RULER_H) {
+      if (e.button === 2) {
+        if (loopRange.enabled) onSetLoopRange({ ...loopRange, enabled: false });
+        return;
+      }
+      if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+        const bSnap = snapFloorBeat(beat, e.altKey);
+        loopDragRef.current = { anchorBeat: bSnap, curBeat: bSnap, moved: false };
+        dirtyRef.current = true;
+        attachWindowMouseUp();
+        return;
+      }
+      if (e.button === 0) {
+        rulerScrubRef.current = true;
+        onSeek(activeClipOffset + Math.max(0, beat));
+        attachWindowMouseUp();
+      }
       return;
     }
     if (x < PIANO_W || y < RULER_H) return;
@@ -1159,6 +1258,20 @@ export function PianoRoll({
 
   const handleGridMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, y, beat, key } = coordsFromClient(e.clientX, e.clientY);
+
+    if (rulerScrubRef.current) {
+      onSeek(activeClipOffset + Math.max(0, beat));
+      return;
+    }
+    if (loopDragRef.current) {
+      const cur = snapBeatVal(beat, e.altKey);
+      if (cur !== loopDragRef.current.curBeat) {
+        loopDragRef.current.moved = true;
+        loopDragRef.current.curBeat = cur;
+        dirtyRef.current = true;
+      }
+      return;
+    }
 
     if (
       auditionKeyRef.current !== null &&
@@ -1491,7 +1604,12 @@ export function PianoRoll({
         </div>
       </div>
 
-      <div className="prx-grid-wrap" ref={gridWrapRef} onWheel={handleWheel}>
+<div
+        className="prx-grid-wrap"
+        ref={gridWrapRef}
+        onWheel={handleWheel}
+        style={{ position: 'relative' }}
+      >
         <canvas
           ref={gridCanvasRef}
           onContextMenu={(e) => e.preventDefault()}
@@ -1502,10 +1620,18 @@ export function PianoRoll({
           onMouseMove={handleGridMouseMove}
           onMouseUp={finishInteraction}
         />
+        <canvas
+          ref={playheadCanvasRef}
+          style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 5 }}
+        />
       </div>
 
-      <div className="prx-vel-wrap">
+      <div className="prx-vel-wrap" style={{ position: 'relative' }}>
         <canvas ref={velCanvasRef} onMouseDown={handleVelMouseDown} />
+        <canvas
+          ref={velPlayheadRef}
+          style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 5 }}
+        />
       </div>
     </div>
   );

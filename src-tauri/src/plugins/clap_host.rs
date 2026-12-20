@@ -466,6 +466,7 @@ impl ClapAudioProcessor {
         bpm: f32,
         is_playing: bool,
         beat_pos: f64,
+        loop_range: Option<(f64, f64)>,
     ) {
         let frames = frames.min(MAX_FRAMES);
         unsafe {
@@ -559,6 +560,15 @@ impl ClapAudioProcessor {
             if is_playing {
                 t_flags |= CLAP_TRANSPORT_IS_PLAYING;
             }
+            let (loop_s, loop_e) = if let Some((ls, le)) = loop_range {
+                t_flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+                (
+                    (ls * CLAP_BEATTIME_FACTOR as f64) as i64,
+                    (le * CLAP_BEATTIME_FACTOR as f64) as i64,
+                )
+            } else {
+                (0, 0)
+            };
             let bar_idx = (beat_pos / 4.0).floor() as i32;
             let transport = ClapEventTransport {
                 header: ClapEventHeader {
@@ -573,8 +583,8 @@ impl ClapAudioProcessor {
                 song_pos_seconds: 0,
                 tempo: bpm as f64,
                 tempo_inc: 0.0,
-                loop_start_beats: 0,
-                loop_end_beats: 0,
+                loop_start_beats: loop_s,
+                loop_end_beats: loop_e,
                 loop_start_seconds: 0,
                 loop_end_seconds: 0,
                 bar_start: (bar_idx as i64 * 4) * CLAP_BEATTIME_FACTOR,
