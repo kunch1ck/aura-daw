@@ -9,6 +9,7 @@ export interface LiveTelemetry {
   currentStep: number;
   channelPeaks: Float32Array;
   mixerPeaks: Float32Array;
+  mixerAutoGains: Float32Array;
   fftBins: Float32Array;
   waveform: Float32Array;
   scTrackedHz: number;

@@ -1,4 +1,5 @@
 export type WorkspaceTab = 'Session' | 'Arrangement' | 'Modular';
+export type AutoGainRole = 'Auto' | 'Drums' | 'Bass' | 'LeadSolo' | 'Backing';
 
 export type BuiltinSource =
   | 'None'
@@ -53,6 +54,22 @@ export interface AudioClipInfo {
   peaks_min: number[];
   peaks_max: number[];
   peaks_rms: number[];
+}
+
+export interface LiveRecClip {
+  mixer_id: number;
+  lane: number;
+  start_beat: number;
+  duration_beats: number;
+  peaks_min: number[];
+  peaks_max: number[];
+}
+
+export interface RecordingPollState {
+  is_recording: boolean;
+  count_in_beats_left: number;
+  live_clips: LiveRecClip[];
+  finished_clips: AudioClipInfo[];
 }
 
 export interface AutomationPoint {
@@ -152,6 +169,11 @@ export interface MixerTrackInfo {
   solo: boolean;
   routes?: MixerRoute[];
   fx_chain: FxDevice[];
+  arm?: boolean;
+  monitor_mode?: number; // 0 = Off, 1 = Auto, 2 = In
+  input_source?: number; // 0 = Stereo, 1 = Mono In 1, 2 = Mono In 2
+  auto_gain_enabled?: boolean;
+  auto_gain_role?: AutoGainRole;
 }
 
 export interface ProjectSnapshot {
@@ -167,7 +189,20 @@ export interface ProjectSnapshot {
   loop_enabled?: boolean;
   loop_start?: number;
   loop_end?: number;
+  auto_gain_master?: boolean;
+  playlist_lanes?: PlaylistLaneInfo[];
 }
+
+export interface PlaylistLaneInfo {
+  name: string;
+  color: string;
+}
+
+export type RenameColorTarget =
+  | { kind: 'mixer'; id: number; name: string; color: string; x: number; y: number }
+  | { kind: 'channel'; id: number; name: string; color: string; x: number; y: number }
+  | { kind: 'pattern'; id: number; name: string; color: string; x: number; y: number }
+  | { kind: 'lane'; lane: number; name: string; color: string; x: number; y: number };
 
 export interface LoopRange {
   enabled: boolean;

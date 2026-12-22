@@ -17,9 +17,88 @@ interface TopBarProps {
   onNewProject: () => void;
   onOpenProject: () => void;
   onSaveProject: (saveAs: boolean) => void;
+  isRecording: boolean;
+  countInBeatsLeft: number;
+  metronome: boolean;
+  countInBars: number;
+  lowLatencyMonitor: boolean;
+  recPostFx: boolean;
+  onToggleRecording: () => void;
+  onToggleMetronome: () => void;
+  onCycleCountIn: () => void;
+  onToggleLowLatency: () => void;
+  onToggleRecPostFx: () => void;
+  onTransportStopped: () => void;
 }
 
 const TABS: WorkspaceTab[] = ['Session', 'Arrangement', 'Modular'];
+
+function shortDriverLabel(name?: string): string {
+  if (!name) return 'WASAPI';
+  if (name === 'Aura WASAPI (Shared)') return 'WASAPI';
+  if (name === 'Aura WASAPI (Exclusive)') return 'WASAPI EX';
+  return name;
+}
+
+function IconPlay() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+      <path d="M2.5 1.8L10.2 6L2.5 10.2V1.8Z" />
+    </svg>
+  );
+}
+
+function IconPause() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor">
+      <rect x="2.2" y="2" width="2.6" height="8" rx="0.6" />
+      <rect x="7.2" y="2" width="2.6" height="8" rx="0.6" />
+    </svg>
+  );
+}
+
+function IconStop() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor">
+      <rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" />
+    </svg>
+  );
+}
+
+function IconRec() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor">
+      <circle cx="6" cy="6" r="4.4" />
+    </svg>
+  );
+}
+
+function IconMetro() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
+      <path
+        d="M5.2 13.5L7.3 2.8C7.4 2.3 8.6 2.3 8.7 2.8L10.8 13.5H5.2Z"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8 11.2L12.2 4.5"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function IconBolt() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
+      <path d="M9.3 1.5L3.4 9.1H7.7L6.7 14.5L12.6 6.9H8.3L9.3 1.5Z" />
+    </svg>
+  );
+}
 
 export function TopBar({
   activeTab,
@@ -34,6 +113,18 @@ export function TopBar({
   onNewProject,
   onOpenProject,
   onSaveProject,
+  isRecording,
+  countInBeatsLeft,
+  metronome,
+  countInBars,
+  lowLatencyMonitor,
+  recPostFx,
+  onToggleRecording,
+  onToggleMetronome,
+  onCycleCountIn,
+  onToggleLowLatency,
+  onToggleRecPostFx,
+  onTransportStopped,
 }: TopBarProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [bpm, setBpm] = useState(projectBpm || 128.0);
@@ -41,6 +132,7 @@ export function TopBar({
   const [bpmDraft, setBpmDraft] = useState('128');
   const [gain, setGain] = useState(1.0);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const [recMenuOpen, setRecMenuOpen] = useState(false);
   const [isMaximized, setIsMaximized] = useState(true);
 
   const oscCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -54,6 +146,8 @@ export function TopBar({
   const waveRingRef = useRef<Float32Array>(new Float32Array(256));
   const peakRef = useRef({ l: 0, r: 0, holdL: 0, holdR: 0 });
   const playingRef = useRef(false);
+  const isRecordingRef = useRef(isRecording);
+  isRecordingRef.current = isRecording;
 
   useEffect(() => {
     const win = getCurrentWindow();
@@ -78,10 +172,13 @@ export function TopBar({
   }, [editingBpm]);
 
   useEffect(() => {
-    const closeMenu = () => setFileMenuOpen(false);
-    if (fileMenuOpen) window.addEventListener('click', closeMenu);
-    return () => window.removeEventListener('click', closeMenu);
-  }, [fileMenuOpen]);
+    const closeMenus = () => {
+      setFileMenuOpen(false);
+      setRecMenuOpen(false);
+    };
+    if (fileMenuOpen || recMenuOpen) window.addEventListener('click', closeMenus);
+    return () => window.removeEventListener('click', closeMenus);
+  }, [fileMenuOpen, recMenuOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -94,14 +191,22 @@ export function TopBar({
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       e.preventDefault();
+      if (isRecordingRef.current && !playingRef.current) {
+        void invoke('set_playing', { playing: false });
+        onTransportStopped();
+        return;
+      }
       const next = !playingRef.current;
       playingRef.current = next;
       setIsPlaying(next);
       void invoke('set_playing', { playing: next });
+      if (!next) {
+        onTransportStopped();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onSaveProject]);
+  }, [onSaveProject, onTransportStopped]);
 
   useEffect(() => {
     let rafId = 0;
@@ -156,8 +261,8 @@ export function TopBar({
         ctx.fillText(`${db}dB`, 6 + barMaxW, y + barH - 0.5);
       };
 
-      drawBar(4, 6, l, holdL);
-      drawBar(14, 6, r, holdR);
+      drawBar(5, 6, l, holdL);
+      drawBar(16, 6, r, holdR);
     };
 
     const drawOscilloscope = (
@@ -169,7 +274,6 @@ export function TopBar({
       ctx.fillStyle = '#0c0f15';
       ctx.fillRect(0, 0, w, h);
 
-      // Сеточка 1-в-1 со скрином
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
       ctx.lineWidth = 1;
       for (let gx = 12; gx < w; gx += 12) {
@@ -219,7 +323,10 @@ export function TopBar({
       if (disposed) return;
 
       const activeAudio =
-        playingRef.current || peakRef.current.holdL > 0.001 || peakRef.current.holdR > 0.001;
+        playingRef.current ||
+        isRecordingRef.current ||
+        peakRef.current.holdL > 0.001 ||
+        peakRef.current.holdR > 0.001;
       const pollInterval = activeAudio ? 15 : 85;
 
       if (!polling && now - lastPollMs >= pollInterval) {
@@ -227,7 +334,7 @@ export function TopBar({
         polling = true;
         invoke<ArrayBuffer>('poll_telemetry')
           .then((buf) => {
-            if (disposed || !(buf instanceof ArrayBuffer) || buf.byteLength < 644) return;
+            if (disposed || !(buf instanceof ArrayBuffer) || buf.byteLength < 836) return;
             const floats = new Float32Array(buf);
             const srvPlaying = floats[0] > 0.5;
             const pL = floats[1];
@@ -241,7 +348,8 @@ export function TopBar({
             const mixerPeaks = floats.subarray(41, 89);
             const fftBins = floats.subarray(89, 153);
             const scInfo = floats.subarray(153, 161);
-            const incoming = floats.subarray(161);
+            const mixerAutoGains = floats.subarray(161, 209);
+            const incoming = floats.subarray(209);
 
             if (srvPlaying !== playingRef.current) {
               playingRef.current = srvPlaying;
@@ -273,6 +381,7 @@ export function TopBar({
               latencyMs,
               currentStep,
               channelPeaks,
+              mixerAutoGains, 
               mixerPeaks,
               fftBins,
               scTrackedHz: scInfo[0],
@@ -305,7 +414,7 @@ export function TopBar({
           });
       }
 
-if (activeAudio || !idleCanvasDrawn) {
+      if (activeAudio || !idleCanvasDrawn) {
         idleCanvasDrawn = !activeAudio;
 
         const meterCtx = meterCanvasRef.current?.getContext('2d');
@@ -330,8 +439,6 @@ if (activeAudio || !idleCanvasDrawn) {
             waveRingRef.current
           );
         }
-      } else {
-        // Когда всё молчит, просим перерисоваться, если вдруг пошёл новый звук
       }
       if (activeAudio) idleCanvasDrawn = false;
 
@@ -355,6 +462,7 @@ if (activeAudio || !idleCanvasDrawn) {
     setIsPlaying(false);
     playingRef.current = false;
     void invoke('set_playing', { playing: false });
+    onTransportStopped();
   };
 
   const handleStop = () => {
@@ -362,6 +470,7 @@ if (activeAudio || !idleCanvasDrawn) {
     playingRef.current = false;
     void invoke('set_playing', { playing: false });
     void invoke('reset_playhead');
+    onTransportStopped();
   };
 
   const applyBpm = (val: number) => {
@@ -422,7 +531,7 @@ if (activeAudio || !idleCanvasDrawn) {
   const handleTitlebarMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const interactive = (e.target as HTMLElement).closest(
-      'button, input, select, canvas, .tb-bpm-box, .tb-gain-box, .file-menu-wrap, .mode-switch, .tb-tabs, .tb-metric-box, .win-controls'
+      'button, input, select, canvas, .tb-bpm-box, .tb-rec-wrap, .tb-rec-popover, .file-menu-wrap, .mode-switch, .tb-tabs, .tb-metric-box, .win-controls'
     );
     if (interactive) return;
 
@@ -438,6 +547,7 @@ if (activeAudio || !idleCanvasDrawn) {
   const d100 = Math.floor(intBpm / 100);
   const d10 = Math.floor((intBpm % 100) / 10);
   const d1 = intBpm % 10;
+  const inCountIn = isRecording && countInBeatsLeft > 0.01;
 
   return (
     <header
@@ -451,8 +561,15 @@ if (activeAudio || !idleCanvasDrawn) {
         <div className="tb-brand">AURA</div>
 
         <div className="file-menu-wrap" onClick={(e) => e.stopPropagation()}>
-          <button className="tb-file-btn" onClick={() => setFileMenuOpen((v) => !v)}>
-            File ▾
+          <button
+            className="tb-file-btn"
+            onClick={() => {
+              setRecMenuOpen(false);
+              setFileMenuOpen((v) => !v);
+            }}
+          >
+            <span>File</span>
+            <span className="tb-caret">▾</span>
           </button>
           {fileMenuOpen && (
             <div className="file-dropdown">
@@ -487,11 +604,14 @@ if (activeAudio || !idleCanvasDrawn) {
       </div>
 
       <div className="tb-group">
-        <div className="tb-metric-box">
+        <div
+          className="tb-metric-box"
+          title={audioStatus ? `${audioStatus.driver_name} · ${audioStatus.device_name}` : 'Audio'}
+        >
           <span ref={latencyTextRef} className="tb-metric-val">
             {audioStatus ? `${audioStatus.latency_ms.toFixed(1)}ms` : '0.0ms'}
           </span>
-          <span className="tb-metric-sub">{audioStatus?.driver_name ?? 'WASAPI'}</span>
+          <span className="tb-metric-sub">{shortDriverLabel(audioStatus?.driver_name)}</span>
         </div>
 
         <div className="tb-metric-box tb-cpu-box">
@@ -527,18 +647,111 @@ if (activeAudio || !idleCanvasDrawn) {
             onClick={handlePlay}
             title="Play (Space)"
           >
-            ▶
+            <IconPlay />
           </button>
           <button
             className={`tb-t-btn ${!isPlaying ? 'dim' : ''}`}
             onClick={handlePause}
             title="Pause (Space)"
           >
-            ❚❚
+            <IconPause />
           </button>
           <button className="tb-t-btn" onClick={handleStop} title="Stop & Reset">
-            ■
+            <IconStop />
           </button>
+          <button
+            className={`tb-t-btn rec ${isRecording ? 'active' : ''} ${
+              inCountIn ? 'count-in' : ''
+            }`}
+            onClick={onToggleRecording}
+            title={
+              inCountIn
+                ? `Обратный отсчёт: ${Math.ceil(countInBeatsLeft)}`
+                : isRecording
+                  ? 'Остановить запись и сохранить WAV в Playlist'
+                  : 'Начать запись аудио (● REC)'
+            }
+          >
+            {inCountIn ? Math.ceil(countInBeatsLeft) : <IconRec />}
+          </button>
+
+          <span className="tb-sep-v" />
+
+          <button
+            className={`tb-t-btn metro ${metronome ? 'active' : ''}`}
+            onClick={onToggleMetronome}
+            title="Метроном (клик по долям)"
+          >
+            <IconMetro />
+          </button>
+          <button
+            className={`tb-t-btn lowlat ${lowLatencyMonitor ? 'active' : ''}`}
+            onClick={onToggleLowLatency}
+            title="Low-Latency Monitor: обход тяжёлых VST на Master при мониторинге входа"
+          >
+            <IconBolt />
+          </button>
+
+          <div className="tb-rec-wrap" onClick={(e) => e.stopPropagation()}>
+            <button
+              className={`tb-t-btn menu-arrow ${recMenuOpen ? 'active' : ''}`}
+              onClick={() => {
+                setFileMenuOpen(false);
+                setRecMenuOpen((v) => !v);
+              }}
+              title="Настройки записи, Count-In, Pattern и Master Gain"
+            >
+              ▾
+            </button>
+            {recMenuOpen && (
+              <div className="tb-rec-popover">
+                <div className="tb-pop-row">
+                  <span>Count-In</span>
+                  <button className="tb-pop-chip" onClick={onCycleCountIn}>
+                    {countInBars === 0 ? 'Выкл' : `${countInBars} такт${countInBars > 1 ? 'а' : ''}`}
+                  </button>
+                </div>
+                <div className="tb-pop-row">
+                  <span>Режим записи</span>
+                  <button
+                    className={`tb-pop-chip ${recPostFx ? 'accent' : ''}`}
+                    onClick={onToggleRecPostFx}
+                  >
+                    {recPostFx ? 'Post-FX' : 'Pre-FX'}
+                  </button>
+                </div>
+                <div className="menu-sep" />
+                <div className="tb-pop-row">
+                  <span>Pattern</span>
+                  <select
+                    className="tb-pop-select"
+                    value={activePatternId}
+                    onChange={(e) => onSelectPattern(Number(e.target.value))}
+                  >
+                    {patterns.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.id + 1}. {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="tb-pop-row">
+                  <span>Master {Math.round(gain * 100)}%</span>
+                  <input
+                    type="range"
+                    className="pmx-slim-slider"
+                    style={{ '--val': `${(gain * 100).toFixed(0)}%`, width: 95 } as React.CSSProperties}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={gain}
+                    onDoubleClick={() => handleGainChange(1.0)}
+                    onChange={(e) => handleGainChange(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
 
           <div
             className="tb-bpm-box"
@@ -591,38 +804,11 @@ if (activeAudio || !idleCanvasDrawn) {
             </span>
           </div>
         </div>
-
-        <select
-          className="tb-pat-select"
-          value={activePatternId}
-          onChange={(e) => onSelectPattern(Number(e.target.value))}
-        >
-          {patterns.map((p) => (
-            <option key={p.id} value={p.id}>
-              Pat {p.id + 1}: {p.name}
-            </option>
-          ))}
-        </select>
-
-        <div className="tb-gain-box" title={`Master Output: ${Math.round(gain * 100)}%`}>
-          <span className="tb-metric-sub">MST</span>
-          <input
-            type="range"
-            className="pmx-slim-slider"
-            style={{ '--val': `${(gain * 100).toFixed(0)}%`, width: 50 } as React.CSSProperties}
-            min={0}
-            max={1}
-            step={0.01}
-            value={gain}
-            onDoubleClick={() => handleGainChange(1.0)}
-            onChange={(e) => handleGainChange(Number(e.target.value))}
-          />
-        </div>
       </div>
 
       <div className="tb-group">
-<canvas ref={meterCanvasRef} width={96} height={24} className="tb-meter-canvas" />
-        <canvas ref={oscCanvasRef} width={110} height={26} className="tb-osc-canvas" />
+        <canvas ref={meterCanvasRef} width={104} height={28} className="tb-meter-canvas" />
+        <canvas ref={oscCanvasRef} width={120} height={30} className="tb-osc-canvas" />
 
         <div className="win-controls">
           <button

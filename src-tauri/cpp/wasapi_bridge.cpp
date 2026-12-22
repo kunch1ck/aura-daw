@@ -33,6 +33,15 @@
 #ifndef AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED
 #define AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED ((HRESULT)0x88890019L)
 #endif
+#ifndef AUDCLNT_E_INVALID_DEVICE_PERIOD
+#define AUDCLNT_E_INVALID_DEVICE_PERIOD ((HRESULT)0x88890020L)
+#endif
+#ifndef AUDCLNT_E_DEVICE_IN_USE
+#define AUDCLNT_E_DEVICE_IN_USE ((HRESULT)0x8889000AL)
+#endif
+#ifndef AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+#define AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED ((HRESULT)0x8889000EL)
+#endif
 
 namespace {
 
@@ -73,7 +82,23 @@ static std::wstring utf8_to_wide(const char* src) {
 
 static void write_err(char* out_err, int32_t cap, const char* msg, HRESULT hr = S_OK) {
     if (!out_err || cap <= 0) return;
-    if (hr == S_OK) {
+    if (hr == AUDCLNT_E_DEVICE_IN_USE) {
+        std::snprintf(
+            out_err,
+            static_cast<size_t>(cap),
+            "%s: устройство занято другой программой (0x%08X)",
+            msg,
+            static_cast<unsigned int>(hr)
+        );
+    } else if (hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) {
+        std::snprintf(
+            out_err,
+            static_cast<size_t>(cap),
+            "%s: Exclusive-режим запрещён в настройках звука Windows (0x%08X)",
+            msg,
+            static_cast<unsigned int>(hr)
+        );
+    } else if (hr == S_OK) {
         std::snprintf(out_err, static_cast<size_t>(cap), "%s", msg);
     } else {
         std::snprintf(
@@ -111,7 +136,13 @@ static SampleFmt detect_sample_fmt(const WAVEFORMATEX* wf, uint16_t* out_channel
     return SampleFmt::Float32;
 }
 
-static WAVEFORMATEXTENSIBLE make_ext_fmt(uint32_t sr, uint16_t ch, uint16_t container_bits, uint16_t valid_bits, bool is_float) {
+static WAVEFORMATEXTENSIBLE make_ext_fmt(
+    uint32_t sr,
+    uint16_t ch,
+    uint16_t container_bits,
+    uint16_t valid_bits,
+    bool is_float
+) {
     WAVEFORMATEXTENSIBLE fmt{};
     fmt.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     fmt.Format.nChannels = ch;
@@ -121,21 +152,67 @@ static WAVEFORMATEXTENSIBLE make_ext_fmt(uint32_t sr, uint16_t ch, uint16_t cont
     fmt.Format.nAvgBytesPerSec = sr * fmt.Format.nBlockAlign;
     fmt.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
     fmt.Samples.wValidBitsPerSample = valid_bits;
-    fmt.dwChannelMask = (ch == 1) ? SPEAKER_FRONT_CENTER : (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
+    if (ch == 1) {
+        fmt.dwChannelMask = SPEAKER_FRONT_CENTER;
+    } else if (ch == 2) {
+        fmt.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    } else {
+        uint16_t clamped = std::min<uint16_t>(ch, 18);
+        fmt.dwChannelMask = (1u << clamped) - 1u;
+    }
     fmt.SubFormat = is_float ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
     return fmt;
 }
 
-static bool pick_exclusive_format(IAudioClient* ac, uint32_t preferred_sr, WAVEFORMATEXTENSIBLE* out_fmt) {
-    uint32_t rates[3] = { preferred_sr > 0 ? preferred_sr : 48000, 48000, 44100 };
-    for (int r = 0; r < 3; r++) {
+static WAVEFORMATEXTENSIBLE make_legacy_fmt(
+    uint32_t sr,
+    uint16_t ch,
+    uint16_t bits,
+    bool is_float
+) {
+    WAVEFORMATEXTENSIBLE fmt{};
+    fmt.Format.wFormatTag = is_float ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+    fmt.Format.nChannels = ch;
+    fmt.Format.nSamplesPerSec = sr;
+    fmt.Format.wBitsPerSample = bits;
+    fmt.Format.nBlockAlign = static_cast<WORD>((ch * bits) / 8);
+    fmt.Format.nAvgBytesPerSec = sr * fmt.Format.nBlockAlign;
+    fmt.Format.cbSize = 0;
+    return fmt;
+}
+
+static bool try_exclusive_formats_for_ch(
+    IAudioClient* ac,
+    uint32_t preferred_sr,
+    uint16_t ch,
+    WAVEFORMATEXTENSIBLE* out_fmt
+) {
+    uint32_t rates[4] = {
+        preferred_sr > 0 ? preferred_sr : 48000,
+        48000,
+        44100,
+        96000
+    };
+    for (int r = 0; r < 4; r++) {
         uint32_t sr = rates[r];
-        if (r > 0 && sr == rates[0]) continue;
-        WAVEFORMATEXTENSIBLE cands[4] = {
-            make_ext_fmt(sr, 2, 32, 32, true),
-            make_ext_fmt(sr, 2, 32, 32, false),
-            make_ext_fmt(sr, 2, 32, 24, false),
-            make_ext_fmt(sr, 2, 16, 16, false),
+        bool dup = false;
+        for (int prev = 0; prev < r; prev++) {
+            if (rates[prev] == sr) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        WAVEFORMATEXTENSIBLE cands[8] = {
+            make_ext_fmt(sr, ch, 32, 32, true),
+            make_ext_fmt(sr, ch, 32, 32, false),
+            make_ext_fmt(sr, ch, 32, 24, false),
+            make_ext_fmt(sr, ch, 24, 24, false),
+            make_ext_fmt(sr, ch, 16, 16, false),
+            make_legacy_fmt(sr, ch, 32, true),
+            make_legacy_fmt(sr, ch, 24, false),
+            make_legacy_fmt(sr, ch, 16, false),
         };
         for (const auto& c : cands) {
             HRESULT hr = ac->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &c.Format, nullptr);
@@ -146,6 +223,105 @@ static bool pick_exclusive_format(IAudioClient* ac, uint32_t preferred_sr, WAVEF
         }
     }
     return false;
+}
+
+static bool pick_exclusive_format(
+    IAudioClient* ac,
+    uint32_t preferred_sr,
+    uint16_t preferred_ch,
+    WAVEFORMATEXTENSIBLE* out_fmt
+) {
+    if (try_exclusive_formats_for_ch(ac, preferred_sr, 2, out_fmt)) {
+        return true;
+    }
+    if (preferred_ch >= 1 && preferred_ch != 2 && preferred_ch <= 16) {
+        if (try_exclusive_formats_for_ch(ac, preferred_sr, preferred_ch, out_fmt)) {
+            return true;
+        }
+    }
+    if (preferred_ch != 1 && try_exclusive_formats_for_ch(ac, preferred_sr, 1, out_fmt)) {
+        return true;
+    }
+    return false;
+}
+
+static HRESULT init_exclusive_client(
+    IMMDevice* dev,
+    IAudioClient** io_ac,
+    const WAVEFORMATEX* fmt,
+    uint32_t sr,
+    uint32_t requested_frames,
+    uint32_t* out_min_hw
+) {
+    REFERENCE_TIME defT = 0, minT = 0;
+    (*io_ac)->GetDevicePeriod(&defT, &minT);
+    *out_min_hw = static_cast<uint32_t>(
+        std::max<double>(16.0, std::round((minT * static_cast<double>(sr)) / 10000000.0))
+    );
+
+    auto reactivate = [&]() -> HRESULT {
+        if (*io_ac) {
+            (*io_ac)->Release();
+            *io_ac = nullptr;
+        }
+        return dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(io_ac));
+    };
+
+    auto try_once = [&](REFERENCE_TIME hns) -> HRESULT {
+        HRESULT hr = (*io_ac)->Initialize(
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            hns,
+            hns,
+            fmt,
+            nullptr
+        );
+        if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+            UINT32 aligned = 0;
+            (*io_ac)->GetBufferSize(&aligned);
+            hr = reactivate();
+            if (SUCCEEDED(hr) && *io_ac && aligned > 0) {
+                REFERENCE_TIME hnsAligned = static_cast<REFERENCE_TIME>(
+                    std::llround((10000000.0 * aligned) / sr)
+                );
+                hr = (*io_ac)->Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    hnsAligned,
+                    hnsAligned,
+                    fmt,
+                    nullptr
+                );
+            }
+        }
+        return hr;
+    };
+
+    uint32_t reqF = requested_frames > 0 ? requested_frames : *out_min_hw;
+    REFERENCE_TIME hnsReq = static_cast<REFERENCE_TIME>(std::llround((10000000.0 * reqF) / sr));
+    if (hnsReq < minT) hnsReq = minT;
+
+    HRESULT hr = try_once(hnsReq);
+    if (hr == AUDCLNT_E_INVALID_DEVICE_PERIOD || hr == E_INVALIDARG) {
+        if (minT > 0) {
+            REFERENCE_TIME mult = std::max<REFERENCE_TIME>(1, (hnsReq + minT / 2) / minT);
+            REFERENCE_TIME hnsSnapped = mult * minT;
+            if (SUCCEEDED(reactivate())) {
+                hr = try_once(hnsSnapped);
+            }
+        }
+        if ((hr == AUDCLNT_E_INVALID_DEVICE_PERIOD || hr == E_INVALIDARG) && minT > 0) {
+            if (SUCCEEDED(reactivate())) {
+                hr = try_once(minT);
+            }
+        }
+        if ((hr == AUDCLNT_E_INVALID_DEVICE_PERIOD || hr == E_INVALIDARG) && defT > 0) {
+            if (SUCCEEDED(reactivate())) {
+                hr = try_once(defT);
+            }
+        }
+    }
+    return hr;
 }
 
 static void read_frames_to_stereo_f32(
@@ -517,12 +693,14 @@ AuraWasapiDevice* aura_wasapi_start_render(
                 return;
             }
             uint32_t pref_sr = requested_sample_rate;
-            if (pref_sr == 0 && SUCCEEDED(ac->GetMixFormat(&mixFmt)) && mixFmt) {
-                pref_sr = mixFmt->nSamplesPerSec;
+            uint16_t pref_ch = 2;
+            if (SUCCEEDED(ac->GetMixFormat(&mixFmt)) && mixFmt) {
+                if (pref_sr == 0) pref_sr = mixFmt->nSamplesPerSec;
+                pref_ch = mixFmt->nChannels;
                 CoTaskMemFree(mixFmt);
                 mixFmt = nullptr;
             }
-            if (!pick_exclusive_format(ac, pref_sr, &exclFmt)) {
+            if (!pick_exclusive_format(ac, pref_sr, pref_ch, &exclFmt)) {
                 ac->Release();
                 dev->Release();
                 fail("No supported Exclusive audio format found on device");
@@ -530,44 +708,11 @@ AuraWasapiDevice* aura_wasapi_start_render(
             }
             sfmt = detect_sample_fmt(&exclFmt.Format, &ch, &sr);
 
-            REFERENCE_TIME defT = 0, minT = 0;
-            ac->GetDevicePeriod(&defT, &minT);
-            min_hw = static_cast<uint32_t>(std::max<double>(16.0, (minT * sr) / 10000000.0));
-
-            uint32_t reqF = requested_frames > 0 ? requested_frames : min_hw;
-            REFERENCE_TIME hnsReq = static_cast<REFERENCE_TIME>((10000000.0 * reqF) / sr + 0.5);
-            if (hnsReq < minT) hnsReq = minT;
-
-            hr = ac->Initialize(
-                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                hnsReq,
-                hnsReq,
-                &exclFmt.Format,
-                nullptr
-            );
-            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-                UINT32 aligned = 0;
-                ac->GetBufferSize(&aligned);
-                ac->Release();
-                ac = nullptr;
-                hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
-                if (SUCCEEDED(hr) && ac) {
-                    REFERENCE_TIME hnsAligned = static_cast<REFERENCE_TIME>((10000000.0 * aligned) / sr + 0.5);
-                    hr = ac->Initialize(
-                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        hnsAligned,
-                        hnsAligned,
-                        &exclFmt.Format,
-                        nullptr
-                    );
-                }
-            }
-            if (FAILED(hr)) {
+            hr = init_exclusive_client(dev, &ac, &exclFmt.Format, sr, requested_frames, &min_hw);
+            if (FAILED(hr) || !ac) {
                 if (ac) ac->Release();
                 dev->Release();
-                fail("Exclusive mode rejected (device in use or unsupported buffer)", hr);
+                fail("Exclusive mode rejected", hr);
                 return;
             }
             initialized = true;
@@ -850,55 +995,26 @@ AuraWasapiDevice* aura_wasapi_start_capture(
                 return;
             }
             uint32_t pref_sr = requested_sample_rate;
-            if (pref_sr == 0 && SUCCEEDED(ac->GetMixFormat(&mixFmt)) && mixFmt) {
-                pref_sr = mixFmt->nSamplesPerSec;
+            uint16_t pref_ch = 2;
+            if (SUCCEEDED(ac->GetMixFormat(&mixFmt)) && mixFmt) {
+                if (pref_sr == 0) pref_sr = mixFmt->nSamplesPerSec;
+                pref_ch = mixFmt->nChannels;
                 CoTaskMemFree(mixFmt);
                 mixFmt = nullptr;
             }
-            if (!pick_exclusive_format(ac, pref_sr, &exclFmt)) {
+            if (!pick_exclusive_format(ac, pref_sr, pref_ch, &exclFmt)) {
                 ac->Release();
                 dev->Release();
                 fail("No supported Exclusive format for input device");
                 return;
             }
             sfmt = detect_sample_fmt(&exclFmt.Format, &ch, &sr);
-            REFERENCE_TIME defT = 0, minT = 0;
-            ac->GetDevicePeriod(&defT, &minT);
-            min_hw = static_cast<uint32_t>(std::max<double>(16.0, (minT * sr) / 10000000.0));
-            uint32_t reqF = requested_frames > 0 ? requested_frames : min_hw;
-            REFERENCE_TIME hnsReq = static_cast<REFERENCE_TIME>((10000000.0 * reqF) / sr + 0.5);
-            if (hnsReq < minT) hnsReq = minT;
 
-            hr = ac->Initialize(
-                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                hnsReq,
-                hnsReq,
-                &exclFmt.Format,
-                nullptr
-            );
-            if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
-                UINT32 aligned = 0;
-                ac->GetBufferSize(&aligned);
-                ac->Release();
-                ac = nullptr;
-                hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
-                if (SUCCEEDED(hr) && ac) {
-                    REFERENCE_TIME hnsAligned = static_cast<REFERENCE_TIME>((10000000.0 * aligned) / sr + 0.5);
-                    hr = ac->Initialize(
-                        AUDCLNT_SHAREMODE_EXCLUSIVE,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        hnsAligned,
-                        hnsAligned,
-                        &exclFmt.Format,
-                        nullptr
-                    );
-                }
-            }
-            if (FAILED(hr)) {
+            hr = init_exclusive_client(dev, &ac, &exclFmt.Format, sr, requested_frames, &min_hw);
+            if (FAILED(hr) || !ac) {
                 if (ac) ac->Release();
                 dev->Release();
-                fail("Capture Exclusive mode failed", hr);
+                fail("Capture Exclusive mode rejected", hr);
                 return;
             }
             initialized = true;

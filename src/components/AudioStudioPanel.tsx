@@ -89,6 +89,7 @@ export function AudioStudioPanel({
   const isAuraDriver = audioStatus.driver_name.startsWith('Aura WASAPI');
   const isExclusive = audioStatus.driver_name.includes('Exclusive');
   const isAsio = audioStatus.driver_name.toUpperCase() === 'ASIO';
+  const sharedFixed = isAuraDriver && !isExclusive && audioStatus.min_hw_frames >= 480;
 
   const inputChoices = audioStatus.input_loopback
     ? audioStatus.available_devices
@@ -109,6 +110,25 @@ export function AudioStudioPanel({
 
   return (
     <div className="as-root">
+      {audioStatus.error && (
+        <div
+          className="error-box"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        >
+          <span>{audioStatus.error}</span>
+          {isExclusive && audioStatus.buffer_size === 0 && (
+            <button
+              className="as-chip"
+              onClick={() =>
+                onConfigureAudio({ driver_name: 'Aura WASAPI (Shared)', buffer_size: 0 })
+              }
+            >
+              ↩ На Shared
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Секция 1: Драйвер и Буфер */}
       <div className="as-card">
         <div className="as-card-hdr">
@@ -126,13 +146,13 @@ export function AudioStudioPanel({
               drv === 'Aura WASAPI (Shared)'
                 ? 'Не блокирует Windows · IAudioClient3'
                 : drv === 'Aura WASAPI (Exclusive)'
-                  ? 'Ультра-низкий буфер 16–64 smp'
+                  ? 'Прямой доступ к карте · буфер от 16–128 smp'
                   : drv;
             return (
               <button
                 key={drv}
                 className={`as-drv-btn ${active ? 'active' : ''}`}
-                onClick={() => onConfigureAudio({ driver_name: drv })}
+                onClick={() => onConfigureAudio({ driver_name: drv, buffer_size: 0 })}
                 title={hint}
               >
                 {drv}
@@ -146,12 +166,22 @@ export function AudioStudioPanel({
           <div className="as-buf-chips">
             {BUFFER_CHIPS.map((b) => {
               const active = audioStatus.buffer_size === b;
+              const disabledShared =
+                isAuraDriver &&
+                !isExclusive &&
+                (b < audioStatus.min_hw_frames || (sharedFixed && b !== audioStatus.buffer_size));
               return (
                 <button
                   key={b}
+                  disabled={disabledShared}
+                  style={disabledShared ? { opacity: 0.35, cursor: 'not-allowed' } : undefined}
                   className={`as-chip ${active ? 'active' : ''}`}
                   onClick={() => onConfigureAudio({ buffer_size: b })}
-                  title={`Запросить ${b} семплов`}
+                  title={
+                    disabledShared
+                      ? `В Shared-режиме драйвер ограничен (${audioStatus.min_hw_frames} smp). Для выбора буфера переключись на Aura WASAPI (Exclusive) или ASIO`
+                      : `Запросить ${b} семплов`
+                  }
                 >
                   {b}
                 </button>
@@ -170,8 +200,10 @@ export function AudioStudioPanel({
         <div className="as-sub-info">
           {isAuraDriver && !isExclusive && (
             <span>
-              Минимум карты в Shared: <b>{audioStatus.min_hw_frames} smp</b> (для 16–64 smp выбери{' '}
-              <b>Aura WASAPI (Exclusive)</b>)
+              Минимум карты в Shared: <b>{audioStatus.min_hw_frames} smp</b>{' '}
+              {sharedFixed
+                ? '(драйвер Windows фиксирует 480 smp — для 64–256 выбери Exclusive или ASIO)'
+                : '(в Shared доступны шаги от min до 480 smp; для 32–64 выбери Exclusive)'}
             </span>
           )}
           {isAuraDriver && isExclusive && (
@@ -406,8 +438,6 @@ export function AudioStudioPanel({
           </div>
         </div>
       </div>
-
-      {audioStatus.error && <div className="error-box">{audioStatus.error}</div>}
     </div>
   );
 }

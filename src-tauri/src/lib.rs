@@ -10,6 +10,7 @@ use std::time::Duration;
 use plugins::clap_host::DiscoveredPlugin;
 use plugins::{scan_all_plugins, AnyMainPlugin};
 
+use audio::auto_gain::{analyze_beat_auto_mix, AutoGainRole};
 use audio::decoder::{is_supported_audio_ext, SampleCache};
 use audio::engine::{build_starter_arrangement, AudioConfigRequest, AudioEngine};
 use audio::modulation::{ChannelStripConfig, ModTargetKind, ModWireDto};
@@ -17,8 +18,8 @@ use audio::protocol::{
     ArrangementSnapshot, AudioClipDto, AudioCommand, AudioConfigStatus, AudioLiveMeters,
     AudioPreviewDto, AutomationClipDto, AutomationTarget, BuiltinSource, ChannelDto,
     DeviceConfigDto, FxDeviceDto, LastTouchedDto, MediaEntryDto, MixerRouteDto, MixerTrackDto,
-    PatternData, PianoNote, PlaylistClip, ProjectSnapshotDto, RecordingPollDto, RtAudioClip,
-    TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
+    PatternData, PianoNote, PlaylistClip, PlaylistLaneDto, ProjectSnapshotDto, RecordingPollDto,
+    RtAudioClip, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
 };
 use audio::recorder::{RecCtrlMsg, RecorderManager};
 
@@ -258,6 +259,8 @@ impl ProjectState {
                 arm: false,
                 monitor_mode: 0,
                 input_source: 0,
+                auto_gain_enabled: true,
+                auto_gain_role: AutoGainRole::Auto,
             });
         }
 
@@ -276,6 +279,8 @@ impl ProjectState {
                 loop_enabled: false,
                 loop_start: 0.0,
                 loop_end: 4.0,
+                auto_gain_master: false,
+                playlist_lanes: vec![],
             }),
             next_clip_id: AtomicU64::new(100),
             media_folders: Mutex::new(load_saved_media_folders()),
@@ -482,6 +487,8 @@ fn restore_project_state(
     proj.loop_enabled = snapshot.loop_enabled;
     proj.loop_start = snapshot.loop_start.max(0.0);
     proj.loop_end = snapshot.loop_end.max(proj.loop_start + 0.25);
+    proj.auto_gain_master = snapshot.auto_gain_master;
+    proj.playlist_lanes = snapshot.playlist_lanes;
     proj.patterns = snapshot.patterns;
     proj.clips = snapshot.clips;
     proj.audio_clips = snapshot.audio_clips;
@@ -491,6 +498,8 @@ fn restore_project_state(
     let max_mix = proj.mixer_tracks.len().saturating_sub(1);
     for (idx, ch) in proj.channels.iter_mut().enumerate() {
         if let Some(src_ch) = snapshot.channels.get(idx) {
+            ch.name = src_ch.name.clone();
+            ch.color = src_ch.color.clone();
             ch.volume = src_ch.volume.clamp(0.0, 1.5);
             ch.pan = src_ch.pan.clamp(-1.0, 1.0);
             ch.mute = src_ch.mute;
@@ -510,6 +519,8 @@ fn restore_project_state(
     let mix_len = proj.mixer_tracks.len();
     for (idx, mt) in proj.mixer_tracks.iter_mut().enumerate() {
         if let Some(src_mt) = snapshot.mixer_tracks.get(idx) {
+            mt.name = src_mt.name.clone();
+            mt.color = src_mt.color.clone();
             mt.volume = src_mt.volume.clamp(0.0, 1.5);
             mt.pan = src_mt.pan.clamp(-1.0, 1.0);
             mt.mute = src_mt.mute;
@@ -517,6 +528,8 @@ fn restore_project_state(
             mt.arm = src_mt.arm;
             mt.monitor_mode = src_mt.monitor_mode.min(2);
             mt.input_source = src_mt.input_source.min(2);
+            mt.auto_gain_enabled = src_mt.auto_gain_enabled;
+            mt.auto_gain_role = src_mt.auto_gain_role;
             mt.strip = src_mt.strip.clone();
             state.audio.send_command(AudioCommand::SetMixerTrackMix {
                 mixer_id: mt.id,
@@ -533,6 +546,11 @@ fn restore_project_state(
                 mixer_id: mt.id,
                 monitor_mode: mt.monitor_mode,
                 input_source: mt.input_source,
+            });
+            state.audio.send_command(AudioCommand::SetMixerAutoGain {
+                mixer_id: mt.id,
+                enabled: mt.auto_gain_enabled,
+                role: mt.auto_gain_role,
             });
             state.audio.send_command(AudioCommand::SetChannelStrip {
                 mixer_id: mt.id,
@@ -554,6 +572,9 @@ fn restore_project_state(
         }
     }
 
+    state
+        .audio
+        .send_command(AudioCommand::SetAutoGainMaster(proj.auto_gain_master));
     state.audio.send_command(AudioCommand::SetBpm(proj.bpm));
     state
         .audio
@@ -1245,6 +1266,7 @@ async fn open_project_file(
             end_beat: loaded.loop_end,
             enabled: loaded.loop_enabled,
         });
+        audio.send_command(AudioCommand::SetAutoGainMaster(loaded.auto_gain_master));
         audio.send_command(AudioCommand::SetActiveMixerCount(
             loaded.mixer_tracks.len().clamp(1, MAX_MIXER_TRACKS),
         ));
@@ -1347,6 +1369,11 @@ async fn open_project_file(
                 mixer_id: mt.id,
                 monitor_mode: mt.monitor_mode.min(2),
                 input_source: mt.input_source.min(2),
+            });
+            audio.send_command(AudioCommand::SetMixerAutoGain {
+                mixer_id: mt.id,
+                enabled: mt.auto_gain_enabled,
+                role: mt.auto_gain_role,
             });
             audio.send_command(AudioCommand::SetChannelStrip {
                 mixer_id: mt.id,
@@ -1498,6 +1525,9 @@ fn new_project(state: tauri::State<'_, AppState>) -> ProjectSnapshotDto {
     state.audio.send_command(AudioCommand::ResetEngine);
     let fresh = ProjectState::new();
     let snap = fresh.inner.lock().unwrap().clone();
+    state
+        .audio
+        .send_command(AudioCommand::SetAutoGainMaster(snap.auto_gain_master));
     state.audio.send_command(AudioCommand::SetBpm(snap.bpm));
     state
         .audio
@@ -1529,6 +1559,191 @@ fn new_project(state: tauri::State<'_, AppState>) -> ProjectSnapshotDto {
     *state.project.current_project_path.lock().unwrap() = None;
     *state.project.inner.lock().unwrap() = snap.clone();
     snap
+}
+
+#[tauri::command]
+fn rename_mixer_track(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+    name: String,
+    color: String,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mixer_id) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            mt.name = trimmed.chars().take(40).collect();
+        }
+        let col = color.trim();
+        if !col.is_empty() {
+            mt.color = col.to_string();
+        }
+    }
+    proj.clone()
+}
+
+#[tauri::command]
+fn rename_channel(
+    state: tauri::State<'_, AppState>,
+    channel_id: usize,
+    name: String,
+    color: String,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(ch) = proj.channels.iter_mut().find(|c| c.id == channel_id) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            ch.name = trimmed.chars().take(40).collect();
+        }
+        let col = color.trim();
+        if !col.is_empty() {
+            ch.color = col.to_string();
+        }
+    }
+    proj.clone()
+}
+
+#[tauri::command]
+fn rename_pattern(
+    state: tauri::State<'_, AppState>,
+    pattern_id: usize,
+    name: String,
+    color: String,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(pat) = proj.patterns.iter_mut().find(|p| p.id == pattern_id) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            pat.name = trimmed.chars().take(40).collect();
+        }
+        let col = color.trim();
+        if !col.is_empty() {
+            pat.color = col.to_string();
+        }
+    }
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    proj.clone()
+}
+
+#[tauri::command]
+fn rename_playlist_lane(
+    state: tauri::State<'_, AppState>,
+    lane: usize,
+    name: String,
+    color: String,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    if lane < 128 {
+        while proj.playlist_lanes.len() <= lane {
+            let idx = proj.playlist_lanes.len();
+            proj.playlist_lanes.push(PlaylistLaneDto {
+                name: format!("Track {}", idx + 1),
+                color: String::new(),
+            });
+        }
+        let trimmed = name.trim();
+        proj.playlist_lanes[lane].name = if trimmed.is_empty() {
+            format!("Track {}", lane + 1)
+        } else {
+            trimmed.chars().take(40).collect()
+        };
+        proj.playlist_lanes[lane].color = color.trim().to_string();
+    }
+    proj.clone()
+}
+
+#[tauri::command]
+fn set_auto_gain_master(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> ProjectSnapshotDto {
+    state
+        .audio
+        .send_command(AudioCommand::SetAutoGainMaster(enabled));
+    let mut proj = state.project.inner.lock().unwrap();
+    proj.auto_gain_master = enabled;
+    proj.clone()
+}
+
+#[tauri::command]
+fn set_mixer_auto_gain(
+    state: tauri::State<'_, AppState>,
+    mixer_id: usize,
+    enabled: bool,
+    role: AutoGainRole,
+) -> ProjectSnapshotDto {
+    state.audio.send_command(AudioCommand::SetMixerAutoGain {
+        mixer_id,
+        enabled,
+        role,
+    });
+    let mut proj = state.project.inner.lock().unwrap();
+    if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mixer_id) {
+        mt.auto_gain_enabled = enabled;
+        mt.auto_gain_role = role;
+    }
+    proj.clone()
+}
+
+#[tauri::command]
+async fn auto_balance_beat(
+    state: tauri::State<'_, AppState>,
+) -> Result<ProjectSnapshotDto, String> {
+    let snap = state.project.inner.lock().unwrap().clone();
+    let samples = Arc::clone(&state.samples);
+    let live_rms = state.audio.latest_mixer_rms();
+
+    let updates = tauri::async_runtime::spawn_blocking(move || {
+        analyze_beat_auto_mix(&snap, &samples, &live_rms)
+    })
+    .await
+    .map_err(|e| format!("{e}"))?;
+
+    let mut proj = state.project.inner.lock().unwrap();
+    for (mid, vol) in updates {
+        if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mid) {
+            mt.volume = vol.clamp(0.12, 1.3);
+            state.audio.send_command(AudioCommand::SetMixerTrackMix {
+                mixer_id: mt.id,
+                volume: mt.volume,
+                pan: mt.pan,
+                mute: mt.mute,
+                solo: mt.solo,
+            });
+        }
+    }
+    Ok(proj.clone())
+}
+
+#[tauri::command]
+fn commit_auto_gain_to_faders(
+    state: tauri::State<'_, AppState>,
+    gains: Vec<(usize, f32)>,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    for (mid, mult) in gains {
+        if mid > 0 {
+            if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == mid) {
+                if mt.auto_gain_enabled && mult.is_finite() && mult > 0.05 {
+                    mt.volume = (mt.volume * mult).clamp(0.05, 1.3);
+                    state.audio.send_command(AudioCommand::SetMixerTrackMix {
+                        mixer_id: mt.id,
+                        volume: mt.volume,
+                        pan: mt.pan,
+                        mute: mt.mute,
+                        solo: mt.solo,
+                    });
+                }
+            }
+        }
+    }
+    proj.auto_gain_master = false;
+    state
+        .audio
+        .send_command(AudioCommand::SetAutoGainMaster(false));
+    proj.clone()
 }
 
 #[tauri::command]
@@ -1839,6 +2054,8 @@ fn add_mixer_track(
         arm: false,
         monitor_mode: 0,
         input_source: 0,
+        auto_gain_enabled: true,
+        auto_gain_role: AutoGainRole::Auto,
     });
 
     state.audio.send_command(AudioCommand::ConfigureMixerTrack {
@@ -2465,6 +2682,14 @@ pub fn run() {
             save_project_file,
             open_project_file,
             new_project,
+            rename_mixer_track,
+            rename_channel,
+            rename_pattern,
+            rename_playlist_lane,
+            set_auto_gain_master,
+            set_mixer_auto_gain,
+            auto_balance_beat,
+            commit_auto_gain_to_faders,
             set_mixer_arm,
             set_mixer_monitor,
             set_recording_options,

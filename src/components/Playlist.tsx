@@ -7,10 +7,13 @@ import {
   type AutomationPoint,
   type AutomationTarget,
   type DragPayload,
+  type LiveRecClip,
   type LoopRange,
   type MixerTrackInfo,
   type PatternData,
   type PlaylistClip,
+  type PlaylistLaneInfo,
+  type RenameColorTarget,
 } from '../types/audio';
 import type { LastTouchedParam } from '../types/modulation';
 
@@ -26,6 +29,8 @@ interface PlaylistProps {
   clips: PlaylistClip[];
   audioClips: AudioClipInfo[];
   automationClips: AutomationClipInfo[];
+  liveRecClips?: LiveRecClip[];
+  countInBeatsLeft?: number;
   mixerTracks: MixerTrackInfo[];
   selectedMixerTrackId: number;
   lastTouched: LastTouchedParam | null;
@@ -34,6 +39,8 @@ interface PlaylistProps {
   loopRange: LoopRange;
   activeDrag: DragPayload | null;
   externalGhost: PlaylistDropGhost | null;
+  playlistLanes?: PlaylistLaneInfo[];
+  onRequestRenameColor: (target: RenameColorTarget) => void;
   onSelectPattern: (id: number) => void;
   onDoubleClickPattern: (id: number) => void;
   onCreatePattern: (name: string) => void;
@@ -340,6 +347,8 @@ export function Playlist({
   clips,
   audioClips,
   automationClips,
+  liveRecClips = [],
+  countInBeatsLeft = 0,
   mixerTracks,
   selectedMixerTrackId,
   lastTouched,
@@ -348,6 +357,8 @@ export function Playlist({
   loopRange,
   activeDrag,
   externalGhost,
+  playlistLanes = [],
+  onRequestRenameColor,
   onSelectPattern,
   onDoubleClickPattern,
   onCreatePattern,
@@ -407,6 +418,9 @@ export function Playlist({
   const localClipsRef = useRef<PlaylistClip[]>(clips);
   const localAudioRef = useRef<AudioClipInfo[]>(audioClips);
   const localAutoRef = useRef<AutomationClipInfo[]>(automationClips);
+  const liveRecRef = useRef<LiveRecClip[]>(liveRecClips);
+  const playlistLanesRef = useRef<PlaylistLaneInfo[]>(playlistLanes);
+  const countInRef = useRef<number>(countInBeatsLeft);
   const selPatRef = useRef<Set<number>>(new Set());
   const selAudRef = useRef<Set<number>>(new Set());
   const selAutoRef = useRef<Set<number>>(new Set());
@@ -531,6 +545,17 @@ export function Playlist({
     setSelAudIds(auds);
     setSelAutoIds(autos);
   };
+
+  useEffect(() => {
+    liveRecRef.current = liveRecClips;
+    countInRef.current = countInBeatsLeft;
+    dirtyRef.current = true;
+  }, [liveRecClips, countInBeatsLeft]);
+
+  useEffect(() => {
+    playlistLanesRef.current = playlistLanes;
+    dirtyRef.current = true;
+  }, [playlistLanes]);
 
   useEffect(() => {
     const maxIncoming = Math.max(
@@ -677,8 +702,6 @@ export function Playlist({
           if (!hasSel) {
             shift = songAutoLen;
           } else {
-            // Если это короткие сэмплы (например 4 кика в такте с хвостами 1.3 бита),
-            // дублируем ровно по сетке такта без лишнего пустого разрыва
             const onlyAudio = srcP.length === 0 && srcU.length === 0 && srcA.length > 0;
             const spanByStarts = maxStart - minStart;
             const rawSpan = maxEnd - minStart;
@@ -763,7 +786,7 @@ export function Playlist({
 
   const activeGhost = externalGhost ?? internalGhost;
 
-  // 1) Слой статичных клипов, волн и кривых
+  // 1) Слой статичных клипов, волн, кривых и живой красной волны записи
   useEffect(() => {
     dirtyRef.current = true;
     dirtyOverlayRef.current = true;
@@ -783,6 +806,9 @@ export function Playlist({
       const ch = Math.max(150, wrap.clientHeight);
       const mw = Math.max(200, mini.parentElement?.clientWidth ?? cw);
       const mh = 24;
+
+      const curLiveRec = liveRecRef.current;
+      const curCountIn = countInRef.current;
 
       const sizeChanged =
         cw !== lastSizeRef.current.w ||
@@ -834,7 +860,15 @@ export function Playlist({
       const sy = scrollRef.current.y;
       const viewStartBeat = sx / pxPerBeat;
       const viewBeats = Math.max(2, (cw - HEADER_W) / pxPerBeat);
-      const miniTotalBeats = Math.max(64, songAutoLen + 16, viewStartBeat + viewBeats + 12);
+      const liveMaxEnd = Math.max(
+        0,
+        ...curLiveRec.map((c) => Math.ceil((c.start_beat + c.duration_beats - 1e-5) / 4) * 4)
+      );
+      const miniTotalBeats = Math.max(
+        64,
+        Math.max(songAutoLen, liveMaxEnd) + 16,
+        viewStartBeat + viewBeats + 12
+      );
       miniMetaRef.current = { totalBeats: miniTotalBeats, viewBeats };
 
       mctx.save();
@@ -846,7 +880,8 @@ export function Playlist({
         7,
         ...localClips.map((c) => c.lane),
         ...localAudioClips.map((c) => c.lane),
-        ...localAutoClips.map((c) => c.lane)
+        ...localAutoClips.map((c) => c.lane),
+        ...curLiveRec.map((c) => c.lane)
       );
 
       for (const c of localClips) {
@@ -871,6 +906,13 @@ export function Playlist({
         mctx.fillStyle = auc.color || '#a855f7';
         mctx.fillRect(x, y, w, 2);
       }
+      for (const rc of curLiveRec) {
+        const x = (rc.start_beat / miniTotalBeats) * mw;
+        const w = Math.max(4, (rc.duration_beats / miniTotalBeats) * mw);
+        const y = 3 + (rc.lane / (maxLane + 1)) * (mh - 6);
+        mctx.fillStyle = '#ef4444';
+        mctx.fillRect(x, y, w, 2.5);
+      }
 
       const vx = (viewStartBeat / miniTotalBeats) * mw;
       const vw = Math.max(14, (viewBeats / miniTotalBeats) * mw);
@@ -880,6 +922,11 @@ export function Playlist({
       mctx.lineWidth = 1.2;
       mctx.strokeRect(vx + 0.5, 1, vw - 1, mh - 2);
       mctx.restore();
+
+      const liveRecLanes = new Set<number>();
+      for (const rc of curLiveRec) {
+        liveRecLanes.add(rc.lane);
+      }
 
       const laneColors = new Map<number, string>();
       for (const c of localClips) {
@@ -917,11 +964,17 @@ export function Playlist({
       for (let lane = firstLane; lane <= lastLane; lane++) {
         const y = RULER_H + lane * laneHeight - sy;
         const isDropLane = activeGhost?.lane === lane;
+        const isRecLane = liveRecLanes.has(lane);
+        const customCol = playlistLanesRef.current[lane]?.color?.trim();
         ctx.fillStyle = isDropLane
           ? 'rgba(16, 185, 129, 0.16)'
-          : lane % 2 === 0
-            ? '#191d26'
-            : '#161a22';
+          : isRecLane
+            ? 'rgba(239, 68, 68, 0.08)'
+            : customCol
+              ? hexToRgba(customCol, lane % 2 === 0 ? 0.075 : 0.05)
+              : lane % 2 === 0
+                ? '#191d26'
+                : '#161a22';
         ctx.fillRect(HEADER_W, y, cw - HEADER_W, laneHeight);
         ctx.strokeStyle = 'rgba(255,255,255,0.045)';
         ctx.lineWidth = 1;
@@ -1019,12 +1072,15 @@ export function Playlist({
 
         const isSel = selAudIds.has(ac.id);
         const isActiveInspector = ac.id === selectedAudioClipId;
-        const color = LANE_PALETTE[ac.lane % LANE_PALETTE.length];
+        const color = ac.color || LANE_PALETTE[ac.lane % LANE_PALETTE.length];
         const acOff = ac.offset_beats ?? 0;
         const srcBeats =
           ac.source_beats && ac.source_beats > 0.01 ? ac.source_beats : acOff + ac.duration_beats;
         const startFrac = Math.min(1, Math.max(0, acOff / srcBeats));
-        const endFrac = Math.min(1, Math.max(startFrac + 0.001, (acOff + ac.duration_beats) / srcBeats));
+        const endFrac = Math.min(
+          1,
+          Math.max(startFrac + 0.001, (acOff + ac.duration_beats) / srcBeats)
+        );
 
         ctx.fillStyle = isSel ? 'rgba(82, 24, 48, 0.72)' : hexToRgba(color, 0.14);
         ctx.beginPath();
@@ -1156,7 +1212,7 @@ export function Playlist({
                 if (segPx > 26 && nextLocal <= auc.duration_beats + 0.001) {
                   const mx = (p.x + auc.points[i + 1].x) * 0.5;
                   const my = evalAutomationPoints(auc.points, mx);
-                  const hx = x + (((mx * srcBeats - aucOff) / auc.duration_beats) * w);
+                  const hx = x + ((mx * srcBeats - aucOff) / auc.duration_beats) * w;
                   const hy = cyBot - my * curveH;
                   ctx.fillStyle = '#14171f';
                   ctx.strokeStyle = '#e2e8f0';
@@ -1186,6 +1242,65 @@ export function Playlist({
 
         ctx.strokeStyle = isSel ? '#ffffff' : isEdited ? '#fde68a' : hexToRgba(color, 0.78);
         ctx.lineWidth = isSel || isEdited ? 1.8 : 1;
+        ctx.beginPath();
+        ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 5);
+        ctx.stroke();
+      }
+
+      // Живая растущая красная волна записи
+      for (const rc of curLiveRec) {
+        const x = HEADER_W + rc.start_beat * pxPerBeat - sx;
+        const w = Math.max(18, rc.duration_beats * pxPerBeat);
+        const y = RULER_H + rc.lane * laneHeight - sy + 2;
+        const h = laneHeight - 4;
+        if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
+
+        const isCi = curCountIn > 0.01;
+        ctx.fillStyle = isCi ? 'rgba(180, 83, 9, 0.28)' : 'rgba(127, 29, 29, 0.42)';
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, 5);
+        ctx.fill();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(x + 1, y + 1, w - 2, h - 2, 4);
+        ctx.clip();
+
+        if (rc.peaks_max.length > 0) {
+          drawDawWaveform(
+            ctx,
+            x,
+            y + 15,
+            w,
+            h - 16,
+            rc.peaks_min,
+            rc.peaks_max,
+            [],
+            cw,
+            '#f87185',
+            0,
+            1
+          );
+        } else {
+          const midY = y + 15 + (h - 16) / 2;
+          ctx.fillStyle = isCi ? 'rgba(251, 191, 36, 0.5)' : 'rgba(248, 113, 113, 0.5)';
+          ctx.fillRect(x, midY, w, 1.5);
+        }
+
+        ctx.fillStyle = isCi ? '#d97706' : '#dc2626';
+        ctx.fillRect(x, y, w, 15);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '700 10px Inter, sans-serif';
+        if (w > 22) {
+          const lbl = isCi
+            ? `⏱ Count-In ${Math.ceil(curCountIn)} · Ins ${rc.mixer_id}`
+            : `● REC · Insert ${rc.mixer_id}`;
+          ctx.fillText(lbl, x + 6, y + 11);
+        }
+        ctx.restore();
+
+        ctx.strokeStyle = isCi ? '#fbbf24' : '#ef4444';
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 5);
         ctx.stroke();
@@ -1311,13 +1426,20 @@ export function Playlist({
         const y = RULER_H + lane * laneHeight - sy + 2;
         const h = laneHeight - 4;
         const isDropLane = activeGhost?.lane === lane;
-        const laneCol = laneColors.get(lane);
+        const isRecLane = liveRecLanes.has(lane);
+        const customLane = playlistLanesRef.current[lane];
+        const customName = customLane?.name?.trim();
+        const customCol = customLane?.color?.trim();
+        const laneCol = isRecLane ? '#ef4444' : customCol || laneColors.get(lane);
+        const laneTitle = customName || `Track ${lane + 1}`;
 
         ctx.fillStyle = isDropLane
           ? 'rgba(16, 185, 129, 0.35)'
-          : laneCol
-            ? hexToRgba(laneCol, 0.44)
-            : '#212631';
+          : isRecLane
+            ? 'rgba(239, 68, 68, 0.28)'
+            : laneCol
+              ? hexToRgba(laneCol, 0.44)
+              : '#212631';
         ctx.beginPath();
         ctx.roundRect(4, y, HEADER_W - 8, h, 5);
         ctx.fill();
@@ -1335,9 +1457,14 @@ export function Playlist({
         ctx.roundRect(4.5, y + 0.5, HEADER_W - 9, h - 1, 5);
         ctx.stroke();
 
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(8, y, HEADER_W - 28, h);
+        ctx.clip();
         ctx.fillStyle = laneCol || isDropLane ? '#f8fafc' : '#8b94a3';
         ctx.font = '600 11px Inter, sans-serif';
-        ctx.fillText(`Track ${lane + 1}`, 13, y + 16);
+        ctx.fillText(isRecLane ? `● ${laneTitle}` : laneTitle, 13, y + 16);
+        ctx.restore();
 
         if (h >= 38) {
           ctx.fillStyle = 'rgba(255,255,255,0.45)';
@@ -1722,7 +1849,6 @@ export function Playlist({
     const sliceEps = 0.02;
     const sliced = slicingRef.current.slicedIds;
 
-    // 1. Pattern clips
     let patChanged = false;
     const nextPats: PlaylistClip[] = [];
     for (const c of localClipsRef.current) {
@@ -1767,7 +1893,6 @@ export function Playlist({
       slicingRef.current.changed = true;
     }
 
-    // 2. Audio clips
     let audChanged = false;
     const nextAuds: AudioClipInfo[] = [];
     for (const a of localAudioRef.current) {
@@ -1816,7 +1941,6 @@ export function Playlist({
       slicingRef.current.changed = true;
     }
 
-    // 3. Automation clips
     let autoChanged = false;
     const nextAutos: AutomationClipInfo[] = [];
     for (const u of localAutoRef.current) {
@@ -2071,6 +2195,18 @@ export function Playlist({
     }
 
     if (x < HEADER_W && y > RULER_H) {
+      if (e.button === 2) {
+        const curLane = playlistLanesRef.current[lane];
+        onRequestRenameColor({
+          kind: 'lane',
+          lane,
+          name: curLane?.name?.trim() || `Track ${lane + 1}`,
+          color: curLane?.color?.trim() || '',
+          x: e.clientX,
+          y: e.clientY,
+        });
+        return;
+      }
       const sp = new Set(localClipsRef.current.filter((c) => c.lane === lane).map((c) => c.id));
       const sa = new Set(localAudioRef.current.filter((a) => a.lane === lane).map((a) => a.id));
       const su = new Set(localAutoRef.current.filter((u) => u.lane === lane).map((u) => u.id));
@@ -2177,7 +2313,6 @@ export function Playlist({
                 c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats
             );
 
-    // Ctrl + Drag работает ВСЕГДА как рамка выделения (даже если старт был поверх клипа!)
     if (e.ctrlKey || e.metaKey) {
       const pendingToggle = hitAuto
         ? { type: 'auto' as const, id: hitAuto.id }
@@ -2202,7 +2337,6 @@ export function Playlist({
       const sx = scrollRef.current.x;
       const sy = scrollRef.current.y;
       const cx = HEADER_W + hitAuto.start_beat * pxPerBeat - sx;
-      const cw = Math.max(8, hitAuto.duration_beats * pxPerBeat);
       const cy = RULER_H + hitAuto.lane * laneHeight - sy + 2;
       const ch = laneHeight - 4;
       const cyTop = cy + 18;
@@ -2312,7 +2446,6 @@ export function Playlist({
       const isResizeRight = clipW >= 16 && x >= rightEdgeX - 7 && x <= rightEdgeX + 2;
       const isResizeLeft = !isResizeRight && clipW >= 20 && x >= leftEdgeX - 2 && x <= leftEdgeX + 7;
 
-      // Shift + Drag на клипе = мгновенное клонирование (как в FL Studio!)
       if (e.shiftKey && !isResizeLeft && !isResizeRight) {
         const cloneSp = new Set<number>();
         const cloneSa = new Set<number>();
@@ -2357,7 +2490,6 @@ export function Playlist({
         sp = cloneSp;
         sa = cloneSa;
         su = cloneSu;
-        anchor.id; // keep reference check clean
 
         const patOrig = new Map<
           number,
@@ -2388,7 +2520,8 @@ export function Playlist({
             start_beat: a.start_beat,
             duration_beats: a.duration_beats,
             offset_beats: off,
-            source_beats: a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+            source_beats:
+              a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
           });
         }
         const autoOrig = new Map<
@@ -2408,7 +2541,8 @@ export function Playlist({
             start_beat: u.start_beat,
             duration_beats: u.duration_beats,
             offset_beats: off,
-            source_beats: u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
+            source_beats:
+              u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
           });
         }
 
@@ -2460,7 +2594,8 @@ export function Playlist({
             start_beat: a.start_beat,
             duration_beats: a.duration_beats,
             offset_beats: off,
-            source_beats: a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+            source_beats:
+              a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
           });
         }
       }
@@ -2482,7 +2617,8 @@ export function Playlist({
             start_beat: u.start_beat,
             duration_beats: u.duration_beats,
             offset_beats: off,
-            source_beats: u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
+            source_beats:
+              u.source_beats && u.source_beats > 0.01 ? u.source_beats : off + u.duration_beats,
           });
         }
       }
@@ -2567,6 +2703,18 @@ export function Playlist({
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (tool === 'slice') return;
     const { lane, beat, x, y } = coordsFromClient(e.clientX, e.clientY);
+    if (x < HEADER_W && y > RULER_H) {
+      const curLane = playlistLanesRef.current[lane];
+      onRequestRenameColor({
+        kind: 'lane',
+        lane,
+        name: curLane?.name?.trim() || `Track ${lane + 1}`,
+        color: curLane?.color?.trim() || '',
+        x: e.clientX,
+        y: e.clientY,
+      });
+      return;
+    }
     if (x < HEADER_W || y < RULER_H) return;
 
     const hitAuto = [...localAutoRef.current]
@@ -2919,7 +3067,6 @@ export function Playlist({
         return;
       }
 
-      // resize-right
       const targetEnd = snapBeatVal(beat, e.altKey);
       const newDur = Math.max(minDur, targetEnd - anchorOrig.start_beat);
       const deltaDur = newDur - anchorOrig.duration_beats;
@@ -2963,7 +3110,6 @@ export function Playlist({
       return;
     }
 
-    // Обычное наведение: курсор + линия ножа
     if (tool === 'slice' && x >= HEADER_W && y > RULER_H) {
       sliceHoverRef.current = { x, lane, beat: snapBeatVal(beat, e.altKey) };
       dirtyRef.current = true;
@@ -3171,11 +3317,40 @@ export function Playlist({
                     onSelectPattern(pat.id);
                   }}
                   onDoubleClick={() => onDoubleClickPattern(pat.id)}
-                  title="Клик: рисовать паттерн · 2×клик: Pattern Matrix"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onRequestRenameColor({
+                      kind: 'pattern',
+                      id: pat.id,
+                      name: pat.name,
+                      color: pat.color,
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
+                  }}
+                  title="Клик: рисовать паттерн · 2×клик: Pattern Matrix · ПКМ: имя/цвет"
                 >
                   <span className="plx-card-tri">▸</span>
                   <span className="plx-card-name">{pat.name}</span>
                   <span className="plx-card-len">{getPatternAutoLengthBeats(pat) / 4}b</span>
+                  <button
+                    className="plx-card-act"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRequestRenameColor({
+                        kind: 'pattern',
+                        id: pat.id,
+                        name: pat.name,
+                        color: pat.color,
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
+                    title="Переименовать и сменить цвет паттерна"
+                  >
+                    ✎
+                  </button>
                   <button
                     className="plx-card-act"
                     onClick={(e) => {

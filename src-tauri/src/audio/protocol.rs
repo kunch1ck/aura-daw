@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::auto_gain::AutoGainRole;
 use super::builtin_fx::{ParametricEqDsp, SpatialReverbDsp};
 use super::decoder::DecodedAudio;
 use super::modulation::{ChannelStripConfig, ModWireDto};
@@ -16,6 +17,10 @@ pub const MAX_STEPS: usize = 16;
 
 fn default_one() -> f32 {
     1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_zero_f32() -> f32 {
@@ -86,6 +91,12 @@ pub struct PlaylistClip {
     pub duration_beats: f64,
     #[serde(default)]
     pub offset_beats: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistLaneDto {
+    pub name: String,
+    pub color: String,
 }
 
 #[derive(Clone)]
@@ -364,6 +375,10 @@ pub struct MixerTrackDto {
     pub monitor_mode: u8, // 0 = Off, 1 = Auto, 2 = In
     #[serde(default)]
     pub input_source: u8, // 0 = Stereo, 1 = Mono In1, 2 = Mono In2
+    #[serde(default = "default_true")]
+    pub auto_gain_enabled: bool,
+    #[serde(default)]
+    pub auto_gain_role: AutoGainRole,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +401,10 @@ pub struct ProjectSnapshotDto {
     pub loop_end: f64,
     #[serde(default)]
     pub mod_wires: Vec<ModWireDto>,
+    #[serde(default)]
+    pub auto_gain_master: bool,
+    #[serde(default)]
+    pub playlist_lanes: Vec<PlaylistLaneDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +427,12 @@ pub enum AudioCommand {
     SeekBeats(f64),
     PlayPreview(Arc<DecodedAudio>),
     StopPreview,
+    SetAutoGainMaster(bool),
+    SetMixerAutoGain {
+        mixer_id: usize,
+        enabled: bool,
+        role: AutoGainRole,
+    },
     SetMixerArm {
         mixer_id: usize,
         arm: bool,
@@ -645,6 +670,9 @@ pub struct TelemetryAtomics {
     pub mirror_gain_bits: AtomicU32,
     pub is_recording: AtomicBool,
     pub count_in_beats_bits: AtomicU32,
+    pub auto_gain_master: AtomicBool,
+    pub mixer_auto_gains_bits: [AtomicU32; MAX_MIXER_TRACKS],
+    pub mixer_gated_rms_bits: [AtomicU32; MAX_MIXER_TRACKS],
 }
 
 impl TelemetryAtomics {
@@ -677,7 +705,10 @@ impl TelemetryAtomics {
             input_monitor_mixer: AtomicUsize::new(usize::MAX),
             mirror_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             is_recording: AtomicBool::new(false),
-            count_in_beats_bits: AtomicU32::new(0)
+            count_in_beats_bits: AtomicU32::new(0),
+            auto_gain_master: AtomicBool::new(false),
+            mixer_auto_gains_bits: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
+            mixer_gated_rms_bits: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 

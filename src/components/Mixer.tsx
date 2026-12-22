@@ -1,14 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
 import { subscribeTelemetry } from '../state/telemetryBus';
-import type { ChannelInfo, DragPayload, MixerRoute, MixerTrackInfo } from '../types/audio';
+import type {
+  AutoGainRole,
+  ChannelInfo,
+  DragPayload,
+  MixerRoute,
+  MixerTrackInfo,
+  RenameColorTarget,
+} from '../types/audio';
 
 interface MixerProps {
   tracks: MixerTrackInfo[];
   channels: ChannelInfo[];
   selectedMixerId: number;
+  autoGainMaster: boolean;
   activeDrag: DragPayload | null;
+  onRequestRenameColor: (target: RenameColorTarget) => void;
   onSelectMixer: (id: number) => void;
   onUpdateMixerTrack: (track: MixerTrackInfo, patch: Partial<MixerTrackInfo>) => void;
+  onToggleArm: (mixerId: number, arm: boolean) => void;
+  onSetMonitor: (mixerId: number, monitorMode: number, inputSource: number) => void;
+  onAutoBalanceBeat: () => void;
+  onToggleAutoGainMaster: (enabled: boolean) => void;
+  onSetMixerAutoGain: (mixerId: number, enabled: boolean, role: AutoGainRole) => void;
+  onCommitAutoGain: (gains: [number, number][]) => void;
   onAddMixerTrack: (isSend: boolean) => void;
   onDeleteMixerTrack: (mixerId: number) => void;
   onUpdateMixerRoutes: (mixerId: number, routes: MixerRoute[]) => void;
@@ -29,6 +44,23 @@ interface MixerProps {
 
 const MAX_MIXER_SLOTS = 48;
 const WAVE_HIST_LEN = 48;
+
+const ROLE_ORDER: AutoGainRole[] = ['Auto', 'Drums', 'Bass', 'LeadSolo', 'Backing'];
+
+function roleShortLabel(role?: AutoGainRole): string {
+  switch (role) {
+    case 'Drums':
+      return 'DRUM';
+    case 'Bass':
+      return 'BASS';
+    case 'LeadSolo':
+      return 'SOLO';
+    case 'Backing':
+      return 'BG';
+    default:
+      return 'AUTO';
+  }
+}
 
 function gainToDb(vol: number): string {
   if (vol <= 0.005) return '-∞';
@@ -54,9 +86,17 @@ export function Mixer({
   tracks,
   channels,
   selectedMixerId,
+  autoGainMaster,
   activeDrag,
+  onRequestRenameColor,
   onSelectMixer,
   onUpdateMixerTrack,
+  onToggleArm,
+  onSetMonitor,
+  onAutoBalanceBeat,
+  onToggleAutoGainMaster,
+  onSetMixerAutoGain,
+  onCommitAutoGain,
   onAddMixerTrack,
   onDeleteMixerTrack,
   onUpdateMixerRoutes,
@@ -73,8 +113,11 @@ export function Mixer({
   const peakHoldRefs = useRef<(HTMLDivElement | null)[]>([]);
   const sigDbRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const waveCanvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
+  const agMarkerRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const agDbRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const selectedSigRef = useRef<HTMLSpanElement | null>(null);
 
+  const latestAutoGainsRef = useRef<Float32Array>(new Float32Array(MAX_MIXER_SLOTS).fill(1.0));
   const holdValsRef = useRef<Float32Array>(new Float32Array(MAX_MIXER_SLOTS));
   const holdTimersRef = useRef<Float32Array>(new Float32Array(MAX_MIXER_SLOTS));
   const clipFlagsRef = useRef<Uint8Array>(new Uint8Array(MAX_MIXER_SLOTS));
@@ -89,6 +132,8 @@ export function Mixer({
   selectedMixerIdRef.current = selectedMixerId;
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
+  const autoGainMasterRef = useRef(autoGainMaster);
+  autoGainMasterRef.current = autoGainMaster;
 
   const [hoveredMixerId, setHoveredMixerId] = useState<number | null>(null);
   const [hoverSlotIdx, setHoverSlotIdx] = useState<number | 'append' | null>(null);
@@ -119,6 +164,21 @@ export function Mixer({
     return () => window.removeEventListener('mouseup', onWinUp);
   }, [draggingFxIdx]);
 
+  useEffect(() => {
+    if (!autoGainMaster) {
+      latestAutoGainsRef.current.fill(1.0);
+      for (let i = 0; i < MAX_MIXER_SLOTS; i++) {
+        const mk = agMarkerRefs.current[i];
+        if (mk) mk.style.opacity = '0';
+        const lbl = agDbRefs.current[i];
+        if (lbl) {
+          lbl.textContent = '';
+          lbl.dataset.dir = 'idle';
+        }
+      }
+    }
+  }, [autoGainMaster]);
+
   const resetAllPeaks = () => {
     holdValsRef.current.fill(0);
     holdTimersRef.current.fill(0);
@@ -143,6 +203,7 @@ export function Mixer({
       const head = (waveHeadRef.current + 1) % WAVE_HIST_LEN;
       waveHeadRef.current = head;
       const mode = meterModeRef.current;
+      const agMasterOn = autoGainMasterRef.current;
 
       for (let i = 0; i < data.mixerPeaks.length && i < MAX_MIXER_SLOTS; i++) {
         const pk = data.mixerPeaks[i];
@@ -213,6 +274,41 @@ export function Mixer({
           }
         }
 
+        // Визуальный индикатор Auto-Gain прямо на каждом фейдере
+        if (i > 0 && data.mixerAutoGains && i < data.mixerAutoGains.length) {
+          const ag = data.mixerAutoGains[i] || 1.0;
+          latestAutoGainsRef.current[i] = ag;
+          const tr = tracksRef.current.find((t) => t.id === i);
+          const agOn = agMasterOn && tr && tr.auto_gain_enabled !== false;
+
+          const mk = agMarkerRefs.current[i];
+          if (mk) {
+            if (!agOn || !tr) {
+              mk.style.opacity = '0';
+            } else {
+              const effVol = Math.min(1.3, Math.max(0, tr.volume * ag));
+              const pct = (effVol / 1.3) * 90 + 5;
+              mk.style.opacity = '1';
+              mk.style.bottom = `${pct.toFixed(1)}%`;
+            }
+          }
+
+          if (updateText) {
+            const agLbl = agDbRefs.current[i];
+            if (agLbl) {
+              if (!agOn) {
+                agLbl.textContent = '';
+                agLbl.dataset.dir = 'idle';
+              } else {
+                const db = 20 * Math.log10(Math.max(0.01, ag));
+                const sign = db >= 0.05 ? '+' : '';
+                agLbl.textContent = `AG ${sign}${db.toFixed(1)}`;
+                agLbl.dataset.dir = db > 0.15 ? 'boost' : db < -0.15 ? 'cut' : 'flat';
+              }
+            }
+          }
+        }
+
         if (updateText) {
           const lbl = sigDbRefs.current[i];
           const dispVal = Math.max(pk, holdValsRef.current[i]);
@@ -249,6 +345,16 @@ export function Mixer({
       clearTimeout(dwellTimerRef.current);
       dwellTimerRef.current = null;
     }
+  };
+
+  const handleCommitClick = () => {
+    const gains: [number, number][] = [];
+    for (const mt of tracks) {
+      if (mt.id > 0 && mt.auto_gain_enabled !== false) {
+        gains.push([mt.id, latestAutoGainsRef.current[mt.id] || 1.0]);
+      }
+    }
+    onCommitAutoGain(gains);
   };
 
   const selectedTrack = tracks.find((t) => t.id === selectedMixerId) ?? tracks[0];
@@ -335,6 +441,34 @@ export function Mixer({
           >
             Reset Peaks
           </button>
+
+          <span className="mx-tb-sep" />
+
+          <button
+            className="mx-ag-mix-btn"
+            onClick={onAutoBalanceBeat}
+            title="Проанализировать прописанный бит/аудио и выставить баланс всех фейдеров микшера"
+          >
+            ⚡ Auto-Mix Beat
+          </button>
+
+          <button
+            className={`mx-ag-rt-btn ${autoGainMaster ? 'active' : ''}`}
+            onClick={() => onToggleAutoGainMaster(!autoGainMaster)}
+            title="Реалтайм Auto-Gain: автоматически выравнивает громкость и выделяет SOLO-инструменты"
+          >
+            🤖 Auto-Gain: {autoGainMaster ? 'ON' : 'OFF'}
+          </button>
+
+          {autoGainMaster && (
+            <button
+              className="mx-ag-apply-btn"
+              onClick={handleCommitClick}
+              title="Зафиксировать текущие поправки Auto-Gain прямо в фейдеры и выключить Auto-Gain"
+            >
+              ✓ В фейдеры
+            </button>
+          )}
         </div>
 
         <div className="mx-tb-right">
@@ -362,6 +496,11 @@ export function Mixer({
             const selected = mt.id === selectedMixerId;
             const isMaster = mt.id === 0;
             const isSend = Boolean(mt.is_send);
+            const isArmed = Boolean(mt.arm);
+            const monMode = mt.monitor_mode ?? 0;
+            const inSrc = mt.input_source ?? 0;
+            const agEnabled = mt.auto_gain_enabled !== false;
+            const agRole = mt.auto_gain_role ?? 'Auto';
             const isDropTarget = isDraggingFx && hoveredMixerId === mt.id;
             const faderPct = Math.min(100, Math.max(0, (mt.volume / 1.3) * 100));
             const panPct = ((mt.pan + 1) / 2) * 100;
@@ -371,9 +510,24 @@ export function Mixer({
                 key={mt.id}
                 className={`mx-strip ${selected ? 'selected' : ''} ${
                   isMaster ? 'master' : ''
-                } ${isSend ? 'send-track' : ''} ${isDropTarget ? 'drop-highlight' : ''}`}
+                } ${isSend ? 'send-track' : ''} ${isArmed ? 'armed' : ''} ${
+                  isDropTarget ? 'drop-highlight' : ''
+                }`}
                 style={{ '--strip-col': mt.color } as React.CSSProperties}
                 onClick={() => onSelectMixer(mt.id)}
+                onContextMenu={(e) => {
+                  if ((e.target as HTMLElement).closest('input, button, select')) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onRequestRenameColor({
+                    kind: 'mixer',
+                    id: mt.id,
+                    name: mt.name,
+                    color: mt.color,
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                }}
                 onMouseEnter={() => handleStripEnter(mt.id)}
                 onMouseLeave={handleStripLeave}
                 onMouseUp={(e) => {
@@ -388,7 +542,21 @@ export function Mixer({
 
                 <div className="mx-head">
                   <div className="mx-title-row">
-                    <span className="mx-name" title={mt.name}>
+                    <span
+                      className="mx-name"
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onRequestRenameColor({
+                          kind: 'mixer',
+                          id: mt.id,
+                          name: mt.name,
+                          color: mt.color,
+                          x: e.clientX,
+                          y: e.clientY,
+                        });
+                      }}
+                      title={`${mt.name} (2×клик или ПКМ: переименовать и сменить цвет)`}
+                    >
                       {mt.name}
                     </span>
                     {!isMaster && tracks.length > 2 && (
@@ -443,7 +611,7 @@ export function Mixer({
                   />
                 </div>
 
-                {/* Зона: Измеритель / Волна + Вертикальный фейдер */}
+                {/* Зона: Измеритель / Волна + Вертикальный фейдер + Маркер Auto-Gain */}
                 <div className="mx-fader-area">
                   {meterMode === 'peak' ? (
                     <div className="mx-meter-wrap">
@@ -481,26 +649,48 @@ export function Mixer({
                     />
                   )}
 
-                  <input
-                    type="range"
-                    className="mx-v-fader"
-                    style={{ '--val': `${faderPct.toFixed(1)}%` } as React.CSSProperties}
-                    min={0}
-                    max={1.3}
-                    step={0.01}
-                    value={mt.volume}
-                    onClick={(e) => e.stopPropagation()}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      onUpdateMixerTrack(mt, { volume: 1.0 });
-                    }}
-                    onChange={(e) => onUpdateMixerTrack(mt, { volume: Number(e.target.value) })}
-                    title={`Громкость фейдера: ${gainToDb(mt.volume)} dB (2×клик: 0.0 dB)`}
-                  />
+                  <div className="mx-fader-wrap">
+                    <input
+                      type="range"
+                      className="mx-v-fader"
+                      style={{ '--val': `${faderPct.toFixed(1)}%` } as React.CSSProperties}
+                      min={0}
+                      max={1.3}
+                      step={0.01}
+                      value={mt.volume}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateMixerTrack(mt, { volume: 1.0 });
+                      }}
+                      onChange={(e) => onUpdateMixerTrack(mt, { volume: Number(e.target.value) })}
+                      title={`Громкость фейдера: ${gainToDb(mt.volume)} dB (2×клик: 0.0 dB)`}
+                    />
+                    {!isMaster && (
+                      <div
+                        ref={(el) => {
+                          agMarkerRefs.current[mt.id] = el;
+                        }}
+                        className="mx-ag-marker"
+                        title="Итоговый уровень с учётом Auto-Gain"
+                      />
+                    )}
+                  </div>
                 </div>
 
-                {/* Текущее значение фейдера в dB */}
-                <span className="mx-fader-db">{gainToDb(mt.volume)} dB</span>
+                {/* Текущее значение фейдера в dB + живой сдвиг Auto-Gain */}
+                <div className="mx-fader-db-row">
+                  <span className="mx-fader-db">{gainToDb(mt.volume)} dB</span>
+                  {!isMaster && (
+                    <span
+                      ref={(el) => {
+                        agDbRefs.current[mt.id] = el;
+                      }}
+                      className="mx-ag-db"
+                      data-dir="idle"
+                    />
+                  )}
+                </div>
 
                 <div className="mixer-fx-leds">
                   {Array.from({ length: Math.max(4, Math.min(6, mt.fx_chain.length)) }, (_, i) => {
@@ -525,17 +715,74 @@ export function Mixer({
                     M
                   </button>
                   {!isMaster && (
-                    <button
-                      className={`ms-btn solo ${mt.solo ? 'active' : ''}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateMixerTrack(mt, { solo: !mt.solo });
-                      }}
-                    >
-                      S
-                    </button>
+                    <>
+                      <button
+                        className={`ms-btn solo ${mt.solo ? 'active' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onUpdateMixerTrack(mt, { solo: !mt.solo });
+                        }}
+                      >
+                        S
+                      </button>
+                      <button
+                        className={`ms-btn arm ${isArmed ? 'active' : ''}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleArm(mt.id, !isArmed);
+                        }}
+                        title={
+                          isArmed
+                            ? 'Снять Arm (дорожка не будет записываться)'
+                            : 'Arm (подготовить дорожку к аудиозаписи)'
+                        }
+                      >
+                        ●
+                      </button>
+                    </>
                   )}
                 </div>
+
+                {!isMaster && (
+                  <div className="mx-ag-row" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      className={`mx-ag-btn ${agEnabled ? 'on' : ''}`}
+                      onClick={() => onSetMixerAutoGain(mt.id, !agEnabled, agRole)}
+                      title="Разрешить Auto-Gain для этой дорожки"
+                    >
+                      AG
+                    </button>
+                    <button
+                      className={`mx-role-btn role-${agRole}`}
+                      onClick={() => {
+                        const next = ROLE_ORDER[(ROLE_ORDER.indexOf(agRole) + 1) % ROLE_ORDER.length];
+                        onSetMixerAutoGain(mt.id, agEnabled, next);
+                      }}
+                      title="Роль в миксе: AUTO (сам определяет) → DRUM → BASS → SOLO (выделяет соло!) → BG (аккомпанемент)"
+                    >
+                      {roleShortLabel(agRole)}
+                    </button>
+                  </div>
+                )}
+
+                {!isMaster && (
+                  <div className="mx-mon-row" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      className={`mx-mon-btn mode-${monMode}`}
+                      onClick={() => onSetMonitor(mt.id, (monMode + 1) % 3, inSrc)}
+                      title="Мониторинг входа: OFF (выкл) → AUTO (при записи/стопе) → IN (всегда)"
+                    >
+                      {monMode === 2 ? 'IN' : monMode === 1 ? 'AUTO' : 'OFF'}
+                    </button>
+                    <button
+                      className="mx-in-src-btn"
+                      onClick={() => onSetMonitor(mt.id, monMode, (inSrc + 1) % 3)}
+                      title="Источник входа: ST (Stereo) → L (Mono In 1) → R (Mono In 2)"
+                    >
+                      {inSrc === 1 ? 'L' : inSrc === 2 ? 'R' : 'ST'}
+                    </button>
+                  </div>
+                )}
 
                 <div className="mixer-route-pill" title="Маршрут выхода">
                   {isSend && <span className="send-tag">SND</span>}
@@ -552,6 +799,22 @@ export function Mixer({
             <div className="mx-fx-hdr">
               <span className="track-dot" style={{ background: selectedTrack.color }} />
               <b>{selectedTrack.name}</b>
+              <button
+                className="mx-edit-btn"
+                onClick={(e) =>
+                  onRequestRenameColor({
+                    kind: 'mixer',
+                    id: selectedTrack.id,
+                    name: selectedTrack.name,
+                    color: selectedTrack.color,
+                    x: e.clientX,
+                    y: e.clientY,
+                  })
+                }
+                title="Переименовать и сменить цвет"
+              >
+                ✎
+              </button>
               <span ref={selectedSigRef} className="mx-dock-sig" data-tier="idle">
                 -∞ dB
               </span>
@@ -565,6 +828,107 @@ export function Mixer({
                   ...routedChannels.map((c) => c.name),
                   ...incomingTracks.map((t) => t.name),
                 ].join(', ')}
+              </div>
+            )}
+
+            {selectedTrack.id !== 0 && (
+              <div className="mx-rec-dock-box">
+                <div className="mx-rec-dock-row">
+                  <button
+                    className={`mx-dock-arm-btn ${selectedTrack.arm ? 'active' : ''}`}
+                    onClick={() => onToggleArm(selectedTrack.id, !selectedTrack.arm)}
+                    title="Включить/выключить запись этой дорожки"
+                  >
+                    ● {selectedTrack.arm ? 'Armed' : 'Arm'}
+                  </button>
+
+                  <div className="mx-mode-seg" title="Мониторинг входа">
+                    {(
+                      [
+                        [0, 'Off'],
+                        [1, 'Auto'],
+                        [2, 'In'],
+                      ] as [number, string][]
+                    ).map(([m, lbl]) => (
+                      <button
+                        key={m}
+                        className={(selectedTrack.monitor_mode ?? 0) === m ? 'active' : ''}
+                        onClick={() =>
+                          onSetMonitor(
+                            selectedTrack.id,
+                            m,
+                            selectedTrack.input_source ?? 0
+                          )
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="mx-mode-seg" title="Канал входа">
+                    {(
+                      [
+                        [0, 'St'],
+                        [1, 'L'],
+                        [2, 'R'],
+                      ] as [number, string][]
+                    ).map(([s, lbl]) => (
+                      <button
+                        key={s}
+                        className={(selectedTrack.input_source ?? 0) === s ? 'active' : ''}
+                        onClick={() =>
+                          onSetMonitor(
+                            selectedTrack.id,
+                            selectedTrack.monitor_mode ?? 0,
+                            s
+                          )
+                        }
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="mx-rec-dock-row" style={{ marginTop: 4 }}>
+                  <button
+                    className={`mx-ag-btn ${selectedTrack.auto_gain_enabled !== false ? 'on' : ''}`}
+                    style={{ width: 'auto', padding: '0 6px' }}
+                    onClick={() =>
+                      onSetMixerAutoGain(
+                        selectedTrack.id,
+                        !(selectedTrack.auto_gain_enabled !== false),
+                        selectedTrack.auto_gain_role ?? 'Auto'
+                      )
+                    }
+                  >
+                    AG
+                  </button>
+                  <div className="mx-mode-seg" style={{ flex: 1 }}>
+                    {ROLE_ORDER.map((r) => (
+                      <button
+                        key={r}
+                        style={{ flex: 1, padding: '2px 3px', fontSize: 9 }}
+                        className={(selectedTrack.auto_gain_role ?? 'Auto') === r ? 'active' : ''}
+                        onClick={() =>
+                          onSetMixerAutoGain(
+                            selectedTrack.id,
+                            selectedTrack.auto_gain_enabled !== false,
+                            r
+                          )
+                        }
+                        title={
+                          r === 'LeadSolo'
+                            ? 'Выделять как Solo / Вокал / Гитара (+2.5 dB, пригибает фон)'
+                            : `Роль: ${r}`
+                        }
+                      >
+                        {roleShortLabel(r)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { TopBar } from './components/TopBar';
@@ -10,6 +10,7 @@ import { PatternMatrix } from './components/PatternMatrix';
 import { Playlist, type PlaylistDropGhost } from './components/Playlist';
 import { WorkspaceWindow } from './components/WorkspaceWindow';
 import { AudioStudioPanel } from './components/AudioStudioPanel';
+import { RenameColorPopover } from './components/RenameColorPopover';
 import {
   defaultChannelStrip,
   defaultSidechainConfig,
@@ -23,6 +24,7 @@ import {
 } from './types/modulation';
 import type {
   AudioClipInfo,
+  AudioConfigRequest,
   AudioConfigStatus,
   AutomationClipInfo,
   AutomationTarget,
@@ -30,6 +32,7 @@ import type {
   DiscoveredPlugin,
   DragPayload,
   GlobalClipboardData,
+  LiveRecClip,
   LoopRange,
   MixerRoute,
   PanelConfig,
@@ -37,12 +40,12 @@ import type {
   PianoNote,
   PlaylistClip,
   ProjectSnapshot,
+  RecordingPollState,
   WorkspaceTab,
-  AudioConfigRequest,
+  RenameColorTarget,
 } from './types/audio';
 import './App.css';
 
-// const BUFFER_OPTIONS = [32, 64, 96, 128, 256, 480, 512, 1024];
 const LAYOUT_STORAGE_KEY = 'aura_daw_ui_layout_v5';
 
 const INITIAL_PANELS: Record<PanelId, PanelConfig> = {
@@ -142,9 +145,6 @@ export function App() {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('Arrangement');
   const [audioStatus, setAudioStatus] = useState<AudioConfigStatus | null>(null);
-  // const [selectedDriver, setSelectedDriver] = useState<string>('WASAPI');
-  // const [selectedDevice, setSelectedDevice] = useState<string>('');
-  // const [selectedBuffer, setSelectedBuffer] = useState<number>(480);
 
   const [plugins, setPlugins] = useState<DiscoveredPlugin[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -154,6 +154,20 @@ export function App() {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const busyCountRef = useRef(0);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [metronome, setMetronome] = useState(false);
+  const [countInBars, setCountInBars] = useState<number>(1);
+  const [lowLatencyMonitor, setLowLatencyMonitor] = useState(true);
+  const [recPostFx, setRecPostFx] = useState(false);
+  const [countInBeatsLeft, setCountInBeatsLeft] = useState(0);
+  const [liveRecClips, setLiveRecClips] = useState<LiveRecClip[]>([]);
+  const [recPollActive, setRecPollActive] = useState(false);
+
+  const isRecordingRef = useRef(false);
+  const recSeenActiveRef = useRef(false);
+  const recTailPollsRef = useRef(0);
+  const recInFlightRef = useRef(false);
 
   const [activeDrag, setActiveDrag] = useState<DragPayload | null>(null);
   const [dragCursor, setDragCursor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -190,6 +204,41 @@ export function App() {
   useEffect(() => {
     (document.documentElement.style as unknown as Record<string, string>).zoom = String(uiScale);
   }, [uiScale]);
+
+  const [renameTarget, setRenameTarget] = useState<RenameColorTarget | null>(null);
+
+  const handleConfirmRenameColor = (
+    target: RenameColorTarget,
+    name: string,
+    color: string
+  ) => {
+    recordUndo();
+    if (target.kind === 'mixer') {
+      void invoke<ProjectSnapshot>('rename_mixer_track', {
+        mixerId: target.id,
+        name,
+        color,
+      }).then(applyProjectSnapshot);
+    } else if (target.kind === 'channel') {
+      void invoke<ProjectSnapshot>('rename_channel', {
+        channelId: target.id,
+        name,
+        color,
+      }).then(applyProjectSnapshot);
+    } else if (target.kind === 'pattern') {
+      void invoke<ProjectSnapshot>('rename_pattern', {
+        patternId: target.id,
+        name,
+        color,
+      }).then(applyProjectSnapshot);
+    } else if (target.kind === 'lane') {
+      void invoke<ProjectSnapshot>('rename_playlist_lane', {
+        lane: target.lane,
+        name,
+        color,
+      }).then(applyProjectSnapshot);
+    }
+  };
 
   const [stripsByMixer, setStripsByMixer] = useState<Record<number, ChannelStripConfig>>({});
   const [modWires, setModWires] = useState<ModWire[]>([]);
@@ -439,9 +488,6 @@ export function App() {
   useEffect(() => {
     invoke<AudioConfigStatus>('get_audio_status').then((status) => {
       setAudioStatus(status);
-      // setSelectedDriver(status.driver_name);
-      // setSelectedDevice(status.device_name);
-      // setSelectedBuffer(status.buffer_size);
     });
     invoke<ProjectSnapshot>('get_project_snapshot').then((snap) => {
       applyProjectSnapshot(snap);
@@ -455,6 +501,85 @@ export function App() {
   useEffect(() => {
     void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
   }, [selectedMixerId]);
+
+  useEffect(() => {
+    void invoke('set_recording_options', {
+      metronome,
+      countInBars,
+      lowLatencyMonitor,
+      recPostFx,
+    }).catch(() => {});
+  }, [metronome, countInBars, lowLatencyMonitor, recPostFx]);
+
+  useEffect(() => {
+    if (!recPollActive) return;
+
+    const timer = window.setInterval(() => {
+      if (recInFlightRef.current) return;
+      recInFlightRef.current = true;
+      invoke<RecordingPollState>('poll_recording_state')
+        .then((res) => {
+          if (res.finished_clips.length > 0) {
+            const cur = projectRef.current;
+            if (cur) {
+              recordUndo();
+              const mergedAudio = [...cur.audio_clips, ...res.finished_clips];
+              const optimistic: ProjectSnapshot = {
+                ...cur,
+                audio_clips: mergedAudio,
+              };
+              projectRef.current = optimistic;
+              setProject(optimistic);
+              void invoke<ProjectSnapshot>('set_playlist_state', {
+                clips: cur.clips,
+                audioClips: mergedAudio,
+                automationClips: cur.automation_clips ?? [],
+              }).then(applyProjectSnapshot);
+            }
+          }
+
+          if (res.is_recording) {
+            recSeenActiveRef.current = true;
+            recTailPollsRef.current = 0;
+            setCountInBeatsLeft(res.count_in_beats_left);
+            setLiveRecClips(res.live_clips);
+            if (!isRecordingRef.current) {
+              isRecordingRef.current = true;
+              setIsRecording(true);
+            }
+          } else {
+            setCountInBeatsLeft(0);
+            setLiveRecClips([]);
+            if (recSeenActiveRef.current) {
+              recSeenActiveRef.current = false;
+              isRecordingRef.current = false;
+              setIsRecording(false);
+              setRecPollActive(false);
+            } else if (recTailPollsRef.current > 0) {
+              recTailPollsRef.current =
+                res.finished_clips.length > 0
+                  ? Math.min(recTailPollsRef.current - 1, 4)
+                  : recTailPollsRef.current - 1;
+              if (recTailPollsRef.current <= 0) {
+                isRecordingRef.current = false;
+                setIsRecording(false);
+                setRecPollActive(false);
+              }
+            } else {
+              isRecordingRef.current = false;
+              setIsRecording(false);
+              setRecPollActive(false);
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          recInFlightRef.current = false;
+        });
+    }, 45);
+
+    return () => clearInterval(timer);
+  }, [recPollActive]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -779,6 +904,50 @@ export function App() {
     window.addEventListener('mouseup', onUp);
   };
 
+  const handleToggleRecording = () => {
+    const next = !isRecordingRef.current;
+    if (next) {
+      isRecordingRef.current = true;
+      recSeenActiveRef.current = false;
+      recTailPollsRef.current = 18;
+      setIsRecording(true);
+      setRecPollActive(true);
+      openPanel('playlist');
+      void invoke<ProjectSnapshot>('set_recording', {
+        recording: true,
+        countInBars,
+      })
+        .then(applyProjectSnapshot)
+        .catch((err) => {
+          isRecordingRef.current = false;
+          setIsRecording(false);
+          setRecPollActive(false);
+          setStatusError(String(err));
+        });
+    } else {
+      isRecordingRef.current = false;
+      recSeenActiveRef.current = false;
+      recTailPollsRef.current = 15;
+      setIsRecording(false);
+      setRecPollActive(true);
+      void invoke<ProjectSnapshot>('set_recording', {
+        recording: false,
+        countInBars: null,
+      })
+        .then(applyProjectSnapshot)
+        .catch(() => {});
+    }
+  };
+
+  const handleTransportStopped = useCallback(() => {
+    if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
+    recSeenActiveRef.current = false;
+    recTailPollsRef.current = 15;
+    setIsRecording(false);
+    setRecPollActive(true);
+  }, []);
+
   const handleUpdateStrip = (next: ChannelStripConfig) => {
     recordUndo(`strip_${selectedMixerId}`);
     setStripsByMixer((prev) => ({ ...prev, [selectedMixerId]: next }));
@@ -972,13 +1141,25 @@ export function App() {
     }
   };
 
+  const resetRecUi = () => {
+    isRecordingRef.current = false;
+    recSeenActiveRef.current = false;
+    recTailPollsRef.current = 0;
+    setIsRecording(false);
+    setRecPollActive(false);
+    setCountInBeatsLeft(0);
+    setLiveRecClips([]);
+  };
+
   const handleNewProject = () => {
+    resetRecUi();
     undoStackRef.current = [];
     redoStackRef.current = [];
     void invoke<ProjectSnapshot>('new_project').then(applyProjectSnapshot);
   };
 
   const handleOpenProject = async () => {
+    resetRecUi();
     setStatusError(null);
     try {
       const snap = await runWithLoading('Открытие проекта и плагинов...', () =>
@@ -1041,6 +1222,10 @@ export function App() {
             clips={project?.clips ?? []}
             audioClips={project?.audio_clips ?? []}
             automationClips={project?.automation_clips ?? []}
+            playlistLanes={project?.playlist_lanes ?? []}
+            onRequestRenameColor={setRenameTarget}
+            liveRecClips={liveRecClips}
+            countInBeatsLeft={countInBeatsLeft}
             mixerTracks={mixerTracks}
             selectedMixerTrackId={selectedMixerId}
             lastTouched={lastTouched}
@@ -1106,6 +1291,7 @@ export function App() {
             pattern={activePattern}
             selectedChannelId={selectedChannelId}
             activeDrag={activeDrag}
+            onRequestRenameColor={setRenameTarget}
             onSelectChannel={(ch) => {
               setSelectedChannelId(ch.id);
               setSelectedMixerId(ch.mixer_track);
@@ -1223,6 +1409,7 @@ export function App() {
             selectedMixerId={selectedMixerId}
             activeDrag={activeDrag}
             onSelectMixer={setSelectedMixerId}
+            onRequestRenameColor={setRenameTarget}
             onUpdateMixerTrack={(mt, patch) => {
               recordUndo(`mix_${mt.id}`);
               const next = { ...mt, ...patch };
@@ -1234,6 +1421,20 @@ export function App() {
                 solo: next.solo,
               }).then(applyProjectSnapshot);
             }}
+            onToggleArm={(mixerId, arm) => {
+              recordUndo(`arm_${mixerId}`);
+              void invoke<ProjectSnapshot>('set_mixer_arm', { mixerId, arm }).then(
+                applyProjectSnapshot
+              );
+            }}
+            onSetMonitor={(mixerId, monitorMode, inputSource) => {
+              recordUndo(`mon_${mixerId}`);
+              void invoke<ProjectSnapshot>('set_mixer_monitor', {
+                mixerId,
+                monitorMode,
+                inputSource,
+              }).then(applyProjectSnapshot);
+            }}
             onAddMixerTrack={(isSend) =>
               void invoke<ProjectSnapshot>('add_mixer_track', { isSend, name: null })
                 .then((snap) => {
@@ -1243,6 +1444,35 @@ export function App() {
                 })
                 .catch((err) => setStatusError(String(err)))
             }
+            autoGainMaster={Boolean(project?.auto_gain_master)}
+            onAutoBalanceBeat={() => {
+              recordUndo();
+              void runWithLoading('Авто-баланс микса по биту...', () =>
+                invoke<ProjectSnapshot>('auto_balance_beat')
+              )
+                .then(applyProjectSnapshot)
+                .catch((err) => setStatusError(String(err)));
+            }}
+            onToggleAutoGainMaster={(enabled) => {
+              recordUndo();
+              void invoke<ProjectSnapshot>('set_auto_gain_master', { enabled }).then(
+                applyProjectSnapshot
+              );
+            }}
+            onSetMixerAutoGain={(mixerId, enabled, role) => {
+              recordUndo(`ag_${mixerId}`);
+              void invoke<ProjectSnapshot>('set_mixer_auto_gain', {
+                mixerId,
+                enabled,
+                role,
+              }).then(applyProjectSnapshot);
+            }}
+            onCommitAutoGain={(gains) => {
+              recordUndo();
+              void invoke<ProjectSnapshot>('commit_auto_gain_to_faders', { gains }).then(
+                applyProjectSnapshot
+              );
+            }}
             onDeleteMixerTrack={(mixerId) =>
               void invoke<ProjectSnapshot>('delete_mixer_track', { mixerId })
                 .then((snap) => {
@@ -1347,6 +1577,18 @@ export function App() {
         onNewProject={handleNewProject}
         onOpenProject={() => void handleOpenProject()}
         onSaveProject={(saveAs) => void handleSaveProject(saveAs)}
+        isRecording={isRecording}
+        countInBeatsLeft={countInBeatsLeft}
+        metronome={metronome}
+        countInBars={countInBars}
+        lowLatencyMonitor={lowLatencyMonitor}
+        recPostFx={recPostFx}
+        onToggleRecording={handleToggleRecording}
+        onToggleMetronome={() => setMetronome((v) => !v)}
+        onCycleCountIn={() => setCountInBars((v) => (v + 1) % 3)}
+        onToggleLowLatency={() => setLowLatencyMonitor((v) => !v)}
+        onToggleRecPostFx={() => setRecPostFx((v) => !v)}
+        onTransportStopped={handleTransportStopped}
       />
 
       <div className="window-dock-bar">
@@ -1499,6 +1741,11 @@ export function App() {
           {activeDrag.kind === 'audio' ? `🎵 ${activeDrag.label}` : `🔌 ${activeDrag.name}`}
         </div>
       )}
+      <RenameColorPopover
+        target={renameTarget}
+        onConfirm={handleConfirmRenameColor}
+        onClose={() => setRenameTarget(null)}
+      />
     </div>
   );
 }

@@ -14,6 +14,7 @@ use crate::plugins::clap_ffi::{
 };
 use crate::plugins::AnyAudioProcessor;
 
+use super::auto_gain::{AutoGainRole, AutoGainTracker};
 use super::decoder::DecodedAudio;
 use super::dsp_test::ChannelDsp;
 use super::fft::{SpectrumAnalyzer, SPECTRUM_BINS};
@@ -450,6 +451,9 @@ pub struct MixerTrackSlot {
     pub monitor_mode: u8,
     pub input_source: u8,
     pub rec_prod: Option<rtrb::Producer<f32>>,
+    pub auto_gain_enabled: bool,
+    pub auto_gain_role: AutoGainRole,
+    pub auto_gain: AutoGainTracker,
 }
 
 impl MixerTrackSlot {
@@ -489,6 +493,9 @@ impl MixerTrackSlot {
             monitor_mode: 0,
             input_source: 0,
             rec_prod: None,
+            auto_gain_enabled: true,
+            auto_gain_role: AutoGainRole::Auto,
+            auto_gain: AutoGainTracker::new(),
         }
     }
 }
@@ -684,6 +691,8 @@ pub struct DawAudioState {
     pub metro_env: f32,
     pub metro_freq: f32,
     pub last_metro_beat: i64,
+    pub auto_gain_master: bool,
+    pub solo_spotlight_env: f32,
 }
 
 impl DawAudioState {
@@ -746,6 +755,8 @@ impl DawAudioState {
             metro_env: 0.0,
             metro_freq: 1050.0,
             last_metro_beat: -1,
+            auto_gain_master: false,
+            solo_spotlight_env: 0.0,
         }
     }
 }
@@ -997,6 +1008,14 @@ impl AudioEngine {
         (beat, sr, buf, ci)
     }
 
+    pub fn latest_mixer_rms(&self) -> [f32; MAX_MIXER_TRACKS] {
+        let mut out = [0.0_f32; MAX_MIXER_TRACKS];
+        for i in 0..MAX_MIXER_TRACKS {
+            out[i] = TelemetryAtomics::load_f32(&self.atomics.mixer_gated_rms_bits[i]);
+        }
+        out
+    }
+
     pub fn current_sample_rate(&self) -> u32 {
         self.atomics.sample_rate.load(Ordering::Relaxed).max(44100)
     }
@@ -1094,7 +1113,7 @@ impl AudioEngine {
         }
 
         let mut bytes = Vec::with_capacity(
-            (9 + MAX_CHANNELS + MAX_MIXER_TRACKS + SPECTRUM_BINS + 8 + wave_len) * 4,
+            (9 + MAX_CHANNELS + MAX_MIXER_TRACKS + SPECTRUM_BINS + 8 + MAX_MIXER_TRACKS + wave_len) * 4,
         );
         let base = [
             is_playing,
@@ -1128,6 +1147,10 @@ impl AudioEngine {
         for b in 0..6 {
             let cut = TelemetryAtomics::load_f32(&self.atomics.inspected_sc_band_cuts_bits[b]);
             bytes.extend_from_slice(&cut.to_le_bytes());
+        }
+        for i in 0..MAX_MIXER_TRACKS {
+            let ag = TelemetryAtomics::load_f32(&self.atomics.mixer_auto_gains_bits[i]);
+            bytes.extend_from_slice(&ag.to_le_bytes());
         }
         for &sample in &wave_buf[..wave_len] {
             bytes.extend_from_slice(&sample.to_le_bytes());
@@ -1457,8 +1480,12 @@ fn supervisor_loop(
                             last_status.driver_name = driver_str;
                             last_status.device_id = main_ep.id;
                             last_status.device_name = main_ep.name;
+                            last_status.buffer_size = 0;
+                            last_status.latency_ms = 0.0;
                             last_status.available_devices = renders;
                             last_status.available_inputs = captures;
+                            atomics.buffer_size.store(0, Ordering::Relaxed);
+                            TelemetryAtomics::store_f32(&atomics.latency_ms_bits, 0.0);
                             enrich_status_live(&mut last_status, &cur_prefs);
                         }
                     }
@@ -2434,6 +2461,8 @@ fn run_audio_callback(
                 st.loop_enabled = false;
                 st.loop_start = 0.0;
                 st.loop_end = 4.0;
+                st.auto_gain_master = false; 
+                st.solo_spotlight_env = 0.0;
                 if let Some(old) = st.preview_audio.take() {
                     let _ = ret_aud_prod.push(old);
                 }
@@ -2471,6 +2500,9 @@ fn run_audio_callback(
                     mt.monitor_mode = 0;
                     mt.input_source = 0;
                     mt.rec_prod = None;
+                    mt.auto_gain_enabled = true; 
+                    mt.auto_gain_role = AutoGainRole::Auto; 
+                    mt.auto_gain.reset();
                     mt.uses_peak_follower = false;
                     mt.strip_params = RtStripParams::from(&def_cfg);
                     mt.strip_dsp = ChannelStripDsp::new(&def_cfg);
@@ -2495,6 +2527,28 @@ fn run_audio_callback(
                     st.active_mixer_count,
                     &mut st.mixer_order,
                 );
+            }
+            AudioCommand::SetAutoGainMaster(en) => {
+                st.auto_gain_master = en;
+                if !en {
+                    st.solo_spotlight_env = 0.0;
+                    for mt in &mut st.mixer_tracks {
+                        mt.auto_gain.reset_gain_keep_meter();
+                    }
+                }
+            }
+            AudioCommand::SetMixerAutoGain {
+                mixer_id,
+                enabled,
+                role,
+            } => {
+                if let Some(mt) = st.mixer_tracks.get_mut(mixer_id) {
+                    mt.auto_gain_enabled = enabled;
+                    mt.auto_gain_role = role;
+                    if !enabled {
+                        mt.auto_gain.reset_gain_keep_meter();
+                    }
+                }
             }
             AudioCommand::SetPlaying(p) => {
                 if !p {
@@ -3645,6 +3699,24 @@ fn run_audio_callback(
         }
 
         // 4. Микшер
+        let mut active_ag_tracks = 0usize;
+        let mut max_solo_act = 0.0_f32;
+        for m_i in 1..active_mix {
+            let mt = &st.mixer_tracks[m_i];
+            if !mt.mute && prev_peaks[m_i] > 0.004 {
+                active_ag_tracks += 1;
+            }
+            if mt.auto_gain_enabled {
+                max_solo_act = max_solo_act.max(mt.auto_gain.solo_activity());
+            }
+        }
+        let solo_dt = chunk as f32 / sample_rate.max(1.0);
+        let solo_c = if max_solo_act > st.solo_spotlight_env {
+            1.0 - (-solo_dt / 0.12).exp()
+        } else {
+            1.0 - (-solo_dt / 0.55).exp()
+        };
+        st.solo_spotlight_env += (max_solo_act - st.solo_spotlight_env) * solo_c;
         for order_i in 0..st.mixer_order.len() {
             let m_idx = st.mixer_order[order_i];
             if m_idx == 0 || m_idx >= active_mix {
@@ -3718,6 +3790,7 @@ fn run_audio_callback(
                     }
                 }
                 mt.env_peak *= 0.85;
+                TelemetryAtomics::store_f32(&atomics.mixer_auto_gains_bits[m_idx], 1.0);
                 TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[m_idx], mt.env_peak);
                 if m_idx == inspected_mixer {
                     TelemetryAtomics::store_f32(&atomics.inspected_sc_tracked_hz_bits, 62.0);
@@ -4113,6 +4186,23 @@ fn run_audio_callback(
                     st.beat_phase,
                     eff_bpm,
                 );
+
+                let ag_lin = if st.auto_gain_master && mt.auto_gain_enabled {
+                    mt.auto_gain.process_block(
+                        mt.auto_gain_role,
+                        &mut mt.buf_l[..chunk],
+                        &mut mt.buf_r[..chunk],
+                        sample_rate,
+                        active_ag_tracks,
+                        st.solo_spotlight_env,
+                    )
+                } else {
+                    mt.auto_gain
+                        .measure_only(&mt.buf_l[..chunk], &mt.buf_r[..chunk], sample_rate);
+                    1.0
+                };
+                TelemetryAtomics::store_f32(&atomics.mixer_auto_gains_bits[m_idx], ag_lin);
+                TelemetryAtomics::store_f32(&atomics.mixer_gated_rms_bits[m_idx], mt.auto_gain.gated_rms());
 
                 if st.is_recording && !in_count_in && mt.arm && st.rec_post_fx {
                     if let Some(ref mut prod) = mt.rec_prod {
@@ -4529,6 +4619,7 @@ fn run_audio_callback(
 
     atomics.is_playing.store(st.is_playing, Ordering::Relaxed);
     atomics.is_recording.store(st.is_recording, Ordering::Relaxed);
+    atomics.auto_gain_master.store(st.auto_gain_master, Ordering::Relaxed);
     TelemetryAtomics::store_f32(&atomics.count_in_beats_bits, st.count_in_beats_left as f32);
     atomics.song_mode.store(st.song_mode, Ordering::Relaxed);
     atomics.current_step.store(step_now, Ordering::Relaxed);

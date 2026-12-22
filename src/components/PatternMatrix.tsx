@@ -8,6 +8,7 @@ import {
   type MixerTrackInfo,
   type PatternData,
   type PianoNote,
+  type RenameColorTarget,
 } from '../types/audio';
 
 interface PatternMatrixProps {
@@ -28,6 +29,7 @@ interface PatternMatrixProps {
     channelId: number | null,
     plug: Extract<DragPayload, { kind: 'plugin' }>
   ) => void;
+  onRequestRenameColor: (target: RenameColorTarget) => void;
 }
 
 function MiniNotesThumb({
@@ -101,6 +103,7 @@ export function PatternMatrix({
   onDeleteChannel,
   onDropSampleToChannel,
   onDropPluginToChannel,
+  onRequestRenameColor,
 }: PatternMatrixProps) {
   const stepLedRefs = useRef<(HTMLDivElement | null)[]>([]);
   const activityDotRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -287,7 +290,6 @@ export function PatternMatrix({
 
   return (
     <div id="aura-matrix-dropzone" className="pmx-root">
-      {/* Верхняя шапка 1-в-1 со скрином */}
       <div className="pmx-topbar">
         <div className="pmx-topbar-left">
           <div className="pmx-add-wrap" onClick={(e) => e.stopPropagation()}>
@@ -319,8 +321,33 @@ export function PatternMatrix({
             )}
           </div>
           <span className="pmx-title-label">Pattern Matrix</span>
-          <span className="pmx-pat-tag" style={{ borderColor: pattern.color }}>
-            {pattern.name} · {patLen / 4}b
+          <span
+            className="pmx-pat-tag clickable"
+            style={{ borderColor: pattern.color, color: pattern.color }}
+            onClick={(e) =>
+              onRequestRenameColor({
+                kind: 'pattern',
+                id: pattern.id,
+                name: pattern.name,
+                color: pattern.color,
+                x: e.clientX,
+                y: e.clientY,
+              })
+            }
+            onContextMenu={(e) => {
+              e.preventDefault();
+              onRequestRenameColor({
+                kind: 'pattern',
+                id: pattern.id,
+                name: pattern.name,
+                color: pattern.color,
+                x: e.clientX,
+                y: e.clientY,
+              });
+            }}
+            title="Клик или ПКМ: переименовать паттерн и сменить цвет"
+          >
+            {pattern.name} · {patLen / 4}b ✎
           </span>
         </div>
 
@@ -360,7 +387,6 @@ export function PatternMatrix({
         </div>
       </div>
 
-      {/* Заголовки колонок (выровнены строго со строками ниже) */}
       <div className="pmx-col-header">
         <div className="pmx-left-cols pmx-header-left">
           <span className="pmx-col-spacer" />
@@ -388,7 +414,6 @@ export function PatternMatrix({
         </div>
       </div>
 
-      {/* Строки каналов */}
       <div className="pmx-rows">
         {channels.map((ch, idx) => {
           const isSelected = ch.id === selectedChannelId;
@@ -405,6 +430,7 @@ export function PatternMatrix({
               className={`pmx-row ${isSelected ? 'selected' : ''} ${
                 isDropHover ? 'drop-highlight' : ''
               }`}
+              style={{ borderLeftColor: ch.color || '#22d3ee', borderLeftWidth: 3 }}
               onClick={() => onSelectChannel(ch)}
               onMouseEnter={() => canAcceptDrop && setHoverRowId(ch.id)}
               onMouseLeave={() => setHoverRowId((v) => (v === ch.id ? null : v))}
@@ -418,7 +444,21 @@ export function PatternMatrix({
                 }
               }}
             >
-              <div className="pmx-left-cols">
+              <div
+                className="pmx-left-cols"
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onRequestRenameColor({
+                    kind: 'channel',
+                    id: ch.id,
+                    name: ch.name,
+                    color: ch.color,
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                }}
+              >
                 <span
                   ref={(el) => {
                     activityDotRefs.current[ch.id] = el;
@@ -450,6 +490,7 @@ export function PatternMatrix({
 
                 <span
                   className="pmx-ch-name"
+                  style={{ color: isSelected ? '#ffffff' : undefined }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     if (ch.instrument_id !== null) onOpenChannelPlugin(ch.instrument_id);
@@ -457,8 +498,8 @@ export function PatternMatrix({
                   }}
                   title={
                     ch.instrument_id !== null
-                      ? `${ch.name} (2×клик: открыть плагин)`
-                      : `${ch.name} (2×клик: Piano Roll)`
+                      ? `${ch.name} (2×клик: открыть плагин · ПКМ: цвет/имя)`
+                      : `${ch.name} (2×клик: Piano Roll · ПКМ: цвет/имя)`
                   }
                 >
                   {isDropHover
@@ -514,6 +555,24 @@ export function PatternMatrix({
                       : `Velocity нот: ${Math.round(getChannelAvgVelocity(notes) * 100)}%`
                   }
                 />
+
+                <button
+                  className="pmx-edit-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRequestRenameColor({
+                      kind: 'channel',
+                      id: ch.id,
+                      name: ch.name,
+                      color: ch.color,
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
+                  }}
+                  title="Переименовать и сменить цвет"
+                >
+                  ✎
+                </button>
 
                 {channels.length > 1 && (
                   <button
@@ -583,7 +642,11 @@ export function PatternMatrix({
                   }}
                   title="2×клик: открыть Piano Roll (F7)"
                 >
-                  <MiniNotesThumb notes={notes} lengthBeats={patLen} color="#94a3b8" />
+                  <MiniNotesThumb
+                    notes={notes}
+                    lengthBeats={patLen}
+                    color={ch.color || '#94a3b8'}
+                  />
                   <span className="roll-thumb-badge">🎹 {notes.length} · 2×click</span>
                 </div>
               )}

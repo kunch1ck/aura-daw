@@ -7,3 +7,4 @@ pub mod protocol;
 pub mod modulation;
 pub mod wasapi_custom;
 pub mod recorder;
+pub mod auto_gain;
