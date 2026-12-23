@@ -12,6 +12,10 @@ import { WorkspaceWindow } from './components/WorkspaceWindow';
 import { AudioStudioPanel } from './components/AudioStudioPanel';
 import { RenameColorPopover } from './components/RenameColorPopover';
 import {
+  ChannelSettingsModal,
+  type ChannelSettingsTarget,
+} from './components/ChannelSettingsModal';
+import {
   defaultChannelStrip,
   defaultSidechainConfig,
   defaultTremoloConfig,
@@ -28,7 +32,6 @@ import type {
   AudioConfigStatus,
   AutomationClipInfo,
   AutomationTarget,
-  BuiltinSource,
   DiscoveredPlugin,
   DragPayload,
   GlobalClipboardData,
@@ -41,6 +44,7 @@ import type {
   PlaylistClip,
   ProjectSnapshot,
   RecordingPollState,
+  SampleSettingsDto,
   WorkspaceTab,
   RenameColorTarget,
 } from './types/audio';
@@ -174,6 +178,10 @@ export function App() {
   const [externalGhost, setExternalGhost] = useState<PlaylistDropGhost | null>(null);
   const externalGhostRef = useRef<PlaylistDropGhost | null>(null);
   const osHoverLabelRef = useRef<string>('Audio Clip');
+
+  const [channelSettingsTarget, setChannelSettingsTarget] = useState<ChannelSettingsTarget | null>(
+    null
+  );
 
   const [panels, setPanels] = useState<Record<PanelId, PanelConfig>>(() => {
     const merged = { ...INITIAL_PANELS };
@@ -427,7 +435,12 @@ export function App() {
       ) + 1;
 
     const addedP = cpP.map((c) => ({ ...c, id: nextId++, start_beat: c.start_beat + shift }));
-    const addedA = cpA.map((a) => ({ ...a, id: nextId++, start_beat: a.start_beat + shift }));
+    const addedA = cpA.map((a) => ({
+      ...a,
+      id: nextId++,
+      group_id: a.group_id || a.id,
+      start_beat: a.start_beat + shift,
+    }));
     const addedU = cpU.map((u) => ({
       ...u,
       id: nextId++,
@@ -637,14 +650,14 @@ export function App() {
       const x = (cx - rect.left) / scaleX;
       const y = (cy - rect.top) / scaleY;
       const pxPerBeat = Number(plCanvas.dataset.pxPerBeat) || 32;
-      const laneHeight = Number(plCanvas.dataset.laneHeight) || 64;
+      const laneHeight = Number(plCanvas.dataset.laneHeight) || 58;
       const sx = Number(plCanvas.dataset.scrollX) || 0;
       const sy = Number(plCanvas.dataset.scrollY) || 0;
       const snap = Number(plCanvas.dataset.snapBeats) || 1;
 
-      const beatRaw = Math.max(0, (x - 108 + sx) / pxPerBeat);
+      const beatRaw = Math.max(0, (x - 114 + sx) / pxPerBeat);
       const startBeat = Math.floor(beatRaw / snap) * snap;
-      const lane = Math.max(0, Math.floor((y - 24 + sy) / laneHeight));
+      const lane = Math.max(0, Math.floor((y - 22 + sy) / laneHeight));
       return { lane, startBeat };
     };
 
@@ -1153,6 +1166,7 @@ export function App() {
 
   const handleNewProject = () => {
     resetRecUi();
+    setChannelSettingsTarget(null);
     undoStackRef.current = [];
     redoStackRef.current = [];
     void invoke<ProjectSnapshot>('new_project').then(applyProjectSnapshot);
@@ -1160,6 +1174,7 @@ export function App() {
 
   const handleOpenProject = async () => {
     resetRecUi();
+    setChannelSettingsTarget(null);
     setStatusError(null);
     try {
       const snap = await runWithLoading('Открытие проекта и плагинов...', () =>
@@ -1245,6 +1260,9 @@ export function App() {
               );
               openPanel('matrix');
             }}
+            onOpenAudioClipSettings={(clipId) =>
+              setChannelSettingsTarget({ kind: 'audioClip', clipId })
+            }
             onCreatePattern={(name) => {
               recordUndo();
               void invoke<ProjectSnapshot>('create_pattern', { name }).then(applyProjectSnapshot);
@@ -1270,12 +1288,6 @@ export function App() {
               }).then(applyProjectSnapshot);
             }}
             onCopyPlaylist={handleCopyPlaylist}
-            onUpdateAudioClip={(clip: AudioClipInfo) => {
-              recordUndo(`aclip_${clip.id}`);
-              void invoke<ProjectSnapshot>('update_audio_clip', { clip }).then(
-                applyProjectSnapshot
-              );
-            }}
             onDropAudioFile={(path, lane, startBeat, opts) =>
               void handleAddAudioClipToPlaylist(path, lane, startBeat, opts)
             }
@@ -1287,6 +1299,7 @@ export function App() {
         return (
           <PatternMatrix
             channels={channels}
+            audioClips={project?.audio_clips ?? []}
             mixerTracks={mixerTracks}
             pattern={activePattern}
             selectedChannelId={selectedChannelId}
@@ -1301,6 +1314,29 @@ export function App() {
                 setStatusError(String(e))
               )
             }
+            onOpenChannelSettings={(chId) =>
+              setChannelSettingsTarget({ kind: 'channel', channelId: chId })
+            }
+            onOpenAudioClipSettings={(clipId) =>
+              setChannelSettingsTarget({ kind: 'audioClip', clipId })
+            }
+            onUpdateAudioClipGroupMix={(groupId, mixerTrack, volume, pan, enabled) => {
+              recordUndo(`aclip_grp_${groupId}`);
+              void invoke<ProjectSnapshot>('update_audio_clip_group_mix', {
+                groupId,
+                mixerTrack,
+                volume,
+                pan,
+                enabled,
+              }).then(applyProjectSnapshot);
+            }}
+            onDeleteAudioClipGroup={(groupId) => {
+              recordUndo();
+              setChannelSettingsTarget(null);
+              void invoke<ProjectSnapshot>('delete_audio_clip_group', { groupId }).then(
+                applyProjectSnapshot
+              );
+            }}
             onOpenPianoRoll={(chId) => {
               setSelectedChannelId(chId);
               openPanel('pianoroll');
@@ -1326,17 +1362,13 @@ export function App() {
                 mixerTrack: next.mixer_track,
               }).then(applyProjectSnapshot);
             }}
-            onAddChannel={(name, source: BuiltinSource) =>
-              void invoke<ProjectSnapshot>('add_channel', { name, source })
-                .then((snap) => {
-                  applyProjectSnapshot(snap);
-                  const last = snap.channels[snap.channels.length - 1];
-                  setSelectedChannelId(last.id);
-                  setSelectedMixerId(last.mixer_track);
-                })
-                .catch((err) => setStatusError(String(err)))
-            }
-            onDeleteChannel={(chId) =>
+            onDeleteChannel={(chId) => {
+              if (
+                channelSettingsTarget?.kind === 'channel' &&
+                channelSettingsTarget.channelId === chId
+              ) {
+                setChannelSettingsTarget(null);
+              }
               void invoke<ProjectSnapshot>('delete_channel', { channelId: chId })
                 .then((snap) => {
                   applyProjectSnapshot(snap);
@@ -1352,8 +1384,8 @@ export function App() {
                     setSelectedMixerId(nextCh.mixer_track);
                   }
                 })
-                .catch((err) => setStatusError(String(err)))
-            }
+                .catch((err) => setStatusError(String(err)));
+            }}
             onDropSampleToChannel={(path, chId) => void handleLoadSampleToChannel(path, chId)}
             onDropPluginToChannel={(chId, plug) => {
               const replace = chId !== null;
@@ -1563,6 +1595,7 @@ export function App() {
         onTabChange={setActiveTab}
         audioStatus={audioStatus}
         projectBpm={project?.bpm ?? 128}
+        onBpmProjectSync={applyProjectSnapshot}
         songMode={project?.song_mode ?? true}
         onToggleSongMode={(sm) =>
           void invoke<ProjectSnapshot>('set_song_mode', { songMode: sm }).then(applyProjectSnapshot)
@@ -1741,6 +1774,68 @@ export function App() {
           {activeDrag.kind === 'audio' ? `🎵 ${activeDrag.label}` : `🔌 ${activeDrag.name}`}
         </div>
       )}
+
+      <ChannelSettingsModal
+        target={channelSettingsTarget}
+        projectBpm={project?.bpm ?? 128}
+        channels={channels}
+        audioClips={project?.audio_clips ?? []}
+        mixerTracks={mixerTracks}
+        uiScale={uiScale}
+        onClose={() => setChannelSettingsTarget(null)}
+        onUpdateChannelSampleSettings={(channelId, settings: SampleSettingsDto, mixerTrack) => {
+          recordUndo(`ch_ss_${channelId}`);
+          void invoke<ProjectSnapshot>('update_channel_sample_settings', {
+            channelId,
+            settings,
+            mixerTrack,
+          })
+            .then(applyProjectSnapshot)
+            .catch((err) => setStatusError(String(err)));
+        }}
+        onUpdateAudioClipSettings={(
+          clipId,
+          settings: SampleSettingsDto,
+          mixerTrack,
+          applyToGroup
+        ) => {
+          recordUndo(`ac_ss_${clipId}`);
+          void invoke<ProjectSnapshot>('update_audio_clip_settings', {
+            clipId,
+            settings,
+            mixerTrack,
+            applyToGroup,
+          })
+            .then(applyProjectSnapshot)
+            .catch((err) => setStatusError(String(err)));
+        }}
+        onMakeAudioClipUnique={(clipId) => {
+          recordUndo();
+          void invoke<ProjectSnapshot>('make_audio_clip_unique', { clipId })
+            .then(applyProjectSnapshot)
+            .catch((err) => setStatusError(String(err)));
+        }}
+        onPickAudioFile={(channelId, clipId) => {
+          void runWithLoading('Загрузка аудиофайла...', () =>
+            invoke<ProjectSnapshot | null>('pick_audio_file_for_target', {
+              channelId,
+              clipId,
+            })
+          )
+            .then((snap) => {
+              if (snap) {
+                recordUndo();
+                applyProjectSnapshot(snap);
+              }
+            })
+            .catch((err) => setStatusError(String(err)));
+        }}
+        onPreviewFile={(path, play) =>
+          void invoke('preview_audio_file', { path, play }).catch(() => {})
+        }
+        onStopPreview={() => void invoke('stop_audio_preview').catch(() => {})}
+      />
+
       <RenameColorPopover
         target={renameTarget}
         onConfirm={handleConfirmRenameColor}

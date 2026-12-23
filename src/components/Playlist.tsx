@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { subscribeTelemetry } from '../state/telemetryBus';
 import {
+  defaultSampleSettings,
   getPatternAutoLengthBeats,
   type AudioClipInfo,
   type AutomationClipInfo,
@@ -14,8 +15,14 @@ import {
   type PlaylistClip,
   type PlaylistLaneInfo,
   type RenameColorTarget,
+  type SampleSettingsDto,
 } from '../types/audio';
 import type { LastTouchedParam } from '../types/modulation';
+import {
+  drawCrispFallbackWaveform,
+  drawHdWaveform,
+  requestWaveformSlice,
+} from '../state/waveformHd';
 
 export interface PlaylistDropGhost {
   lane: number;
@@ -43,6 +50,7 @@ interface PlaylistProps {
   onRequestRenameColor: (target: RenameColorTarget) => void;
   onSelectPattern: (id: number) => void;
   onDoubleClickPattern: (id: number) => void;
+  onOpenAudioClipSettings: (clipId: number) => void;
   onCreatePattern: (name: string) => void;
   onDeletePattern: (id: number) => void;
   onSplitPattern: (id: number) => void;
@@ -56,7 +64,6 @@ interface PlaylistProps {
     audio: AudioClipInfo[],
     automation: AutomationClipInfo[]
   ) => void;
-  onUpdateAudioClip: (clip: AudioClipInfo) => void;
   onDropAudioFile: (
     path: string,
     lane: number,
@@ -361,12 +368,12 @@ export function Playlist({
   onRequestRenameColor,
   onSelectPattern,
   onDoubleClickPattern,
+  onOpenAudioClipSettings,
   onCreatePattern,
   onDeletePattern,
   onSplitPattern,
   onSetPlaylistState,
   onCopyPlaylist,
-  onUpdateAudioClip,
   onDropAudioFile,
   onSeek,
   onSetLoopRange,
@@ -374,7 +381,6 @@ export function Playlist({
   const [pickerTab, setPickerTab] = useState<'patterns' | 'audio' | 'auto'>('patterns');
   const [paintKind, setPaintKind] = useState<'pattern' | 'audio' | 'auto'>('pattern');
   const [selectedAudioPath, setSelectedAudioPath] = useState<string | null>(null);
-  const [selectedAudioClipId, setSelectedAudioClipId] = useState<number | null>(null);
   const [selectedAutoKey, setSelectedAutoKey] = useState<string | null>(null);
   const [selectedAutoClipId, setSelectedAutoClipId] = useState<number | null>(null);
   const [newAutoChoice, setNewAutoChoice] = useState<string>('StripFilterCutoff');
@@ -383,6 +389,7 @@ export function Playlist({
   const [autoBank, setAutoBank] = useState<AutoPreset[]>([]);
 
   const [tool, setTool] = useState<'draw' | 'slice' | 'erase'>('draw');
+  const [stretchModePlaylist, setStretchModePlaylist] = useState<boolean>(false);
   const [snapEnabled, setSnapEnabled] = useState<boolean>(true);
   const [snapBeats, setSnapBeats] = useState<number>(1);
   const [pxPerBeat, setPxPerBeat] = useState<number>(32);
@@ -439,7 +446,14 @@ export function Playlist({
     prevY: number;
     slicedIds: Set<string>;
     deleteSmaller: boolean;
-  }>({ active: false, changed: false, cutBeat: 0, prevY: 0, slicedIds: new Set(), deleteSmaller: false });
+  }>({
+    active: false,
+    changed: false,
+    cutBeat: 0,
+    prevY: 0,
+    slicedIds: new Set(),
+    deleteSmaller: false,
+  });
 
   const paintDragRef = useRef<{
     active: boolean;
@@ -497,6 +511,7 @@ export function Playlist({
         duration_beats: number;
         offset_beats: number;
         source_beats: number;
+        sample_settings: SampleSettingsDto;
       }
     >;
     autoOrig: Map<
@@ -723,7 +738,12 @@ export function Playlist({
           const addedA = srcA.map((a) => {
             const id = nextTempIdRef.current++;
             newAudIds.add(id);
-            return { ...a, id, start_beat: a.start_beat + shift };
+            return {
+              ...a,
+              id,
+              group_id: a.group_id || a.id,
+              start_beat: a.start_beat + shift,
+            };
           });
           const addedU = srcU.map((u) => {
             const id = nextTempIdRef.current++;
@@ -786,7 +806,6 @@ export function Playlist({
 
   const activeGhost = externalGhost ?? internalGhost;
 
-  // 1) Слой статичных клипов, волн, кривых и живой красной волны записи
   useEffect(() => {
     dirtyRef.current = true;
     dirtyOverlayRef.current = true;
@@ -1071,8 +1090,10 @@ export function Playlist({
         if (x + w < HEADER_W || x > cw || y + h < RULER_H || y > ch) continue;
 
         const isSel = selAudIds.has(ac.id);
-        const isActiveInspector = ac.id === selectedAudioClipId;
-        const color = ac.color || LANE_PALETTE[ac.lane % LANE_PALETTE.length];
+        const isMuted = ac.sample_settings?.enabled === false;
+        const color = isMuted
+          ? '#64748b'
+          : ac.color || LANE_PALETTE[ac.lane % LANE_PALETTE.length];
         const acOff = ac.offset_beats ?? 0;
         const srcBeats =
           ac.source_beats && ac.source_beats > 0.01 ? ac.source_beats : acOff + ac.duration_beats;
@@ -1081,6 +1102,9 @@ export function Playlist({
           1,
           Math.max(startFrac + 0.001, (acOff + ac.duration_beats) / srcBeats)
         );
+
+        ctx.save();
+        if (isMuted) ctx.globalAlpha = 0.52;
 
         ctx.fillStyle = isSel ? 'rgba(82, 24, 48, 0.72)' : hexToRgba(color, 0.14);
         ctx.beginPath();
@@ -1092,20 +1116,45 @@ export function Playlist({
         ctx.roundRect(x + 1, y + 1, w - 2, h - 2, 4);
         ctx.clip();
 
-        drawDawWaveform(
-          ctx,
-          x,
-          y + 15,
-          w,
-          h - 16,
-          ac.peaks_min,
-          ac.peaks_max,
-          ac.peaks_rms,
-          cw,
-          isSel ? '#fb7185' : color,
-          startFrac,
-          endFrac
-        );
+        const visX0 = Math.max(HEADER_W, x);
+        const visX1 = Math.min(cw, x + w);
+        const visW = visX1 - visX0;
+        if (visW > 1) {
+          const visStartFrac = startFrac + ((visX0 - x) / w) * (endFrac - startFrac);
+          const visEndFrac = startFrac + ((visX1 - x) / w) * (endFrac - startFrac);
+          const targetBins = Math.round(visW * dpr);
+          const hd = requestWaveformSlice(
+            ac.file_path,
+            ac.sample_settings ?? null,
+            visStartFrac,
+            visEndFrac,
+            targetBins,
+            () => {
+              dirtyRef.current = true;
+            }
+          );
+          const pCol = isSel ? '#fb7185' : color;
+          const cCol = isSel ? 'rgba(255, 255, 255, 0.34)' : 'rgba(255, 255, 255, 0.28)';
+          if (hd) {
+            drawHdWaveform(ctx, visX0, y + 15, visW, h - 16, hd, pCol, cCol, dpr);
+          } else {
+            drawCrispFallbackWaveform(
+              ctx,
+              visX0,
+              y + 15,
+              visW,
+              h - 16,
+              ac.peaks_min,
+              ac.peaks_max,
+              ac.peaks_rms,
+              visStartFrac,
+              visEndFrac,
+              pCol,
+              cCol,
+              dpr
+            );
+          }
+        }
 
         ctx.fillStyle = isSel ? '#f43f5e' : hexToRgba(color, 0.65);
         ctx.fillRect(x, y, w, 15);
@@ -1117,19 +1166,23 @@ export function Playlist({
             (ac.pitch_cents ?? 0) !== 0
               ? ` ${ac.pitch_cents! > 0 ? '+' : ''}${Math.round(ac.pitch_cents!)}ct`
               : '';
-          ctx.fillText(`${ac.name} [${mixLbl}${pitchLbl}]`, x + 6, y + 11);
+          const strMode = ac.sample_settings?.stretch_mode;
+          const strTag =
+            strMode && strMode !== 'Resample'
+              ? ` · ${strMode === 'StretchPro' ? 'Pro' : 'Str'}`
+              : (ac.sample_settings?.time_beats ?? 0) > 0.0001
+                ? ' · Lock'
+                : '';
+          ctx.fillText(`${ac.name} [${mixLbl}${pitchLbl}${strTag}]`, x + 6, y + 11);
         }
         ctx.restore();
 
-        ctx.strokeStyle = isSel
-          ? '#ffffff'
-          : isActiveInspector
-            ? '#f8fafc'
-            : hexToRgba(color, 0.78);
-        ctx.lineWidth = isSel || isActiveInspector ? 1.8 : 1;
+        ctx.strokeStyle = isSel ? '#ffffff' : hexToRgba(color, 0.78);
+        ctx.lineWidth = isSel ? 1.8 : 1;
         ctx.beginPath();
         ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 5);
         ctx.stroke();
+        ctx.restore();
       }
 
       for (const auc of localAutoClips) {
@@ -1247,7 +1300,6 @@ export function Playlist({
         ctx.stroke();
       }
 
-      // Живая растущая красная волна записи
       for (const rc of curLiveRec) {
         const x = HEADER_W + rc.start_beat * pxPerBeat - sx;
         const w = Math.max(18, rc.duration_beats * pxPerBeat);
@@ -1498,7 +1550,6 @@ export function Playlist({
     selPatIds,
     selAudIds,
     selAutoIds,
-    selectedAudioClipId,
     selectedAutoClipId,
     activeAutoTooltip,
     patterns,
@@ -1510,7 +1561,6 @@ export function Playlist({
     tool,
   ]);
 
-  // 2) Отдельный быстрый слой только для плейхеда
   useEffect(() => {
     dirtyOverlayRef.current = true;
     let raf = 0;
@@ -1909,8 +1959,10 @@ export function Playlist({
         const origOff = a.offset_beats ?? 0;
         const srcBeats =
           a.source_beats && a.source_beats > 0.01 ? a.source_beats : origOff + a.duration_beats;
+        const gid = a.group_id || a.id;
         const leftPart: AudioClipInfo = {
           ...a,
+          group_id: gid,
           duration_beats: leftDur,
           offset_beats: origOff,
           source_beats: srcBeats,
@@ -1919,6 +1971,7 @@ export function Playlist({
         const rightPart: AudioClipInfo = {
           ...a,
           id: rightId,
+          group_id: gid,
           start_beat: cutBeat,
           duration_beats: rightDur,
           offset_beats: origOff + leftDur,
@@ -2417,7 +2470,6 @@ export function Playlist({
           setSelBoth(sp, sa, su);
         }
       } else if (hitAudio) {
-        setSelectedAudioClipId(hitAudio.id);
         setSelectedAudioPath(hitAudio.file_path);
         setPaintKind('audio');
         if (!sa.has(hitAudio.id)) {
@@ -2468,7 +2520,7 @@ export function Playlist({
             const nid = nextTempIdRef.current++;
             if (anchor === a) clonedAnchorId = nid;
             cloneSa.add(nid);
-            clonedA.push({ ...a, id: nid });
+            clonedA.push({ ...a, id: nid, group_id: a.group_id || a.id });
           }
         }
         for (const u of localAutoRef.current) {
@@ -2511,6 +2563,7 @@ export function Playlist({
             duration_beats: number;
             offset_beats: number;
             source_beats: number;
+            sample_settings: SampleSettingsDto;
           }
         >();
         for (const a of clonedA) {
@@ -2522,6 +2575,7 @@ export function Playlist({
             offset_beats: off,
             source_beats:
               a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+            sample_settings: a.sample_settings ?? defaultSampleSettings(),
           });
         }
         const autoOrig = new Map<
@@ -2584,6 +2638,7 @@ export function Playlist({
           duration_beats: number;
           offset_beats: number;
           source_beats: number;
+          sample_settings: SampleSettingsDto;
         }
       >();
       for (const a of localAudioRef.current) {
@@ -2596,6 +2651,7 @@ export function Playlist({
             offset_beats: off,
             source_beats:
               a.source_beats && a.source_beats > 0.01 ? a.source_beats : off + a.duration_beats,
+            sample_settings: a.sample_settings ?? defaultSampleSettings(),
           });
         }
       }
@@ -2754,9 +2810,8 @@ export function Playlist({
       .reverse()
       .find((c) => c.lane === lane && beat >= c.start_beat && beat < c.start_beat + c.duration_beats);
     if (hitAudio) {
-      setSelectedAudioClipId(hitAudio.id);
       setSelectedAudioPath(hitAudio.file_path);
-      setPickerTab('audio');
+      onOpenAudioClipSettings(hitAudio.id);
       return;
     }
     const hit = [...localClipsRef.current]
@@ -3081,20 +3136,58 @@ export function Playlist({
           };
         })
       );
-      setAudioBoth(
-        localAudioRef.current.map((a) => {
-          const o = drag.audOrig.get(a.id);
-          if (!o) return a;
-          const maxDur = Math.max(minDur, o.source_beats - o.offset_beats);
-          return {
-            ...a,
-            duration_beats: Math.min(
-              maxDur,
-              Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000)
-            ),
-          };
-        })
-      );
+
+      if (stretchModePlaylist) {
+        setAudioBoth(
+          localAudioRef.current.map((a) => {
+            const o = drag.audOrig.get(a.id);
+            if (!o) return a;
+            const nextDur = Math.max(
+              minDur,
+              Math.round((o.duration_beats + deltaDur) * 1000) / 1000
+            );
+            const scale = nextDur / Math.max(0.01, o.duration_beats);
+            const nextSrc = Math.max(minDur, Math.round(o.source_beats * scale * 1000) / 1000);
+            const nextOff = Math.round(o.offset_beats * scale * 1000) / 1000;
+            const prevMode = o.sample_settings.stretch_mode;
+            const nextMode =
+              prevMode === 'Resample' && o.sample_settings.time_beats <= 0.0001
+                ? ('Stretch' as const)
+                : prevMode;
+            return {
+              ...a,
+              duration_beats: nextDur,
+              source_beats: nextSrc,
+              offset_beats: nextOff,
+              sample_settings: {
+                ...o.sample_settings,
+                stretch_mode: nextMode,
+                time_beats: nextSrc,
+                time_mul: Math.max(
+                  0.25,
+                  Math.min(4.0, Math.round(o.sample_settings.time_mul * scale * 100) / 100)
+                ),
+              },
+            };
+          })
+        );
+      } else {
+        setAudioBoth(
+          localAudioRef.current.map((a) => {
+            const o = drag.audOrig.get(a.id);
+            if (!o) return a;
+            const maxDur = Math.max(minDur, o.source_beats - o.offset_beats);
+            return {
+              ...a,
+              duration_beats: Math.min(
+                maxDur,
+                Math.max(minDur, Math.round((o.duration_beats + deltaDur) * 1000) / 1000)
+              ),
+            };
+          })
+        );
+      }
+
       setAutoBoth(
         localAutoRef.current.map((u) => {
           const o = drag.autoOrig.get(u.id);
@@ -3200,12 +3293,6 @@ export function Playlist({
     syncDataset();
   };
 
-  const editedAudioClip =
-    paintKind !== 'auto'
-      ? localAudioClips.find((a) => a.id === selectedAudioClipId) ??
-        (selectedAudioPath ? localAudioClips.find((a) => a.file_path === selectedAudioPath) : undefined)
-      : undefined;
-
   const editedAutoClip =
     paintKind === 'auto'
       ? localAutoClips.find((u) => u.id === selectedAutoClipId) ??
@@ -3213,40 +3300,6 @@ export function Playlist({
           ? localAutoClips.find((u) => automationTargetKey(u.target) === selectedAutoKey)
           : undefined)
       : localAutoClips.find((u) => selAutoIds.has(u.id));
-
-  const patchEditedAudio = (patch: Partial<AudioClipInfo>) => {
-    if (!editedAudioClip) return;
-    const updated: AudioClipInfo = { ...editedAudioClip, ...patch };
-    setAudioBoth(localAudioClips.map((a) => (a.id === updated.id ? updated : a)));
-    onUpdateAudioClip(updated);
-    setAudioBank((prev) =>
-      prev.map((p) =>
-        p.file_path === updated.file_path
-          ? {
-              ...p,
-              mixer_track: updated.mixer_track ?? 0,
-              volume: updated.volume ?? 1.0,
-              pitch_cents: updated.pitch_cents ?? 0,
-            }
-          : p
-      )
-    );
-  };
-
-  const applyEditedToAllCopies = () => {
-    if (!editedAudioClip) return;
-    const nextAudio = localAudioClips.map((a) =>
-      a.file_path === editedAudioClip.file_path
-        ? {
-            ...a,
-            mixer_track: editedAudioClip.mixer_track ?? 0,
-            volume: editedAudioClip.volume ?? 1.0,
-            pitch_cents: editedAudioClip.pitch_cents ?? 0,
-          }
-        : a
-    );
-    commitPlaylist(localClips, nextAudio, localAutoClips);
-  };
 
   const patchEditedAuto = (patch: Partial<AutomationClipInfo>) => {
     if (!editedAutoClip) return;
@@ -3308,7 +3361,10 @@ export function Playlist({
                   style={
                     {
                       '--card-col': pat.color || '#22d3ee',
-                      background: `linear-gradient(90deg, ${hexToRgba(pat.color, isAct ? 0.65 : 0.36)} 0%, ${hexToRgba(pat.color, isAct ? 0.42 : 0.2)} 100%)`,
+                      background: `linear-gradient(90deg, ${hexToRgba(
+                        pat.color,
+                        isAct ? 0.65 : 0.36
+                      )} 0%, ${hexToRgba(pat.color, isAct ? 0.42 : 0.2)} 100%)`,
                       borderColor: isAct ? '#e2e8f0' : hexToRgba(pat.color, 0.5),
                     } as React.CSSProperties
                   }
@@ -3389,14 +3445,14 @@ export function Playlist({
                     key={item.file_path}
                     className={`plx-pat-card ${isActive ? 'active' : ''}`}
                     style={{
-                      background: `linear-gradient(90deg, rgba(16, 185, 129, ${isActive ? 0.6 : 0.32}) 0%, rgba(16, 185, 129, 0.16) 100%)`,
+                      background: `linear-gradient(90deg, rgba(16, 185, 129, ${
+                        isActive ? 0.6 : 0.32
+                      }) 0%, rgba(16, 185, 129, 0.16) 100%)`,
                       borderColor: isActive ? '#e2e8f0' : 'rgba(16, 185, 129, 0.5)',
                     }}
                     onClick={() => {
                       setPaintKind('audio');
                       setSelectedAudioPath(item.file_path);
-                      const firstClip = localAudioClips.find((c) => c.file_path === item.file_path);
-                      if (firstClip) setSelectedAudioClipId(firstClip.id);
                     }}
                   >
                     <span className="plx-card-tri">▸</span>
@@ -3445,7 +3501,10 @@ export function Playlist({
                       key={item.key}
                       className={`plx-pat-card ${isActive ? 'active' : ''}`}
                       style={{
-                        background: `linear-gradient(90deg, ${hexToRgba(item.color, isActive ? 0.65 : 0.35)} 0%, ${hexToRgba(item.color, 0.18)} 100%)`,
+                        background: `linear-gradient(90deg, ${hexToRgba(
+                          item.color,
+                          isActive ? 0.65 : 0.35
+                        )} 0%, ${hexToRgba(item.color, 0.18)} 100%)`,
                         borderColor: isActive ? '#e2e8f0' : hexToRgba(item.color, 0.55),
                       }}
                       onClick={() => {
@@ -3514,6 +3573,14 @@ export function Playlist({
               <option value={0.25}>1/4 Beat</option>
             </select>
 
+            <button
+              className={`plx-tool-btn stretch-toggle ${stretchModePlaylist ? 'active' : ''}`}
+              onClick={() => setStretchModePlaylist((v) => !v)}
+              title="Stretch Mode: тянуть правый край аудиоклипа = Time-Stretch вместо обрезки (Trim)"
+            >
+              ↔ Stretch
+            </button>
+
             <span className={`paint-brush-pill ${paintKind}`}>
               {paintKind === 'auto' && selectedAutoKey
                 ? `📈 ${autoBank.find((a) => a.key === selectedAutoKey)?.name ?? 'Auto'}`
@@ -3579,93 +3646,6 @@ export function Playlist({
                 onChange={(e) => patchEditedAuto({ max_val: Number(e.target.value) || 1 })}
               />
             </label>
-          </div>
-        )}
-
-        {!editedAutoClip && editedAudioClip && (
-          <div className="audio-clip-inspector">
-            <span className="aci-title" title={editedAudioClip.file_path}>
-              🎵 {editedAudioClip.name}
-            </span>
-
-            <label className="aci-ctrl">
-              <span>Канал</span>
-              <select
-                className="pr-select"
-                value={editedAudioClip.mixer_track ?? 0}
-                onChange={(e) => patchEditedAudio({ mixer_track: Number(e.target.value) })}
-              >
-                {mixerTracks.map((mt) => (
-                  <option key={mt.id} value={mt.id}>
-                    {mt.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            <label className="aci-ctrl">
-              <span>Vol {Math.round((editedAudioClip.volume ?? 1.0) * 100)}%</span>
-              <input
-                type="range"
-                min={0}
-                max={1.5}
-                step={0.01}
-                value={editedAudioClip.volume ?? 1.0}
-                onDoubleClick={() => patchEditedAudio({ volume: 1.0 })}
-                onChange={(e) => patchEditedAudio({ volume: Number(e.target.value) })}
-              />
-            </label>
-
-            <div className="aci-ctrl">
-              <span>Pitch</span>
-              <button
-                className="pr-mini-btn"
-                onClick={() =>
-                  patchEditedAudio({
-                    pitch_cents: Math.max(-2400, (editedAudioClip.pitch_cents ?? 0) - 100),
-                  })
-                }
-              >
-                -1st
-              </button>
-              <input
-                type="range"
-                min={-2400}
-                max={2400}
-                step={5}
-                value={editedAudioClip.pitch_cents ?? 0}
-                onDoubleClick={() => patchEditedAudio({ pitch_cents: 0 })}
-                onChange={(e) => patchEditedAudio({ pitch_cents: Number(e.target.value) })}
-              />
-              <button
-                className="pr-mini-btn"
-                onClick={() =>
-                  patchEditedAudio({
-                    pitch_cents: Math.min(2400, (editedAudioClip.pitch_cents ?? 0) + 100),
-                  })
-                }
-              >
-                +1st
-              </button>
-              <input
-                type="number"
-                className="aci-cents-num"
-                min={-2400}
-                max={2400}
-                step={1}
-                value={Math.round(editedAudioClip.pitch_cents ?? 0)}
-                onChange={(e) =>
-                  patchEditedAudio({
-                    pitch_cents: Math.min(2400, Math.max(-2400, Number(e.target.value) || 0)),
-                  })
-                }
-              />
-              <span className="aci-unit">ct</span>
-            </div>
-
-            <button className="mini-action-btn" onClick={applyEditedToAllCopies}>
-              На все копии
-            </button>
           </div>
         )}
 
@@ -3745,7 +3725,7 @@ export function Playlist({
 
         <div className="plx-bottom-bar">
           <span className="plx-hint">
-            P: Кисть · C: Нож · E/ПКМ: Ластик · Shift+Drag: Клон · Ctrl+ЛКМ по линейке: Цикл
+            2×клик на аудио: Настройки · P: Кисть · C: Нож · E/ПКМ: Ластик · ↔ Stretch: Растяжка
           </span>
           <div className="plx-zoom-wrap">
             <button

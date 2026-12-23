@@ -141,6 +141,8 @@ fn finalize_take(
                 mixer_track: tw.mixer_id,
                 volume: 1.0,
                 pitch_cents: 0.0,
+                group_id: 0,
+                sample_settings: Default::default(),
                 peaks_min: decoded.peaks_min.clone(),
                 peaks_max: decoded.peaks_max.clone(),
                 peaks_rms: decoded.peaks_rms.clone(),

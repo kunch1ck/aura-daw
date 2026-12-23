@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { AudioPreview, DiscoveredPlugin, DragPayload, MediaEntry } from '../types/audio';
+import {
+  drawCrispFallbackWaveform,
+  drawHdWaveform,
+  requestWaveformSlice,
+} from '../state/waveformHd';
 
 interface PluginBrowserProps {
   plugins: DiscoveredPlugin[];
@@ -283,6 +288,8 @@ export function PluginBrowser({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'inst' | 'fx'>('all');
   const [formatFilter, setFormatFilter] = useState<'all' | 'CLAP' | 'VST3'>('all');
+  const [hdTick, setHdTick] = useState(0);
+
 
   const [mediaFolders, setMediaFolders] = useState<string[]>([]);
   const [searchResults, setSearchResults] = useState<MediaEntry[] | null>(null);
@@ -312,62 +319,62 @@ export function PluginBrowser({
     return () => clearTimeout(timer);
   }, [query, mediaFolders, browserTab]);
 
-  useEffect(() => {
+useEffect(() => {
     const canvas = waveCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.fillStyle = '#12151c';
-    ctx.fillRect(0, 0, w, h);
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(120, canvas.clientWidth || 240);
+    const ch = Math.max(40, canvas.clientHeight || 58);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
 
-    if (!preview || preview.peaks_max.length === 0) {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#12151c';
+    ctx.fillRect(0, 0, cw, ch);
+
+    if (!preview || !preview.path) {
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(6, h / 2);
-      ctx.lineTo(w - 6, h / 2);
+      ctx.moveTo(6, ch / 2);
+      ctx.lineTo(cw - 6, ch / 2);
       ctx.stroke();
+      ctx.restore();
       return;
     }
 
-    const mins = preview.peaks_min;
-    const maxs = preview.peaks_max;
-    const rms = preview.peaks_rms;
-    const n = maxs.length;
-    const midY = h / 2;
-    const halfH = h * 0.44;
-
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
-    ctx.fillRect(0, midY, w, 1);
-
-    for (let px = 0; px < w; px++) {
-      const i0 = Math.min(n - 1, Math.floor((px / w) * n));
-      const i1 = Math.min(n - 1, Math.floor(((px + 1) / w) * n));
-      let hi = 0;
-      let lo = 0;
-      let rMax = 0;
-      for (let i = i0; i <= i1; i++) {
-        if (maxs[i] > hi) hi = maxs[i];
-        if (mins[i] < lo) lo = mins[i];
-        if (i < rms.length && rms[i] > rMax) rMax = rms[i];
-      }
-
-      const topY = midY - Math.pow(Math.min(1, hi), 0.78) * halfH;
-      const botY = midY + Math.pow(Math.min(1, -lo), 0.78) * halfH;
-
-      ctx.fillStyle = '#6290c3';
-      ctx.fillRect(px, topY, 1, Math.max(1.2, botY - topY));
-
-      if (rMax > 0.01) {
-        const rAmp = Math.pow(Math.min(1, rMax), 0.78) * halfH;
-        ctx.fillStyle = 'rgba(155, 198, 242, 0.65)';
-        ctx.fillRect(px, midY - rAmp, 1, Math.max(1, rAmp * 2));
-      }
+    const hd = requestWaveformSlice(preview.path, null, 0, 1, Math.round(cw * dpr), () =>
+      setHdTick((t) => t + 1)
+    );
+    if (hd) {
+      drawHdWaveform(ctx, 0, 0, cw, ch, hd, '#6290c3', 'rgba(180, 215, 255, 0.42)', dpr);
+    } else {
+      drawCrispFallbackWaveform(
+        ctx,
+        0,
+        0,
+        cw,
+        ch,
+        preview.peaks_min,
+        preview.peaks_max,
+        preview.peaks_rms,
+        0,
+        1,
+        '#6290c3',
+        'rgba(180, 215, 255, 0.42)',
+        dpr
+      );
     }
-  }, [preview, browserTab, collapsed]);
+    ctx.restore();
+  }, [preview, browserTab, collapsed, hdTick]);
 
   if (collapsed) {
     return (

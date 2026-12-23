@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { subscribeTelemetry } from '../state/telemetryBus';
 import {
   getPatternAutoLengthBeats,
-  type BuiltinSource,
+  type AudioClipInfo,
   type ChannelInfo,
   type DragPayload,
   type MixerTrackInfo,
@@ -11,18 +11,30 @@ import {
   type RenameColorTarget,
 } from '../types/audio';
 
+type MatrixFilterTab = 'all' | 'synths' | 'audio';
+
 interface PatternMatrixProps {
   channels: ChannelInfo[];
+  audioClips: AudioClipInfo[];
   pattern: PatternData | undefined;
   selectedChannelId: number;
   activeDrag: DragPayload | null;
   mixerTracks: MixerTrackInfo[];
   onSelectChannel: (ch: ChannelInfo) => void;
   onOpenChannelPlugin: (instanceId: number) => void;
+  onOpenChannelSettings: (channelId: number) => void;
+  onOpenAudioClipSettings: (clipId: number) => void;
+  onUpdateAudioClipGroupMix: (
+    groupId: number,
+    mixerTrack: number,
+    volume: number,
+    pan: number,
+    enabled: boolean
+  ) => void;
+  onDeleteAudioClipGroup: (groupId: number) => void;
   onOpenPianoRoll: (channelId: number) => void;
   onUpdateChannelNotes: (patternId: number, channelId: number, notes: PianoNote[]) => void;
   onUpdateChannelMix: (ch: ChannelInfo, patch: Partial<ChannelInfo>) => void;
-  onAddChannel: (name: string, source: BuiltinSource) => void;
   onDeleteChannel: (channelId: number) => void;
   onDropSampleToChannel: (path: string, channelId: number | null) => void;
   onDropPluginToChannel: (
@@ -88,18 +100,85 @@ function isSimpleStepGrid(notes: PianoNote[], defaultNote: number): boolean {
   );
 }
 
+function MiniWaveThumb({
+  peaksMin,
+  peaksMax,
+  color,
+}: {
+  peaksMin: number[];
+  peaksMax: number[];
+  color: string;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.max(80, c.clientWidth || 360);
+    const ch = Math.max(16, c.clientHeight || 22);
+    const pw = Math.round(cw * dpr);
+    const ph = Math.round(ch * dpr);
+    if (c.width !== pw || c.height !== ph) {
+      c.width = pw;
+      c.height = ph;
+    }
+
+    ctx.fillStyle = '#171b23';
+    ctx.fillRect(0, 0, pw, ph);
+
+    const mid = ph * 0.5;
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.fillRect(0, Math.floor(mid), pw, 1);
+
+    const n = peaksMax.length;
+    if (n === 0) return;
+
+    const halfH = ph * 0.44;
+    ctx.fillStyle = color;
+    for (let px = 0; px < pw; px++) {
+      const i0 = Math.min(n - 1, Math.floor((px / pw) * n));
+      const i1 = Math.min(n - 1, Math.max(i0, Math.floor(((px + 1) / pw) * n)));
+      let hi = 0;
+      let lo = 0;
+      for (let i = i0; i <= i1; i++) {
+        if ((peaksMax[i] ?? 0) > hi) hi = peaksMax[i];
+        if (-(peaksMin[i] ?? 0) > lo) lo = -peaksMin[i];
+      }
+      const top = mid - Math.min(1, hi) * halfH;
+      const bot = mid + Math.min(1, lo) * halfH;
+      ctx.fillRect(px, top, 1, Math.max(1, bot - top));
+    }
+  }, [peaksMin, peaksMax, color]);
+
+  return <canvas ref={canvasRef} className="mini-notes-canvas" />;
+}
+
+interface AudioClipGroup {
+  groupId: number;
+  rep: AudioClipInfo;
+  count: number;
+}
+
 export function PatternMatrix({
   channels,
+  audioClips,
   pattern,
   selectedChannelId,
   activeDrag,
   mixerTracks,
   onSelectChannel,
   onOpenChannelPlugin,
+  onOpenChannelSettings,
+  onOpenAudioClipSettings,
+  onUpdateAudioClipGroupMix,
+  onDeleteAudioClipGroup,
   onOpenPianoRoll,
   onUpdateChannelNotes,
   onUpdateChannelMix,
-  onAddChannel,
   onDeleteChannel,
   onDropSampleToChannel,
   onDropPluginToChannel,
@@ -109,8 +188,8 @@ export function PatternMatrix({
   const activityDotRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const nextIdRef = useRef(5000);
 
+  const [matrixTab, setMatrixTab] = useState<MatrixFilterTab>('all');
   const [hoverRowId, setHoverRowId] = useState<number | 'new' | null>(null);
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [sliderMode, setSliderMode] = useState<'velocity' | 'volume'>('volume');
   const [brushVel, setBrushVel] = useState(0.85);
   const [draftNotesByCh, setDraftNotesByCh] = useState<Record<number, PianoNote[]>>({});
@@ -130,13 +209,6 @@ export function PatternMatrix({
   }, [canAcceptDrop]);
 
   useEffect(() => {
-    if (!addMenuOpen) return;
-    const close = () => setAddMenuOpen(false);
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
-  }, [addMenuOpen]);
-
-  useEffect(() => {
     setDraftNotesByCh({});
   }, [pattern?.id, pattern?.channel_notes]);
 
@@ -153,11 +225,8 @@ export function PatternMatrix({
         const dot = activityDotRefs.current[c];
         if (dot && c < data.channelPeaks.length) {
           const pk = data.channelPeaks[c];
-          if (pk > 0.03) {
-            dot.classList.add('hot');
-          } else {
-            dot.classList.remove('hot');
-          }
+          if (pk > 0.03) dot.classList.add('hot');
+          else dot.classList.remove('hot');
         }
       }
     });
@@ -168,6 +237,20 @@ export function PatternMatrix({
   }
 
   const patLen = getPatternAutoLengthBeats(pattern);
+
+  const audioGroups: AudioClipGroup[] = [];
+  const groupMap = new Map<number, AudioClipGroup>();
+  for (const ac of audioClips) {
+    const gid = ac.group_id && ac.group_id !== 0 ? ac.group_id : ac.id;
+    const existing = groupMap.get(gid);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      const grp: AudioClipGroup = { groupId: gid, rep: ac, count: 1 };
+      groupMap.set(gid, grp);
+      audioGroups.push(grp);
+    }
+  }
 
   const getChannelNotes = (ch: ChannelInfo) =>
     draftNotesByCh[ch.id] ?? pattern.channel_notes[ch.id] ?? [];
@@ -288,39 +371,37 @@ export function PatternMatrix({
     onUpdateChannelNotes(pattern.id, ch.id, next);
   };
 
+  const showSynths = matrixTab === 'synths' || matrixTab === 'all';
+  const showAudio = matrixTab === 'audio' || matrixTab === 'all';
+
   return (
     <div id="aura-matrix-dropzone" className="pmx-root">
       <div className="pmx-topbar">
         <div className="pmx-topbar-left">
-          <div className="pmx-add-wrap" onClick={(e) => e.stopPropagation()}>
+          <div className="pmx-filter-tabs">
             <button
-              className="pmx-icon-btn plus"
-              onClick={() => setAddMenuOpen((v) => !v)}
-              title="Добавить инструмент / канал"
+              className={matrixTab === 'synths' ? 'active' : ''}
+              onClick={() => setMatrixTab('synths')}
+              title="Показать только синтезаторы и сэмплеры"
             >
-              +
+              Synths ({channels.length})
             </button>
-            {addMenuOpen && (
-              <div className="pmx-add-menu">
-                <button onClick={() => { setAddMenuOpen(false); onAddChannel('Synth Channel', 'MiniSynth'); }}>
-                  + Aura Synth
-                </button>
-                <button onClick={() => { setAddMenuOpen(false); onAddChannel('Kick', 'Kick'); }}>
-                  + Kick
-                </button>
-                <button onClick={() => { setAddMenuOpen(false); onAddChannel('Snare / Clap', 'Snare'); }}>
-                  + Snare / Clap
-                </button>
-                <button onClick={() => { setAddMenuOpen(false); onAddChannel('Closed Hat', 'ClosedHat'); }}>
-                  + Closed Hat
-                </button>
-                <button onClick={() => { setAddMenuOpen(false); onAddChannel('Open Hat', 'OpenHat'); }}>
-                  + Open Hat
-                </button>
-              </div>
-            )}
+            <button
+              className={matrixTab === 'audio' ? 'active' : ''}
+              onClick={() => setMatrixTab('audio')}
+              title="Показать только аудиоклипы из Playlist"
+            >
+              Audio Clips ({audioGroups.length})
+            </button>
+            <button
+              className={matrixTab === 'all' ? 'active' : ''}
+              onClick={() => setMatrixTab('all')}
+              title="Показать всё вместе"
+            >
+              All
+            </button>
           </div>
-          <span className="pmx-title-label">Pattern Matrix</span>
+
           <span
             className="pmx-pat-tag clickable"
             style={{ borderColor: pattern.color, color: pattern.color }}
@@ -393,7 +474,7 @@ export function PatternMatrix({
           <button
             className="pmx-slider-mode-btn"
             onClick={() => setSliderMode((m) => (m === 'volume' ? 'velocity' : 'volume'))}
-            title="Клик: переключить слайдеры между Volume (громкость) и Velocity (сила нот)"
+            title="Клик: переключить слайдеры между Volume и Velocity"
           >
             {sliderMode === 'velocity' ? 'Velocity' : 'Volume'}
           </button>
@@ -415,150 +496,40 @@ export function PatternMatrix({
       </div>
 
       <div className="pmx-rows">
-        {channels.map((ch, idx) => {
-          const isSelected = ch.id === selectedChannelId;
-          const isDropHover = canAcceptDrop && hoverRowId === ch.id;
-          const notes = getChannelNotes(ch);
-          const showSteps = isSimpleStepGrid(notes, ch.default_note);
-          const hasNotes = notes.length > 0;
-          const sliderVal =
-            sliderMode === 'volume' ? ch.volume / 1.2 : getChannelAvgVelocity(notes);
+        {showSynths &&
+          channels.map((ch, idx) => {
+            const isSelected = ch.id === selectedChannelId;
+            const isDropHover = canAcceptDrop && hoverRowId === ch.id;
+            const notes = getChannelNotes(ch);
+            const showSteps = isSimpleStepGrid(notes, ch.default_note);
+            const hasNotes = notes.length > 0;
+            const sliderVal =
+              sliderMode === 'volume' ? ch.volume / 1.2 : getChannelAvgVelocity(notes);
 
-          return (
-            <div
-              key={ch.id}
-              className={`pmx-row ${isSelected ? 'selected' : ''} ${
-                isDropHover ? 'drop-highlight' : ''
-              }`}
-              style={{ borderLeftColor: ch.color || '#22d3ee', borderLeftWidth: 3 }}
-              onClick={() => onSelectChannel(ch)}
-              onMouseEnter={() => canAcceptDrop && setHoverRowId(ch.id)}
-              onMouseLeave={() => setHoverRowId((v) => (v === ch.id ? null : v))}
-              onMouseUp={(e) => {
-                if (e.button !== 0 || !canAcceptDrop || !activeDrag) return;
-                setHoverRowId(null);
-                if (activeDrag.kind === 'audio') {
-                  onDropSampleToChannel(activeDrag.path, ch.id);
-                } else if (activeDrag.kind === 'plugin' && activeDrag.isInstrument) {
-                  onDropPluginToChannel(ch.id, activeDrag);
-                }
-              }}
-            >
+            return (
               <div
-                className="pmx-left-cols"
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onRequestRenameColor({
-                    kind: 'channel',
-                    id: ch.id,
-                    name: ch.name,
-                    color: ch.color,
-                    x: e.clientX,
-                    y: e.clientY,
-                  });
+                key={ch.id}
+                className={`pmx-row ${isSelected ? 'selected' : ''} ${
+                  isDropHover ? 'drop-highlight' : ''
+                }`}
+                style={{ borderLeftColor: ch.color || '#22d3ee', borderLeftWidth: 3 }}
+                onClick={() => onSelectChannel(ch)}
+                onMouseEnter={() => canAcceptDrop && setHoverRowId(ch.id)}
+                onMouseLeave={() => setHoverRowId((v) => (v === ch.id ? null : v))}
+                onMouseUp={(e) => {
+                  if (e.button !== 0 || !canAcceptDrop || !activeDrag) return;
+                  setHoverRowId(null);
+                  if (activeDrag.kind === 'audio') {
+                    onDropSampleToChannel(activeDrag.path, ch.id);
+                  } else if (activeDrag.kind === 'plugin' && activeDrag.isInstrument) {
+                    onDropPluginToChannel(ch.id, activeDrag);
+                  }
                 }}
               >
-                <span
-                  ref={(el) => {
-                    activityDotRefs.current[ch.id] = el;
-                  }}
-                  className={`pmx-led primary ${hasNotes ? 'lit' : ''}`}
-                  style={
-                    {
-                      '--ch-color': ch.color || '#f97316',
-                    } as React.CSSProperties
-                  }
-                />
-                <span className={`pmx-led secondary ${isSelected ? 'on' : ''}`} />
-
-                <span className="pmx-idx">{idx + 1}</span>
-
-                <select
-                  className="pmx-mix-pill"
-                  value={ch.mixer_track}
-                  onClick={(e) => e.stopPropagation()}
-                  onChange={(e) => onUpdateChannelMix(ch, { mixer_track: Number(e.target.value) })}
-                  title="Направить в канал микшера"
-                >
-                  {mixerTracks.map((mt) => (
-                    <option key={mt.id} value={mt.id}>
-                      {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
-                    </option>
-                  ))}
-                </select>
-
-                <span
-                  className="pmx-ch-name"
-                  style={{ color: isSelected ? '#ffffff' : undefined }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    if (ch.instrument_id !== null) onOpenChannelPlugin(ch.instrument_id);
-                    else onOpenPianoRoll(ch.id);
-                  }}
-                  title={
-                    ch.instrument_id !== null
-                      ? `${ch.name} (2×клик: открыть плагин · ПКМ: цвет/имя)`
-                      : `${ch.name} (2×клик: Piano Roll · ПКМ: цвет/имя)`
-                  }
-                >
-                  {isDropHover
-                    ? `⇄ ${activeDrag?.kind === 'audio' ? activeDrag.label : activeDrag?.name}`
-                    : ch.name}
-                </span>
-
-                <button
-                  className={`ms-btn mute ${ch.mute ? 'active' : ''}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUpdateChannelMix(ch, { mute: !ch.mute });
-                  }}
-                >
-                  M
-                </button>
-                <button
-                  className={`ms-btn solo ${ch.solo ? 'active' : ''}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onUpdateChannelMix(ch, { solo: !ch.solo });
-                  }}
-                >
-                  S
-                </button>
-
-                <input
-                  type="range"
-                  className="pmx-slim-slider"
-                  style={
-                    {
-                      '--val': `${Math.min(100, Math.max(0, sliderVal * 100)).toFixed(1)}%`,
-                    } as React.CSSProperties
-                  }
-                  min={sliderMode === 'volume' ? 0 : 0.1}
-                  max={sliderMode === 'volume' ? 1.2 : 1.0}
-                  step={0.01}
-                  value={sliderMode === 'volume' ? ch.volume : getChannelAvgVelocity(notes)}
-                  onClick={(e) => e.stopPropagation()}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    if (sliderMode === 'volume') onUpdateChannelMix(ch, { volume: 0.85 });
-                    else setChannelNotesVelocity(ch, notes, 0.85);
-                  }}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    if (sliderMode === 'volume') onUpdateChannelMix(ch, { volume: v });
-                    else setChannelNotesVelocity(ch, notes, v);
-                  }}
-                  title={
-                    sliderMode === 'volume'
-                      ? `Громкость: ${Math.round(ch.volume * 100)}% (2×клик: 85%)`
-                      : `Velocity нот: ${Math.round(getChannelAvgVelocity(notes) * 100)}%`
-                  }
-                />
-
-                <button
-                  className="pmx-edit-btn"
-                  onClick={(e) => {
+                <div
+                  className="pmx-left-cols"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
                     e.stopPropagation();
                     onRequestRenameColor({
                       kind: 'channel',
@@ -569,90 +540,362 @@ export function PatternMatrix({
                       y: e.clientY,
                     });
                   }}
-                  title="Переименовать и сменить цвет"
                 >
-                  ✎
-                </button>
+                  <span
+                    ref={(el) => {
+                      activityDotRefs.current[ch.id] = el;
+                    }}
+                    className={`pmx-led primary ${hasNotes ? 'lit' : ''}`}
+                    style={{ '--ch-color': ch.color || '#f97316' } as React.CSSProperties}
+                  />
+                  <span className={`pmx-led secondary ${isSelected ? 'on' : ''}`} />
 
-                {channels.length > 1 && (
+                  <span className="pmx-idx">{idx + 1}</span>
+
+                  <select
+                    className="pmx-mix-pill"
+                    value={ch.mixer_track}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      onUpdateChannelMix(ch, { mixer_track: Number(e.target.value) })
+                    }
+                    title="Направить в канал микшера"
+                  >
+                    {mixerTracks.map((mt) => (
+                      <option key={mt.id} value={mt.id}>
+                        {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
+                      </option>
+                    ))}
+                  </select>
+
+                  <span
+                    className="pmx-ch-name"
+                    style={{ color: isSelected ? '#ffffff' : undefined }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (ch.instrument_id !== null) onOpenChannelPlugin(ch.instrument_id);
+                      else if (ch.sample_path) onOpenChannelSettings(ch.id);
+                      else onOpenPianoRoll(ch.id);
+                    }}
+                    title={
+                      ch.instrument_id !== null
+                        ? `${ch.name} (2×клик: открыть плагин · ПКМ: цвет/имя)`
+                        : ch.sample_path
+                          ? `${ch.name} (2×клик: Channel Settings · ПКМ: цвет/имя)`
+                          : `${ch.name} (2×клик: Piano Roll · ПКМ: цвет/имя)`
+                    }
+                  >
+                    {isDropHover
+                      ? `⇄ ${activeDrag?.kind === 'audio' ? activeDrag.label : activeDrag?.name}`
+                      : ch.name}
+                  </span>
+
                   <button
-                    className="pmx-del-btn"
+                    className="pmx-gear-btn"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onDeleteChannel(ch.id);
+                      onSelectChannel(ch);
+                      onOpenChannelSettings(ch.id);
                     }}
-                    title="Удалить канал"
+                    title="Открыть Channel Settings (Sample / Time-Stretch / Precomputed FX)"
                   >
-                    ✕
+                    ⚙
                   </button>
+
+                  <button
+                    className={`ms-btn mute ${ch.mute ? 'active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUpdateChannelMix(ch, { mute: !ch.mute });
+                    }}
+                  >
+                    M
+                  </button>
+                  <button
+                    className={`ms-btn solo ${ch.solo ? 'active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUpdateChannelMix(ch, { solo: !ch.solo });
+                    }}
+                  >
+                    S
+                  </button>
+
+                  <input
+                    type="range"
+                    className="pmx-slim-slider"
+                    style={
+                      {
+                        '--val': `${Math.min(100, Math.max(0, sliderVal * 100)).toFixed(1)}%`,
+                      } as React.CSSProperties
+                    }
+                    min={sliderMode === 'volume' ? 0 : 0.1}
+                    max={sliderMode === 'volume' ? 1.2 : 1.0}
+                    step={0.01}
+                    value={sliderMode === 'volume' ? ch.volume : getChannelAvgVelocity(notes)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (sliderMode === 'volume') onUpdateChannelMix(ch, { volume: 0.85 });
+                      else setChannelNotesVelocity(ch, notes, 0.85);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (sliderMode === 'volume') onUpdateChannelMix(ch, { volume: v });
+                      else setChannelNotesVelocity(ch, notes, v);
+                    }}
+                    title={
+                      sliderMode === 'volume'
+                        ? `Громкость: ${Math.round(ch.volume * 100)}% (2×клик: 85%)`
+                        : `Velocity нот: ${Math.round(getChannelAvgVelocity(notes) * 100)}%`
+                    }
+                  />
+
+                  <button
+                    className="pmx-edit-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRequestRenameColor({
+                        kind: 'channel',
+                        id: ch.id,
+                        name: ch.name,
+                        color: ch.color,
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
+                    title="Переименовать и сменить цвет"
+                  >
+                    ✎
+                  </button>
+
+                  {channels.length > 1 && (
+                    <button
+                      className="pmx-del-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteChannel(ch.id);
+                      }}
+                      title="Удалить канал"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                {showSteps ? (
+                  <div
+                    className="pmx-step-grid"
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onOpenPianoRoll(ch.id);
+                    }}
+                  >
+                    {Array.from({ length: 16 }, (_, stepIdx) => {
+                      const groupAlt = Math.floor(stepIdx / 4) % 2 === 1;
+                      const hitNote = notes.find(
+                        (n) =>
+                          n.key === ch.default_note &&
+                          Math.abs(n.start_beat - stepIdx * 0.25) < 0.02
+                      );
+                      const active = Boolean(hitNote);
+                      const velAlpha = hitNote ? 0.55 + hitNote.velocity * 0.45 : 1;
+
+                      return (
+                        <button
+                          key={stepIdx}
+                          className={`pmx-step-pad ${groupAlt ? 'alt' : ''} ${active ? 'on' : ''}`}
+                          style={
+                            active
+                              ? ({
+                                  '--vel-alpha': velAlpha.toFixed(2),
+                                } as React.CSSProperties)
+                              : undefined
+                          }
+                          onContextMenu={(e) => e.preventDefault()}
+                          onMouseDown={(e) => startStepDrag(e, ch, stepIdx, notes)}
+                          onMouseEnter={() => continueStepDrag(ch, stepIdx)}
+                          onWheel={(e) => adjustStepVelocity(e, ch, stepIdx, notes)}
+                          title={
+                            active
+                              ? `Step ${stepIdx + 1} · Vel ${Math.round(
+                                  (hitNote?.velocity ?? 0.85) * 100
+                                )}%`
+                              : `Step ${stepIdx + 1}`
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div
+                    className="pmx-roll-thumb"
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onOpenPianoRoll(ch.id);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectChannel(ch);
+                    }}
+                    title="2×клик: открыть Piano Roll (F7)"
+                  >
+                    <MiniNotesThumb
+                      notes={notes}
+                      lengthBeats={patLen}
+                      color={ch.color || '#94a3b8'}
+                    />
+                    <span className="roll-thumb-badge">🎹 {notes.length} · 2×click</span>
+                  </div>
                 )}
               </div>
+            );
+          })}
 
-              {showSteps ? (
-                <div
-                  className="pmx-step-grid"
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onOpenPianoRoll(ch.id);
-                  }}
-                >
-                  {Array.from({ length: 16 }, (_, stepIdx) => {
-                    const groupAlt = Math.floor(stepIdx / 4) % 2 === 1;
-                    const hitNote = notes.find(
-                      (n) =>
-                        n.key === ch.default_note && Math.abs(n.start_beat - stepIdx * 0.25) < 0.02
-                    );
-                    const active = Boolean(hitNote);
-                    const velAlpha = hitNote ? 0.55 + hitNote.velocity * 0.45 : 1;
+        {matrixTab === 'all' && channels.length > 0 && audioGroups.length > 0 && (
+          <div className="pmx-section-sep">
+            <span>Audio Clips</span>
+          </div>
+        )}
 
-                    return (
-                      <button
-                        key={stepIdx}
-                        className={`pmx-step-pad ${groupAlt ? 'alt' : ''} ${active ? 'on' : ''}`}
-                        style={
-                          active
-                            ? ({
-                                '--vel-alpha': velAlpha.toFixed(2),
-                              } as React.CSSProperties)
-                            : undefined
-                        }
-                        onContextMenu={(e) => e.preventDefault()}
-                        onMouseDown={(e) => startStepDrag(e, ch, stepIdx, notes)}
-                        onMouseEnter={() => continueStepDrag(ch, stepIdx)}
-                        onWheel={(e) => adjustStepVelocity(e, ch, stepIdx, notes)}
-                        title={
-                          active
-                            ? `Step ${stepIdx + 1} · Vel ${Math.round((hitNote?.velocity ?? 0.85) * 100)}% (Колёсико: изменить Velocity)`
-                            : `Step ${stepIdx + 1} (ЛКМ: поставить · Свайп: рисовать)`
-                        }
-                      />
-                    );
-                  })}
-                </div>
-              ) : (
-                <div
-                  className="pmx-roll-thumb"
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onOpenPianoRoll(ch.id);
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectChannel(ch);
-                  }}
-                  title="2×клик: открыть Piano Roll (F7)"
-                >
-                  <MiniNotesThumb
-                    notes={notes}
-                    lengthBeats={patLen}
-                    color={ch.color || '#94a3b8'}
-                  />
-                  <span className="roll-thumb-badge">🎹 {notes.length} · 2×click</span>
-                </div>
-              )}
+        {showAudio &&
+          (audioGroups.length === 0 && matrixTab === 'audio' ? (
+            <div className="empty-hint">
+              Аудиоклипов пока нет — перетащи WAV/MP3 из Browser на Playlist
             </div>
-          );
-        })}
+          ) : (
+            audioGroups.map(({ groupId, rep, count }, idx) => {
+              const mix = rep.mixer_track ?? 0;
+              const vol = rep.volume ?? rep.sample_settings?.vol ?? 1.0;
+              const pan = rep.sample_settings?.pan ?? 0.0;
+              const enabled = rep.sample_settings?.enabled ?? true;
+              const modeLbl = rep.sample_settings?.stretch_mode ?? 'Resample';
+
+              return (
+                <div
+                  key={groupId}
+                  className="pmx-row audio-row"
+                  style={{ borderLeftColor: rep.color || '#10b981', borderLeftWidth: 3 }}
+                  onClick={() => onOpenAudioClipSettings(rep.id)}
+                >
+                  <div className="pmx-left-cols">
+                    <span className={`pmx-led secondary ${enabled ? 'on' : ''}`} />
+                    <span className="pmx-idx">A{idx + 1}</span>
+
+                    <select
+                      className="pmx-mix-pill"
+                      value={mix}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) =>
+                        onUpdateAudioClipGroupMix(
+                          groupId,
+                          Number(e.target.value),
+                          vol,
+                          pan,
+                          enabled
+                        )
+                      }
+                      title="Канал микшера для аудиоклипа"
+                    >
+                      {mixerTracks.map((mt) => (
+                        <option key={mt.id} value={mt.id}>
+                          {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
+                        </option>
+                      ))}
+                    </select>
+
+                    <span
+                      className="pmx-ch-name audio-name"
+                      title={`${rep.name} (Клик: настройки клипа / Time-Stretch / Precomputed FX)`}
+                    >
+                      {rep.name}
+                    </span>
+
+                    <button
+                      className="pmx-gear-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAudioClipSettings(rep.id);
+                      }}
+                      title="Настройки аудиоклипа (Time Stretch, Pitch, Precomputed FX)"
+                    >
+                      ⚙
+                    </button>
+
+                    <button
+                      className={`ms-btn mute ${!enabled ? 'active' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateAudioClipGroupMix(groupId, mix, vol, pan, !enabled);
+                      }}
+                      title="Mute аудиоклипа"
+                    >
+                      M
+                    </button>
+
+                    <input
+                      type="range"
+                      className="pmx-slim-slider"
+                      style={
+                        {
+                          '--val': `${Math.min(100, Math.max(0, (vol / 1.5) * 100)).toFixed(1)}%`,
+                        } as React.CSSProperties
+                      }
+                      min={0}
+                      max={1.5}
+                      step={0.01}
+                      value={vol}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateAudioClipGroupMix(groupId, mix, 1.0, pan, enabled);
+                      }}
+                      onChange={(e) =>
+                        onUpdateAudioClipGroupMix(
+                          groupId,
+                          mix,
+                          Number(e.target.value),
+                          pan,
+                          enabled
+                        )
+                      }
+                      title={`Громкость клипа: ${Math.round(vol * 100)}% (2×клик: 100%)`}
+                    />
+
+                    <button
+                      className="pmx-del-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteAudioClipGroup(groupId);
+                      }}
+                      title="Удалить клип из Playlist"
+                    >
+                      ✕
+                    </button>
+                  </div>
+
+                  <div
+                    className="pmx-roll-thumb"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenAudioClipSettings(rep.id);
+                    }}
+                    title="Клик: открыть настройки аудиоклипа"
+                  >
+                    <MiniWaveThumb
+                      peaksMin={rep.peaks_min}
+                      peaksMax={rep.peaks_max}
+                      color={rep.color || '#10b981'}
+                    />
+                    <span className="roll-thumb-badge">
+                      🎵 {count > 1 ? `${count}× · ` : ''}
+                      {modeLbl}
+                    </span>
+                  </div>
+                </div>
+              );
+            })
+          ))}
 
         {canAcceptDrop && (
           <div

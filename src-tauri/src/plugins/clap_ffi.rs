@@ -360,3 +360,15 @@ pub struct ClapPluginParams {
         ) -> bool,
     >,
 }
+
+pub const CLAP_EXT_LATENCY: &[u8] = b"clap.latency\0";
+
+#[repr(C)]
+pub struct ClapPluginLatency {
+    pub get: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+}
+
+#[repr(C)]
+pub struct ClapHostLatency {
+    pub changed: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}

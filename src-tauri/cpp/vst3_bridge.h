@@ -84,6 +84,8 @@ bool aura_vst3_poll_last_touched(
 void aura_vst3_set_param_rt(AuraVst3Handle* handle, uint32_t param_id, double value);
 void aura_vst3_sync_gui_params(AuraVst3Handle* handle);
 
+uint32_t aura_vst3_get_latency(AuraVst3Handle* handle);
+bool aura_vst3_take_latency_dirty(AuraVst3Handle* handle);
 #ifdef __cplusplus
 }
 #endif

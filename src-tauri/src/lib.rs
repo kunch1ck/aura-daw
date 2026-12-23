@@ -11,7 +11,7 @@ use plugins::clap_host::DiscoveredPlugin;
 use plugins::{scan_all_plugins, AnyMainPlugin};
 
 use audio::auto_gain::{analyze_beat_auto_mix, AutoGainRole};
-use audio::decoder::{is_supported_audio_ext, SampleCache};
+use audio::decoder::{is_supported_audio_ext, DecodedAudio, SampleCache};
 use audio::engine::{build_starter_arrangement, AudioConfigRequest, AudioEngine};
 use audio::modulation::{ChannelStripConfig, ModTargetKind, ModWireDto};
 use audio::protocol::{
@@ -22,6 +22,9 @@ use audio::protocol::{
     RtAudioClip, TrackDevice, MAX_CHANNELS, MAX_MIXER_TRACKS,
 };
 use audio::recorder::{RecCtrlMsg, RecorderManager};
+use audio::time_stretch::{
+    apply_precomputed_fx, AuraStretchStream, DeclickMode, SampleSettingsDto, TimeStretchMode,
+};
 
 pub fn run_scan_worker() {
     plugins::run_scan_worker();
@@ -111,6 +114,7 @@ struct ProjectState {
     next_clip_id: AtomicU64,
     media_folders: Mutex<Vec<String>>,
     current_project_path: Mutex<Option<String>>,
+    processed_samples: Mutex<HashMap<(String, u64), Arc<DecodedAudio>>>,
 }
 
 impl ProjectState {
@@ -135,6 +139,7 @@ impl ProjectState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                sample_settings: SampleSettingsDto::default(),
             },
             ChannelDto {
                 id: 1,
@@ -154,6 +159,7 @@ impl ProjectState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                sample_settings: SampleSettingsDto::default(),
             },
             ChannelDto {
                 id: 2,
@@ -173,6 +179,7 @@ impl ProjectState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                sample_settings: SampleSettingsDto::default(),
             },
             ChannelDto {
                 id: 3,
@@ -192,6 +199,7 @@ impl ProjectState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                sample_settings: SampleSettingsDto::default(),
             },
             ChannelDto {
                 id: 4,
@@ -211,6 +219,7 @@ impl ProjectState {
                 pan: 0.0,
                 mute: false,
                 solo: false,
+                sample_settings: SampleSettingsDto::default(),
             },
         ];
 
@@ -285,7 +294,33 @@ impl ProjectState {
             next_clip_id: AtomicU64::new(100),
             media_folders: Mutex::new(load_saved_media_folders()),
             current_project_path: Mutex::new(None),
+            processed_samples: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_processed_sample(
+        &self,
+        samples: &SampleCache,
+        path: &str,
+        settings: &SampleSettingsDto,
+    ) -> Result<Arc<DecodedAudio>, String> {
+        let raw = samples.get_or_decode(path)?;
+        if settings.precomputed.is_identity() && settings.declick_mode == DeclickMode::None {
+            return Ok(raw);
+        }
+        let key = (
+            raw.path.clone(),
+            settings.precomputed.hash_key(settings.declick_mode),
+        );
+        if let Some(cached) = self.processed_samples.lock().unwrap().get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let processed = apply_precomputed_fx(&raw, &settings.precomputed, settings.declick_mode);
+        self.processed_samples
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&processed));
+        Ok(processed)
     }
 
     fn sync_arrangement_to_audio(
@@ -294,22 +329,37 @@ impl ProjectState {
         samples: &SampleCache,
         snap: &ProjectSnapshotDto,
     ) {
+        let bpm = snap.bpm.max(20.0) as f64;
         let rt_audio_clips: Vec<RtAudioClip> = snap
             .audio_clips
             .iter()
             .filter_map(|ac| {
-                samples
-                    .get_or_decode(&ac.file_path)
+                self.resolve_processed_sample(samples, &ac.file_path, &ac.sample_settings)
                     .ok()
-                    .map(|decoded| RtAudioClip {
-                        lane: ac.lane,
-                        start_beat: ac.start_beat,
-                        duration_beats: ac.duration_beats,
-                        offset_beats: ac.offset_beats.max(0.0),
-                        mixer_track: ac.mixer_track,
-                        volume: ac.volume,
-                        pitch_cents: ac.pitch_cents,
-                        audio: decoded,
+                    .map(|decoded| {
+                        let gid = if ac.group_id != 0 { ac.group_id } else { ac.id };
+                        let stretch = if ac.sample_settings.stretch_mode != TimeStretchMode::Resample
+                        {
+                            Some(AuraStretchStream::new())
+                        } else {
+                            None
+                        };
+                        RtAudioClip {
+                            group_id: gid,
+                            lane: ac.lane,
+                            start_beat: ac.start_beat,
+                            duration_beats: ac.duration_beats,
+                            offset_beats: ac.offset_beats.max(0.0),
+                            duration_secs: (ac.duration_beats * 60.0 / bpm).max(0.01),
+                            offset_secs: (ac.offset_beats.max(0.0) * 60.0 / bpm).max(0.0),
+                            mixer_track: ac.mixer_track,
+                            volume: ac.volume,
+                            pitch_cents: ac.pitch_cents,
+                            sample_settings: ac.sample_settings,
+                            audio: decoded,
+                            stretch,
+                            stretch_primed: false,
+                        }
                     })
             })
             .collect();
@@ -422,10 +472,25 @@ fn set_playing(state: tauri::State<'_, AppState>, playing: bool) {
 }
 
 #[tauri::command]
-fn set_bpm(state: tauri::State<'_, AppState>, bpm: f32) {
+fn set_bpm(state: tauri::State<'_, AppState>, bpm: f32) -> ProjectSnapshotDto {
     let clamped = bpm.clamp(20.0, 300.0);
     state.audio.send_command(AudioCommand::SetBpm(clamped));
-    state.project.inner.lock().unwrap().bpm = clamped;
+    let mut proj = state.project.inner.lock().unwrap();
+    let old_bpm = proj.bpm.max(20.0) as f64;
+    let new_bpm = clamped as f64;
+    proj.bpm = clamped;
+
+    if (new_bpm - old_bpm).abs() > 0.001 {
+        let ratio = new_bpm / old_bpm;
+        for ac in &mut proj.audio_clips {
+            if ac.sample_settings.time_beats <= 0.0001 {
+                ac.source_beats = (ac.source_beats * ratio).max(0.05);
+                ac.duration_beats = (ac.duration_beats * ratio).max(0.05);
+                ac.offset_beats = (ac.offset_beats * ratio).max(0.0);
+            }
+        }
+    }
+    proj.clone()
 }
 
 #[tauri::command]
@@ -505,6 +570,7 @@ fn restore_project_state(
             ch.mute = src_ch.mute;
             ch.solo = src_ch.solo;
             ch.mixer_track = src_ch.mixer_track.min(max_mix);
+            ch.sample_settings = src_ch.sample_settings;
             state.audio.send_command(AudioCommand::SetChannelMix {
                 channel_id: ch.id,
                 volume: ch.volume,
@@ -513,6 +579,18 @@ fn restore_project_state(
                 solo: ch.solo,
                 mixer_track: ch.mixer_track,
             });
+            let stretch_stream = if ch.sample_settings.stretch_mode != TimeStretchMode::Resample {
+                Some(Box::new(AuraStretchStream::new()))
+            } else {
+                None
+            };
+            state
+                .audio
+                .send_command(AudioCommand::SetChannelSampleSettings {
+                    channel_id: ch.id,
+                    settings: ch.sample_settings,
+                    stretch_stream,
+                });
         }
     }
 
@@ -774,6 +852,9 @@ fn set_playlist_state(
         if ac.id == 0 {
             ac.id = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
         }
+        if ac.group_id == 0 {
+            ac.group_id = ac.id;
+        }
     }
     for auc in &mut auto_clips {
         if auc.id == 0 {
@@ -830,8 +911,14 @@ fn delete_playlist_clip(state: tauri::State<'_, AppState>, clip_id: u64) -> Proj
 }
 
 #[tauri::command]
-fn update_audio_clip(state: tauri::State<'_, AppState>, clip: AudioClipDto) -> ProjectSnapshotDto {
+fn update_audio_clip(
+    state: tauri::State<'_, AppState>,
+    mut clip: AudioClipDto,
+) -> ProjectSnapshotDto {
     let mut proj = state.project.inner.lock().unwrap();
+    if clip.group_id == 0 {
+        clip.group_id = clip.id;
+    }
     if let Some(existing) = proj.audio_clips.iter_mut().find(|c| c.id == clip.id) {
         *existing = clip;
     }
@@ -862,17 +949,21 @@ async fn add_audio_clip_to_playlist(
     pitch_cents: Option<f32>,
 ) -> Result<ProjectSnapshotDto, String> {
     let samples = Arc::clone(&state.samples);
+    let project = Arc::clone(&state.project);
     let path_clone = path.clone();
-    let decoded = tauri::async_runtime::spawn_blocking(move || samples.get_or_decode(&path_clone))
-        .await
-        .map_err(|e| format!("{e}"))??;
+    let settings = SampleSettingsDto::default();
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        project.resolve_processed_sample(&samples, &path_clone, &settings)
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
 
     let mut proj = state.project.inner.lock().unwrap();
     let duration_beats = (decoded.duration_secs * (proj.bpm as f64) / 60.0).max(0.25);
     let max_mix = proj.mixer_tracks.len().saturating_sub(1);
     let mix = mixer_track.unwrap_or(0).min(max_mix);
     let vol = volume.unwrap_or(1.0).clamp(0.0, 1.5);
-    let pitch = pitch_cents.unwrap_or(0.0).clamp(-2400.0, 2400.0);
+    let pitch = pitch_cents.unwrap_or(0.0).clamp(-4800.0, 4800.0);
 
     let mut id;
     loop {
@@ -884,6 +975,9 @@ async fn add_audio_clip_to_playlist(
             break;
         }
     }
+    let mut ss = SampleSettingsDto::default();
+    ss.vol = vol;
+    ss.pitch_cents = pitch;
     proj.audio_clips.push(AudioClipDto {
         id,
         name: decoded.name.clone(),
@@ -897,6 +991,8 @@ async fn add_audio_clip_to_playlist(
         mixer_track: mix,
         volume: vol,
         pitch_cents: pitch,
+        group_id: id,
+        sample_settings: ss,
         peaks_min: decoded.peaks_min.clone(),
         peaks_max: decoded.peaks_max.clone(),
         peaks_rms: decoded.peaks_rms.clone(),
@@ -914,10 +1010,14 @@ async fn load_sample_to_channel(
     channel_id: Option<usize>,
 ) -> Result<ProjectSnapshotDto, String> {
     let samples = Arc::clone(&state.samples);
+    let project = Arc::clone(&state.project);
     let path_clone = path.clone();
-    let decoded = tauri::async_runtime::spawn_blocking(move || samples.get_or_decode(&path_clone))
-        .await
-        .map_err(|e| format!("{e}"))??;
+    let settings = SampleSettingsDto::default();
+    let decoded = tauri::async_runtime::spawn_blocking(move || {
+        project.resolve_processed_sample(&samples, &path_clone, &settings)
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
 
     let mut proj = state.project.inner.lock().unwrap();
     let target_id = if let Some(cid) = channel_id {
@@ -947,6 +1047,7 @@ async fn load_sample_to_channel(
             pan: 0.0,
             mute: false,
             solo: false,
+            sample_settings: SampleSettingsDto::default(),
         });
         state.audio.send_command(AudioCommand::AddChannel {
             channel_id: new_id,
@@ -967,6 +1068,21 @@ async fn load_sample_to_channel(
         ch.instrument_plugin_id = None;
         ch.instrument_state_b64 = None;
         ch.default_note = 60;
+        ch.sample_settings.vol = ch.volume;
+        ch.sample_settings.pan = ch.pan;
+        ch.sample_settings.enabled = !ch.mute;
+        let ss = ch.sample_settings;
+        state
+            .audio
+            .send_command(AudioCommand::SetChannelSampleSettings {
+                channel_id: target_id,
+                settings: ss,
+                stretch_stream: if ss.stretch_mode != TimeStretchMode::Resample {
+                    Some(Box::new(AuraStretchStream::new()))
+                } else {
+                    None
+                },
+            });
     }
 
     state.audio.send_command(AudioCommand::SetChannelInstrument {
@@ -979,6 +1095,293 @@ async fn load_sample_to_channel(
     });
 
     Ok(proj.clone())
+}
+
+#[tauri::command]
+async fn update_channel_sample_settings(
+    state: tauri::State<'_, AppState>,
+    channel_id: usize,
+    settings: SampleSettingsDto,
+    mixer_track: Option<usize>,
+) -> Result<ProjectSnapshotDto, String> {
+    let sample_path = {
+        let proj = state.project.inner.lock().unwrap();
+        proj.channels
+            .get(channel_id)
+            .and_then(|c| c.sample_path.clone())
+    };
+
+    let processed = if let Some(ref p) = sample_path {
+        let samples = Arc::clone(&state.samples);
+        let project = Arc::clone(&state.project);
+        let path_c = p.clone();
+        let st_c = settings;
+        Some(
+            tauri::async_runtime::spawn_blocking(move || {
+                project.resolve_processed_sample(&samples, &path_c, &st_c)
+            })
+            .await
+            .map_err(|e| format!("{e}"))??,
+        )
+    } else {
+        None
+    };
+
+    let mut proj = state.project.inner.lock().unwrap();
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    if let Some(ch) = proj.channels.iter_mut().find(|c| c.id == channel_id) {
+        ch.sample_settings = settings;
+        ch.volume = settings.vol.clamp(0.0, 1.5);
+        ch.pan = settings.pan.clamp(-1.0, 1.0);
+        ch.mute = !settings.enabled;
+        if let Some(m) = mixer_track {
+            ch.mixer_track = m.min(max_mix);
+        }
+
+        state.audio.send_command(AudioCommand::SetChannelMix {
+            channel_id: ch.id,
+            volume: ch.volume,
+            pan: ch.pan,
+            mute: ch.mute,
+            solo: ch.solo,
+            mixer_track: ch.mixer_track,
+        });
+    }
+
+    if let Some(dec) = processed {
+        state.audio.send_command(AudioCommand::SetChannelSample {
+            channel_id,
+            sample: Some(dec),
+        });
+    }
+
+    let stretch_stream = if settings.stretch_mode != TimeStretchMode::Resample {
+        Some(Box::new(AuraStretchStream::new()))
+    } else {
+        None
+    };
+    state
+        .audio
+        .send_command(AudioCommand::SetChannelSampleSettings {
+            channel_id,
+            settings,
+            stretch_stream,
+        });
+    Ok(proj.clone())
+}
+
+#[tauri::command]
+async fn update_audio_clip_settings(
+    state: tauri::State<'_, AppState>,
+    clip_id: u64,
+    settings: SampleSettingsDto,
+    mixer_track: usize,
+    apply_to_group: bool,
+) -> Result<ProjectSnapshotDto, String> {
+    let (file_path, group_id) = {
+        let proj = state.project.inner.lock().unwrap();
+        let clip = proj
+            .audio_clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| "Audio clip not found".to_string())?;
+        let gid = if clip.group_id != 0 {
+            clip.group_id
+        } else {
+            clip.id
+        };
+        (clip.file_path.clone(), gid)
+    };
+
+    let samples = Arc::clone(&state.samples);
+    let project = Arc::clone(&state.project);
+    let processed = tauri::async_runtime::spawn_blocking(move || {
+        project.resolve_processed_sample(&samples, &file_path, &settings)
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
+
+    let mut proj = state.project.inner.lock().unwrap();
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    let clamped_mix = mixer_track.min(max_mix);
+    let bpm = proj.bpm.max(20.0) as f64;
+    let natural_beats = (processed.duration_secs * bpm / 60.0).max(0.05);
+
+    for ac in &mut proj.audio_clips {
+        let ac_gid = if ac.group_id != 0 { ac.group_id } else { ac.id };
+        let is_target = if apply_to_group {
+            ac_gid == group_id
+        } else {
+            ac.id == clip_id
+        };
+        if !is_target {
+            continue;
+        }
+        ac.group_id = ac_gid;
+        let old_src = ac.source_beats.max(0.01);
+        let new_src = if settings.time_beats > 0.0001 {
+            settings.time_beats.max(0.05)
+        } else {
+            (natural_beats * settings.time_mul.clamp(0.25, 4.0) as f64).max(0.05)
+        };
+        let ratio = new_src / old_src;
+
+        ac.sample_settings = settings;
+        ac.mixer_track = clamped_mix;
+        ac.volume = settings.vol.clamp(0.0, 1.5);
+        ac.pitch_cents = settings.pitch_cents.clamp(-4800.0, 4800.0);
+        ac.source_beats = new_src;
+        ac.duration_beats = (ac.duration_beats * ratio).clamp(0.05, new_src);
+        ac.offset_beats = (ac.offset_beats * ratio).clamp(0.0, (new_src - 0.05).max(0.0));
+        ac.peaks_min = processed.peaks_min.clone();
+        ac.peaks_max = processed.peaks_max.clone();
+        ac.peaks_rms = processed.peaks_rms.clone();
+    }
+
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    Ok(proj.clone())
+}
+
+#[tauri::command]
+fn make_audio_clip_unique(state: tauri::State<'_, AppState>, clip_id: u64) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    let new_gid = state.project.next_clip_id.fetch_add(1, Ordering::Relaxed);
+    if let Some(ac) = proj.audio_clips.iter_mut().find(|c| c.id == clip_id) {
+        ac.group_id = new_gid;
+        if !ac.name.contains(" #") {
+            ac.name = format!("{} #2", ac.name);
+        }
+    }
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    proj.clone()
+}
+
+#[tauri::command]
+fn update_audio_clip_group_mix(
+    state: tauri::State<'_, AppState>,
+    group_id: u64,
+    mixer_track: usize,
+    volume: f32,
+    pan: f32,
+    enabled: bool,
+) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    let max_mix = proj.mixer_tracks.len().saturating_sub(1);
+    let clamped_mix = mixer_track.min(max_mix);
+    for ac in &mut proj.audio_clips {
+        let gid = if ac.group_id != 0 { ac.group_id } else { ac.id };
+        if gid == group_id {
+            ac.group_id = gid;
+            ac.mixer_track = clamped_mix;
+            ac.volume = volume.clamp(0.0, 1.5);
+            ac.sample_settings.vol = ac.volume;
+            ac.sample_settings.pan = pan.clamp(-1.0, 1.0);
+            ac.sample_settings.enabled = enabled;
+        }
+    }
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    proj.clone()
+}
+
+#[tauri::command]
+fn delete_audio_clip_group(state: tauri::State<'_, AppState>, group_id: u64) -> ProjectSnapshotDto {
+    let mut proj = state.project.inner.lock().unwrap();
+    proj.audio_clips.retain(|ac| {
+        let gid = if ac.group_id != 0 { ac.group_id } else { ac.id };
+        gid != group_id
+    });
+    state
+        .project
+        .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+    proj.clone()
+}
+
+#[tauri::command]
+async fn pick_audio_file_for_target(
+    state: tauri::State<'_, AppState>,
+    channel_id: Option<usize>,
+    clip_id: Option<u64>,
+) -> Result<Option<ProjectSnapshotDto>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Audio", &["wav", "mp3", "ogg", "flac", "m4a", "aac"])
+            .pick_file()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let path_str = path.to_string_lossy().into_owned();
+
+    if let Some(cid) = channel_id {
+        let snap = load_sample_to_channel(state, path_str, Some(cid)).await?;
+        return Ok(Some(snap));
+    }
+
+    if let Some(acid) = clip_id {
+        let (settings, group_id) = {
+            let proj = state.project.inner.lock().unwrap();
+            let clip = proj
+                .audio_clips
+                .iter()
+                .find(|c| c.id == acid)
+                .ok_or_else(|| "Audio clip not found".to_string())?;
+            let gid = if clip.group_id != 0 {
+                clip.group_id
+            } else {
+                clip.id
+            };
+            (clip.sample_settings, gid)
+        };
+
+        let samples = Arc::clone(&state.samples);
+        let project = Arc::clone(&state.project);
+        let path_c = path_str.clone();
+        let processed = tauri::async_runtime::spawn_blocking(move || {
+            project.resolve_processed_sample(&samples, &path_c, &settings)
+        })
+        .await
+        .map_err(|e| format!("{e}"))??;
+
+        let mut proj = state.project.inner.lock().unwrap();
+        let bpm = proj.bpm.max(20.0) as f64;
+        let natural_beats = (processed.duration_secs * bpm / 60.0).max(0.05);
+
+        for ac in &mut proj.audio_clips {
+            let ac_gid = if ac.group_id != 0 { ac.group_id } else { ac.id };
+            if ac_gid == group_id {
+                ac.group_id = ac_gid;
+                ac.name = processed.name.clone();
+                ac.file_path = processed.path.clone();
+                let new_src = if settings.time_beats > 0.0001 {
+                    settings.time_beats.max(0.05)
+                } else {
+                    (natural_beats * settings.time_mul.clamp(0.25, 4.0) as f64).max(0.05)
+                };
+                ac.source_beats = new_src;
+                ac.duration_beats = ac.duration_beats.min(new_src).max(0.25);
+                ac.offset_beats = ac.offset_beats.min((new_src - 0.05).max(0.0));
+                ac.peaks_min = processed.peaks_min.clone();
+                ac.peaks_max = processed.peaks_max.clone();
+                ac.peaks_rms = processed.peaks_rms.clone();
+            }
+        }
+        state
+            .project
+            .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
+        return Ok(Some(proj.clone()));
+    }
+
+    Ok(None)
 }
 
 // === MEDIA BROWSER COMMANDS ===
@@ -1093,6 +1496,105 @@ async fn search_media_files(folders: Vec<String>, query: String) -> Vec<MediaEnt
     })
     .await
     .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn get_waveform_slice(
+    state: tauri::State<'_, AppState>,
+    file_path: String,
+    settings: Option<SampleSettingsDto>,
+    start_frac: f64,
+    end_frac: f64,
+    bins: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let samples = Arc::clone(&state.samples);
+    let project = Arc::clone(&state.project);
+
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let decoded = if let Some(ss) = settings {
+            project.resolve_processed_sample(&samples, &file_path, &ss)?
+        } else {
+            samples.get_or_decode(&file_path)?
+        };
+
+        let n = decoded.left.len().min(decoded.right.len());
+        let out_bins = (bins as usize).clamp(32, 4096);
+        let mut out = Vec::with_capacity((1 + out_bins * 3) * 4);
+
+        if n == 0 {
+            out.extend_from_slice(&0.0_f32.to_le_bytes());
+            out.resize((1 + out_bins * 3) * 4, 0);
+            return Ok(out);
+        }
+
+        let sf = start_frac.clamp(0.0, 0.99999);
+        let ef = end_frac.clamp(sf + 0.00001, 1.0);
+        let s_total = (sf * n as f64).floor() as usize;
+        let e_total = ((ef * n as f64).ceil() as usize).max(s_total + 1).min(n);
+        let span = e_total - s_total;
+
+        // Если зум настолько сильный, что на пиксель < 2 сэмплов — отдаём непрерывную волну
+        let is_line_mode = span <= out_bins * 2;
+        out.extend_from_slice(&(if is_line_mode { 1.0_f32 } else { 0.0_f32 }).to_le_bytes());
+
+        if is_line_mode {
+            let denom = out_bins.saturating_sub(1).max(1) as f64;
+            for b in 0..out_bins {
+                let pos = sf * (n - 1) as f64 + (b as f64 / denom) * ((ef - sf) * (n - 1) as f64);
+                let i0 = (pos as usize).min(n - 1);
+                let i1 = (i0 + 1).min(n - 1);
+                let frac = (pos - i0 as f64) as f32;
+                let m0 = (decoded.left[i0] + decoded.right[i0]) * 0.5;
+                let m1 = (decoded.left[i1] + decoded.right[i1]) * 0.5;
+                let val = m0 + (m1 - m0) * frac;
+                out.extend_from_slice(&val.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+                out.extend_from_slice(&val.abs().to_le_bytes());
+            }
+        } else {
+            for b in 0..out_bins {
+                let bs = s_total + (b * span) / out_bins;
+                let be = (s_total + ((b + 1) * span) / out_bins).max(bs + 1).min(e_total);
+                let count = be - bs;
+                let step = (count / 512).max(1);
+                let mut lo = 0.0_f32;
+                let mut hi = 0.0_f32;
+                let mut sum_sq = 0.0_f64;
+                let mut sampled = 0usize;
+                let mut i = bs;
+                while i < be {
+                    let l = decoded.left[i];
+                    let r = decoded.right[i];
+                    let mx = l.max(r);
+                    let mn = l.min(r);
+                    if mx > hi {
+                        hi = mx;
+                    }
+                    if mn < lo {
+                        lo = mn;
+                    }
+                    let m = (l + r) * 0.5;
+                    sum_sq += (m * m) as f64;
+                    sampled += 1;
+                    i += step;
+                }
+                let rms = if sampled > 0 {
+                    (sum_sq / sampled as f64).sqrt() as f32
+                } else {
+                    0.0
+                };
+                out.extend_from_slice(&lo.to_le_bytes());
+                out.extend_from_slice(&hi.to_le_bytes());
+                out.extend_from_slice(&rms.to_le_bytes());
+            }
+        }
+
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
+
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1230,19 +1732,25 @@ async fn open_project_file(
             }
         }
     }
+    for ac in &mut loaded.audio_clips {
+        if ac.group_id == 0 {
+            ac.group_id = ac.id;
+        }
+    }
 
     state.recorder.send(RecCtrlMsg::StopAll);
 
     let samples = Arc::clone(&state.samples);
-    let sample_paths: Vec<(usize, String)> = loaded
+    let project_ref = Arc::clone(&state.project);
+    let sample_reqs: Vec<(usize, String, SampleSettingsDto)> = loaded
         .channels
         .iter()
-        .filter_map(|c| c.sample_path.clone().map(|sp| (c.id, sp)))
+        .filter_map(|c| c.sample_path.clone().map(|sp| (c.id, sp, c.sample_settings)))
         .collect();
     let decoded_samples = tauri::async_runtime::spawn_blocking(move || {
         let mut map = HashMap::new();
-        for (cid, sp) in sample_paths {
-            if let Ok(dec) = samples.get_or_decode(&sp) {
+        for (cid, sp, ss) in sample_reqs {
+            if let Ok(dec) = project_ref.resolve_processed_sample(&samples, &sp, &ss) {
                 map.insert(cid, dec);
             }
         }
@@ -1286,6 +1794,16 @@ async fn open_project_file(
                 mute: ch.mute,
                 solo: ch.solo,
                 mixer_track: ch.mixer_track,
+            });
+            let stretch_stream = if ch.sample_settings.stretch_mode != TimeStretchMode::Resample {
+                Some(Box::new(AuraStretchStream::new()))
+            } else {
+                None
+            };
+            audio.send_command(AudioCommand::SetChannelSampleSettings {
+                channel_id: ch.id,
+                settings: ch.sample_settings,
+                stretch_stream,
             });
             if let Some(dec) = decoded_samples.get(&ch.id) {
                 audio.send_command(AudioCommand::SetChannelSample {
@@ -1523,6 +2041,7 @@ async fn open_project_file(
 fn new_project(state: tauri::State<'_, AppState>) -> ProjectSnapshotDto {
     state.recorder.send(RecCtrlMsg::StopAll);
     state.audio.send_command(AudioCommand::ResetEngine);
+    state.project.processed_samples.lock().unwrap().clear();
     let fresh = ProjectState::new();
     let snap = fresh.inner.lock().unwrap().clone();
     state
@@ -1815,12 +2334,11 @@ fn set_recording(
         return proj.clone();
     }
 
-    // Если ни один канал не армирован, автоматически армируем Insert 1
     if !proj.mixer_tracks.iter().any(|m| m.id > 0 && m.arm) {
         if let Some(mt) = proj.mixer_tracks.iter_mut().find(|m| m.id == 1) {
             mt.arm = true;
             if mt.monitor_mode == 0 {
-                mt.monitor_mode = 1; // Auto
+                mt.monitor_mode = 1;
             }
             state
                 .audio
@@ -1926,6 +2444,7 @@ fn add_channel(
         pan: 0.0,
         mute: false,
         solo: false,
+        sample_settings: SampleSettingsDto::default(),
     });
 
     state.audio.send_command(AudioCommand::AddChannel {
@@ -2003,6 +2522,9 @@ fn set_channel_mix(
         ch.mute = mute;
         ch.solo = solo;
         ch.mixer_track = clamped_mix;
+        ch.sample_settings.vol = volume;
+        ch.sample_settings.pan = pan;
+        ch.sample_settings.enabled = !mute;
     }
     proj.clone()
 }
@@ -2407,6 +2929,7 @@ async fn load_plugin(
                         pan: 0.0,
                         mute: false,
                         solo: false,
+                        sample_settings: SampleSettingsDto::default(),
                     });
                     audio.send_command(AudioCommand::AddChannel {
                         channel_id: new_id,
@@ -2429,10 +2952,16 @@ async fn load_plugin(
                         ch.instrument_path = Some(path);
                         ch.instrument_plugin_id = Some(plugin_id);
                         ch.instrument_state_b64 = None;
+                        ch.sample_settings = SampleSettingsDto::default();
                     }
                     audio.send_command(AudioCommand::SetChannelSample {
                         channel_id: ch_id,
                         sample: None,
+                    });
+                    audio.send_command(AudioCommand::SetChannelSampleSettings {
+                        channel_id: ch_id,
+                        settings: SampleSettingsDto::default(),
+                        stretch_stream: None,
                     });
                     audio.send_command(AudioCommand::SetChannelSource {
                         channel_id: ch_id,
@@ -2672,6 +3201,13 @@ pub fn run() {
             delete_audio_clip,
             add_audio_clip_to_playlist,
             load_sample_to_channel,
+            get_waveform_slice,
+            update_channel_sample_settings,
+            update_audio_clip_settings,
+            make_audio_clip_unique,
+            update_audio_clip_group_mix,
+            delete_audio_clip_group,
+            pick_audio_file_for_target,
             get_media_folders,
             pick_and_add_media_folder,
             remove_media_folder,

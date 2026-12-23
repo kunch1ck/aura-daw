@@ -2,6 +2,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::ThreadId;
 
 use libloading::Library;
@@ -165,10 +166,12 @@ pub struct ClapHostBox {
     pub host_gui: ClapHostGui,
     pub host_thread_check: ClapHostThreadCheck,
     pub host_log: ClapHostLog,
+    pub host_latency: ClapHostLatency,
     pub main_thread_id: ThreadId,
     pub audio_thread_os_id: AtomicU32,
     pub pending_callback: AtomicBool,
     pub needs_restart: AtomicBool,
+    pub latency_dirty: AtomicBool,
     pub last_param_seq: AtomicU32,
     pub last_param_id: AtomicU32,
     pub last_param_val_bits: AtomicU64,
@@ -197,7 +200,20 @@ unsafe extern "C" fn host_get_extension(
                 &(*box_ptr).host_thread_check as *const ClapHostThreadCheck as *const c_void
             }
             b"clap.log" => &(*box_ptr).host_log as *const ClapHostLog as *const c_void,
+            b"clap.latency" => &(*box_ptr).host_latency as *const ClapHostLatency as *const c_void,
             _ => ptr::null(),
+        }
+    }
+}
+
+unsafe extern "C" fn host_latency_changed(host: *const ClapHost) {
+    unsafe {
+        if host.is_null() {
+            return;
+        }
+        let box_ptr = (*host).host_data as *const ClapHostBox;
+        if !box_ptr.is_null() {
+            (*box_ptr).latency_dirty.store(true, Ordering::Release);
         }
     }
 }
@@ -326,6 +342,7 @@ pub struct ClapAudioProcessor {
     pub bypass: bool,
     pub has_audio_in: bool,
     pub has_audio_out: bool,
+    pub latency_samples: Arc<AtomicU32>,
     plugin: *const ClapPlugin,
     audio_thread_os_id: *const AtomicU32,
     needs_restart: *const AtomicBool,
@@ -397,6 +414,14 @@ unsafe extern "C" fn ev_out_try_push(
 }
 
 impl ClapAudioProcessor {
+    pub fn latency_samples(&self) -> u32 {
+        self.latency_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
     pub fn set_param_rt(&mut self, param_id: u32, norm_val: f64) {
         let norm = norm_val.clamp(0.0, 1.0);
         // Не спамим одинаковым значением на каждом буфере
@@ -679,9 +704,26 @@ pub struct MainThreadPlugin {
     pub gui_created: bool,
     pub win_cb_box: Option<Box<WindowCallbackData>>,
     pub last_polled_param_seq: u32,
+    pub latency_samples: Arc<AtomicU32>,
+    pub latency_poll_tick: u32,
 }
 
 impl MainThreadPlugin {
+    fn refresh_latency(&self) {
+        unsafe {
+            if let Some(get_ext) = (*self.plugin).get_extension {
+                let ptr = get_ext(self.plugin, CLAP_EXT_LATENCY.as_ptr() as *const c_char);
+                if !ptr.is_null() {
+                    let lat_ext = &*(ptr as *const ClapPluginLatency);
+                    if let Some(get_fn) = lat_ext.get {
+                        let lat = get_fn(self.plugin);
+                        self.latency_samples.store(lat, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn poll_last_touched(&mut self) -> Option<(u32, String, f64)> {
         let seq = self.host_box.last_param_seq.load(Ordering::Acquire);
         if seq == 0 || seq == self.last_polled_param_seq {
@@ -785,10 +827,14 @@ impl MainThreadPlugin {
                     request_flush: Some(params_request_flush),
                 },
                 host_log: ClapHostLog { log: Some(host_log) },
+                host_latency: ClapHostLatency {
+                    changed: Some(host_latency_changed),
+                },
                 main_thread_id: std::thread::current().id(),
                 audio_thread_os_id: AtomicU32::new(0),
                 pending_callback: AtomicBool::new(false),
                 needs_restart: AtomicBool::new(false),
+                latency_dirty: AtomicBool::new(false),
                 last_param_seq: AtomicU32::new(0),
                 last_param_id: AtomicU32::new(0),
                 last_param_val_bits: AtomicU64::new(0),
@@ -874,6 +920,7 @@ impl MainThreadPlugin {
                 }
             }
 
+            let latency_samples = Arc::new(AtomicU32::new(0));
             let host_box_ptr = &mut *host_box as *mut ClapHostBox;
             let zero_ev = ClapEventParamValue {
                 header: ClapEventHeader {
@@ -899,6 +946,7 @@ impl MainThreadPlugin {
                 bypass: false,
                 has_audio_in,
                 has_audio_out,
+                latency_samples: Arc::clone(&latency_samples),
                 plugin,
                 audio_thread_os_id: &host_box.audio_thread_os_id as *const AtomicU32,
                 needs_restart: &host_box.needs_restart as *const AtomicBool,
@@ -928,7 +976,10 @@ impl MainThreadPlugin {
                 gui_created: false,
                 win_cb_box: None,
                 last_polled_param_seq: 0,
+                latency_samples,
+                latency_poll_tick: 0,
             };
+            main_plugin.refresh_latency();
 
             Ok((main_plugin, proc_handle))
         }
@@ -1070,7 +1121,11 @@ impl MainThreadPlugin {
                 ctx: &mut ctx as *mut ClapIStreamCtx<'_> as *mut c_void,
                 read: Some(clap_istream_read),
             };
-            load_fn(self.plugin, &stream)
+            let ok = load_fn(self.plugin, &stream);
+            if ok {
+                self.refresh_latency();
+            }
+            ok
         }
     }
 
@@ -1088,6 +1143,9 @@ impl MainThreadPlugin {
                 true
             };
             self.host_box.needs_restart.store(true, Ordering::Release);
+            if ok {
+                self.refresh_latency();
+            }
             ok
         }
     }
@@ -1099,6 +1157,12 @@ impl MainThreadPlugin {
                     cb(self.plugin);
                 }
             }
+        }
+        self.latency_poll_tick = self.latency_poll_tick.wrapping_add(1);
+        if self.host_box.latency_dirty.swap(false, Ordering::AcqRel)
+            || (self.latency_poll_tick % 32 == 0)
+        {
+            self.refresh_latency();
         }
     }
 

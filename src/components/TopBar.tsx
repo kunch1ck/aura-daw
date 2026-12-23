@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { publishTelemetry } from '../state/telemetryBus';
-import type { AudioConfigStatus, PatternData, WorkspaceTab } from '../types/audio';
+import type { AudioConfigStatus, PatternData, ProjectSnapshot, WorkspaceTab } from '../types/audio';
+
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
   audioStatus: AudioConfigStatus | null;
   projectBpm: number;
+  onBpmProjectSync: (snap: ProjectSnapshot) => void;
   songMode: boolean;
   onToggleSongMode: (song: boolean) => void;
   patterns: PatternData[];
@@ -105,6 +107,7 @@ export function TopBar({
   onTabChange,
   audioStatus,
   projectBpm,
+  onBpmProjectSync,
   songMode,
   onToggleSongMode,
   patterns,
@@ -476,7 +479,7 @@ export function TopBar({
   const applyBpm = (val: number) => {
     const clamped = Math.round(Math.min(300, Math.max(20, val)) * 10) / 10;
     setBpm(clamped);
-    void invoke('set_bpm', { bpm: clamped });
+    void invoke<ProjectSnapshot>('set_bpm', { bpm: clamped }).then(onBpmProjectSync);
   };
 
   const commitBpmInput = () => {

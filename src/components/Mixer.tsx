@@ -43,7 +43,7 @@ interface MixerProps {
 }
 
 const MAX_MIXER_SLOTS = 48;
-const WAVE_HIST_LEN = 48;
+const WAVE_HIST_LEN = 160;
 
 const ROLE_ORDER: AutoGainRole[] = ['Auto', 'Drums', 'Bass', 'LeadSolo', 'Backing'];
 
@@ -243,31 +243,38 @@ export function Mixer({
           const c = waveCanvasRefs.current[i];
           if (c) {
             const ctx = c.getContext('2d');
-            if (ctx) {
-              const w = c.width;
-              const h = c.height;
+if (ctx) {
+              const dpr = window.devicePixelRatio || 1;
+              const cw = Math.max(20, c.clientWidth || 26);
+              const ch = Math.max(60, c.clientHeight || 110);
+              const pw = Math.round(cw * dpr);
+              const ph = Math.round(ch * dpr);
+              if (c.width !== pw || c.height !== ph) {
+                c.width = pw;
+                c.height = ph;
+              }
               const ring = waveRingRef.current[i];
               const mtColor = tracksRef.current.find((t) => t.id === i)?.color ?? '#22d3ee';
 
               ctx.fillStyle = '#0c0f15';
-              ctx.fillRect(0, 0, w, h);
+              ctx.fillRect(0, 0, pw, ph);
 
-              ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-              ctx.lineWidth = 1;
-              ctx.beginPath();
-              ctx.moveTo(w / 2, 0);
-              ctx.lineTo(w / 2, h);
-              ctx.stroke();
+              ctx.fillStyle = 'rgba(255,255,255,0.08)';
+              ctx.fillRect(Math.floor(pw / 2), 0, Math.max(1, Math.round(dpr)), ph);
 
-              for (let row = 0; row < WAVE_HIST_LEN; row++) {
-                const idx = (head - row + WAVE_HIST_LEN) % WAVE_HIST_LEN;
+              const mid = pw * 0.5;
+              const maxHalf = pw * 0.46;
+              for (let row = 0; row < ph; row++) {
+                const histIdx = Math.min(
+                  WAVE_HIST_LEN - 1,
+                  Math.floor((row / ph) * WAVE_HIST_LEN)
+                );
+                const idx = (head - histIdx + WAVE_HIST_LEN) % WAVE_HIST_LEN;
                 const amp = Math.min(1, ring[idx]);
-                const y = (row / WAVE_HIST_LEN) * h;
-                const rowH = Math.max(1.5, h / WAVE_HIST_LEN);
-                const halfW = Math.pow(amp, 0.72) * (w * 0.46);
-                if (halfW > 0.4) {
+                const halfW = amp * maxHalf;
+                if (halfW >= 0.5) {
                   ctx.fillStyle = amp >= 0.96 ? '#ef4444' : mtColor;
-                  ctx.fillRect(w / 2 - halfW, y, halfW * 2, rowH);
+                  ctx.fillRect(Math.floor(mid - halfW), row, Math.max(1, Math.ceil(halfW * 2)), 1);
                 }
               }
             }

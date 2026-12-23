@@ -1,10 +1,11 @@
+pub mod auto_gain;
 pub mod builtin_fx;
 pub mod decoder;
 pub mod dsp_test;
 pub mod engine;
 pub mod fft;
-pub mod protocol;
 pub mod modulation;
-pub mod wasapi_custom;
+pub mod protocol;
 pub mod recorder;
-pub mod auto_gain;
+pub mod time_stretch;
+pub mod wasapi_custom;

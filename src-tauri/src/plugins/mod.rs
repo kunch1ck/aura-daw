@@ -21,6 +21,22 @@ impl AnyAudioProcessor {
         }
     }
 
+    pub fn latency_samples(&self) -> u32 {
+        match self {
+            Self::Clap(c) => c.latency_samples(),
+            #[cfg(has_vst3_sdk)]
+            Self::Vst3(v) => v.latency_samples(),
+        }
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        match self {
+            Self::Clap(c) => c.is_bypassed(),
+            #[cfg(has_vst3_sdk)]
+            Self::Vst3(v) => v.is_bypassed(),
+        }
+    }
+
     pub fn set_param_rt(&mut self, param_id: u32, value: f64) {
         match self {
             AnyAudioProcessor::Clap(p) => p.set_param_rt(param_id, value),

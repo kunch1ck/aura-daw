@@ -4683,3 +4683,845 @@ body {
 .mx-edit-btn:hover {
   color: #38bdf8;
 }
+
+/* === PATTERN MATRIX 3 TABS & GEAR BUTTON === */
+.pmx-filter-tabs {
+  display: flex;
+  background: #11141a;
+  border: 1px solid #262c38;
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.pmx-filter-tabs button {
+  border: none;
+  background: transparent;
+  color: #8b94a3;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pmx-filter-tabs button:hover {
+  color: #e2e8f0;
+}
+
+.pmx-filter-tabs button.active {
+  background: #272e3b;
+  color: #38bdf8;
+}
+
+.pmx-gear-btn {
+  width: 17px;
+  height: 17px;
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  font-size: 11px;
+  border-radius: 3px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.pmx-gear-btn:hover {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+}
+
+.pmx-section-sep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 2px 2px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.pmx-section-sep::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: #262c38;
+}
+
+.pmx-ch-name.audio-name {
+  color: #a7f3d0;
+}
+
+.plx-tool-btn.stretch-toggle {
+  padding: 0 8px;
+  font-size: 10px;
+  border-color: #2b3240;
+  background: #141821;
+}
+
+.plx-tool-btn.stretch-toggle.active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+/* === STUDIO KNOB === */
+.sk-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  cursor: ns-resize;
+  user-select: none;
+}
+
+.sk-wrap.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sk-dial-box {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+.sk-float-val {
+  position: absolute;
+  top: -18px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #0f141d;
+  border: 1px solid #38bdf8;
+  color: #f8fafc;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.sk-label {
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #7c8596;
+  text-align: center;
+}
+
+/* === CHANNEL / AUDIO CLIP SETTINGS WINDOW === */
+.cs-window {
+  position: fixed;
+  width: 632px;
+  background: #171a22;
+  border: 1px solid #323a4b;
+  border-radius: 8px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.82);
+  display: flex;
+  flex-direction: column;
+  z-index: 6000;
+  overflow: hidden;
+}
+
+.cs-titlebar {
+  height: 30px;
+  background: #1c202a;
+  border-bottom: 1px solid #282f3e;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: grab;
+}
+
+.cs-title-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.cs-badge {
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  padding: 1px 6px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.cs-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 300px;
+}
+
+.cs-mixer-tag {
+  font-size: 10.5px;
+  color: #8b94a3;
+  white-space: nowrap;
+}
+
+.cs-top-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  background: #14171f;
+  border-bottom: 1px solid #262c38;
+}
+
+.cs-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.cs-tab-btn {
+  width: 36px;
+  height: 30px;
+  border: 1px solid #2a3140;
+  background: #191d26;
+  color: #8b94a3;
+  border-radius: 5px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.cs-tab-btn:hover {
+  border-color: #465063;
+  color: #f1f5f9;
+}
+
+.cs-tab-btn.active {
+  background: #252d3c;
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.cs-global-ctrls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cs-on-led {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid #303746;
+  background: #1b202a;
+  color: #64748b;
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.cs-on-led.on {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+}
+
+.cs-range-box,
+.cs-track-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.cs-num-input {
+  width: 42px;
+  height: 24px;
+  background: #101319;
+  border: 1px solid #2e3545;
+  border-radius: 4px;
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  padding: 0 3px;
+}
+
+.cs-num-input.wide {
+  width: 58px;
+}
+
+.cs-track-select {
+  height: 24px;
+  max-width: 105px;
+  background: #101319;
+  border: 1px solid #2e3545;
+  border-radius: 4px;
+  color: #f1f5f9;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+}
+
+.cs-micro-lbl {
+  font-size: 8px;
+  font-weight: 700;
+  color: #7c8596;
+  letter-spacing: 0.04em;
+}
+
+.cs-body {
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cs-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #12151c;
+  border: 1px solid #262c38;
+  border-radius: 5px;
+  padding: 5px 8px;
+}
+
+.cs-file-lbl {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.cs-file-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cs-btn-sm {
+  border: 1px solid #2e3646;
+  background: #1b202b;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cs-btn-sm:hover {
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+.cs-btn-sm.accent {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.cs-grid-2 {
+  display: grid;
+  grid-template-columns: 0.92fr 1.18fr;
+  gap: 8px;
+}
+
+.cs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cs-card {
+  background: #13161e;
+  border: 1px solid #262c38;
+  border-radius: 6px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cs-card-hdr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cs-card-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+}
+
+.cs-sync-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.cs-check-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+}
+
+.cs-check-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cs-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: #b4bcc9;
+  cursor: pointer;
+}
+
+.cs-inline-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.cs-select {
+  background: #0e1117;
+  border: 1px solid #2c3342;
+  border-radius: 4px;
+  color: #f1f5f9;
+  font-size: 10.5px;
+  padding: 3px 6px;
+}
+
+.cs-playback-row,
+.cs-stretch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cs-knobs-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.cs-knobs-row.six {
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.cs-mode-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 115px;
+}
+
+.cs-bpm-fit-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 2px;
+  border-top: 1px solid #212632;
+}
+
+.cs-mini-chip {
+  border: 1px solid #2b3242;
+  background: #191e28;
+  color: #9ca3af;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.cs-mini-chip:hover {
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+.cs-mini-chip.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.cs-mini-chip.fit {
+  border-color: rgba(16, 185, 129, 0.5);
+  color: #6ee7b7;
+}
+
+.cs-fit-bpm-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.cs-wave-wrap {
+  position: relative;
+  background: #0e1117;
+  border: 1px solid #262c38;
+  border-radius: 6px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cs-wave-overlay {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cs-wave-meta {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: rgba(203, 213, 225, 0.72);
+}
+
+.cs-wave-btns {
+  display: flex;
+  gap: 4px;
+  pointer-events: all;
+}
+
+.cs-btn-xs {
+  border: 1px solid #323b4c;
+  background: rgba(17, 21, 29, 0.85);
+  color: #cbd5e1;
+  font-size: 9px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.cs-btn-xs:hover {
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+.cs-wave-canvas {
+  width: 100%;
+  height: 96px;
+  display: block;
+}
+
+.cs-wave-scroll {
+  width: 100%;
+  height: 10px;
+  accent-color: #38bdf8;
+  background: #12151c;
+}
+
+.cs-stage-placeholder {
+  padding: 28px 20px;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.cs-stage-placeholder b {
+  color: #38bdf8;
+  font-size: 13px;
+}
+
+/* === CHANNEL SETTINGS TAB 2 (ENVELOPE / LFO / FILTER / ROOT NOTE) === */
+.cs-env-subtabs {
+  display: flex;
+  gap: 4px;
+  background: #11141a;
+  border: 1px solid #262c38;
+  border-radius: 5px;
+  padding: 2px;
+}
+
+.cs-subtab-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: #8b94a3;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.cs-subtab-btn:hover {
+  color: #f1f5f9;
+}
+
+.cs-subtab-btn.active {
+  background: #252c3a;
+  color: #38bdf8;
+}
+
+.cs-subtab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #10b981;
+}
+
+.cs-env-grid {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 0.72fr;
+  gap: 8px;
+}
+
+.cs-env-canvas {
+  width: 100%;
+  height: 68px;
+  border-radius: 4px;
+  border: 1px solid #242a36;
+  display: block;
+}
+
+.cs-lfo-shapes {
+  display: flex;
+  gap: 2px;
+}
+
+.cs-filter-card {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cs-filter-card .cs-select {
+  width: 100%;
+}
+
+.cs-root-card {
+  gap: 6px;
+}
+
+.cs-root-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cs-root-fine {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-size: 9.5px;
+  color: #94a3b8;
+}
+
+.cs-root-fine input[type='range'] {
+  width: 78px;
+  accent-color: #38bdf8;
+}
+
+.cs-piano-strip {
+  display: flex;
+  height: 44px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid #2a3140;
+}
+
+.cs-piano-cell {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.cs-w-key {
+  width: 100%;
+  height: 100%;
+  background: #cbd5e1;
+  border: none;
+  border-right: 1px solid #1e2430;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 0 2px;
+  font-size: 7.5px;
+  font-weight: 800;
+  color: #334155;
+}
+
+.cs-w-key:hover {
+  background: #e2e8f0;
+}
+
+.cs-w-key.root {
+  background: #38bdf8;
+  color: #082f49;
+}
+
+.cs-b-key {
+  position: absolute;
+  top: 0;
+  right: -34%;
+  width: 68%;
+  height: 60%;
+  background: #141821;
+  border: 1px solid #0b0e14;
+  border-radius: 0 0 2px 2px;
+  cursor: pointer;
+  z-index: 2;
+  padding: 0;
+}
+
+.cs-b-key:hover {
+  background: #2b3344;
+}
+
+.cs-b-key.root {
+  background: #0284c7;
+  border-color: #7dd3fc;
+}
+
+/* === CHANNEL SETTINGS TAB 3 (MISC / CUT / ARP / ECHO) === */
+.cs-misc-top-grid {
+  display: grid;
+  grid-template-columns: 1.15fr 0.95fr 0.95fr 0.95fr;
+  gap: 7px;
+}
+
+.cs-misc-mid-grid {
+  display: grid;
+  grid-template-columns: 0.56fr 1.14fr 1.3fr;
+  gap: 7px;
+}
+
+.cs-knobs-row.four,
+.cs-knobs-row.three {
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.cs-misc-inline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cs-num-input.narrow {
+  width: 36px;
+  height: 21px;
+  font-size: 10px;
+}
+
+.cs-track-mid {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9px;
+  color: #94a3b8;
+}
+
+.cs-track-mid input[type='range'] {
+  flex: 1;
+  min-width: 0;
+  accent-color: #f59e0b;
+}
+
+.cs-group-card {
+  justify-content: space-between;
+}
+
+.cs-cut-self-btn {
+  width: 100%;
+  border: 1px solid #303746;
+  background: #1a1f2a;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 5px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.cs-cut-self-btn:hover {
+  border-color: #38bdf8;
+  color: #fff;
+}
+
+.cs-cut-self-btn.active {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: #f59e0b;
+  color: #fde68a;
+}
+
+.cs-arp-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cs-arp-right {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.cs-arp-right .cs-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.cs-echo-bot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 3px;
+  border-top: 1px solid #212632;
+}

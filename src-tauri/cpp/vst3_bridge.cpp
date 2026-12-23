@@ -73,6 +73,7 @@ public:
 
     // Last Touched для Advanced Inspector
     std::atomic<uint32_t> lastTouchedSeq{0};
+    std::atomic<bool> latencyDirty{false};
     std::atomic<ParamID> lastTouchedId{0};
     std::atomic<double> lastTouchedVal{0.0};
 
@@ -109,7 +110,12 @@ public:
     }
 
     tresult PLUGIN_API endEdit(ParamID /*id*/) override { return kResultOk; }
-    tresult PLUGIN_API restartComponent(int32 /*flags*/) override { return kResultOk; }
+    tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (flags & kLatencyChanged) {
+            latencyDirty.store(true, std::memory_order_release);
+        }
+        return kResultOk;
+    }
 
 private:
     std::atomic<uint32_t> refCount{1};
@@ -757,4 +763,14 @@ void aura_vst3_sync_gui_params(AuraVst3Handle* handle) {
         handle->controller->setParamNormalized(latest[i].id, latest[i].value);
     }
     g_auraInHostParamSync = false;
+}
+
+uint32_t aura_vst3_get_latency(AuraVst3Handle* handle) {
+    if (!handle || !handle->processor) return 0;
+    return handle->processor->getLatencySamples();
+}
+
+bool aura_vst3_take_latency_dirty(AuraVst3Handle* handle) {
+    if (!handle || !handle->compHandler) return false;
+    return handle->compHandler->latencyDirty.exchange(false, std::memory_order_acq_rel);
 }

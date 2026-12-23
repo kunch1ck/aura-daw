@@ -1,6 +1,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use super::clap_ffi::{ClapEventNote, CLAP_EVENT_NOTE_ON};
 use super::clap_host::DiscoveredPlugin;
@@ -49,6 +51,8 @@ unsafe extern "C" {
         out_has_audio_in: *mut bool,
         out_has_audio_out: *mut bool,
     ) -> *mut AuraVst3Handle;
+    fn aura_vst3_get_latency(handle: *mut AuraVst3Handle) -> u32;
+    fn aura_vst3_take_latency_dirty(handle: *mut AuraVst3Handle) -> bool;
     fn aura_vst3_process(
         handle: *mut AuraVst3Handle,
         in_l: *const f32,
@@ -181,6 +185,7 @@ pub struct Vst3AudioProcessor {
     pub instance_id: u64,
     pub is_instrument: bool,
     pub bypass: bool,
+    pub latency_samples: Arc<AtomicU32>,
     pub has_audio_in: bool,
     handle: *mut AuraVst3Handle,
     pub in_l: Vec<f32>,
@@ -195,6 +200,14 @@ pub struct Vst3AudioProcessor {
 unsafe impl Send for Vst3AudioProcessor {}
 
 impl Vst3AudioProcessor {
+    pub fn latency_samples(&self) -> u32 {
+        self.latency_samples.load(Ordering::Relaxed)
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
     pub fn set_param_rt(&mut self, param_id: u32, value: f64) {
         if self.handle.is_null() {
             return;
@@ -298,21 +311,31 @@ unsafe fn on_win32_resize_vst3(ctx: *mut c_void, width: u32, height: u32) {
 
 pub struct Vst3MainPlugin {
     pub name: String,
+    pub latency_samples: Arc<AtomicU32>,
     handle: *mut AuraVst3Handle,
     gui_box: Box<Vst3GuiBox>,
     gui_created: bool,
     win_cb_box: Option<Box<WindowCallbackData>>,
+    latency_poll_tick: u32,
     last_polled_seq: u32,
 }
 
 impl Vst3MainPlugin {
-    pub fn tick_main_thread(&self) {
+    pub fn tick_main_thread(&mut self) {
         if !self.handle.is_null() {
             unsafe {
                 aura_vst3_sync_gui_params(self.handle);
             }
+            self.latency_poll_tick = self.latency_poll_tick.wrapping_add(1);
+            if unsafe { aura_vst3_take_latency_dirty(self.handle) }
+                || (self.latency_poll_tick % 32 == 0)
+            {
+                let lat = unsafe { aura_vst3_get_latency(self.handle) };
+                self.latency_samples.store(lat, Ordering::Relaxed);
+            }
         }
     }
+
     pub fn load_on_main_thread(
         instance_id: u64,
         path: &str,
@@ -341,10 +364,14 @@ impl Vst3MainPlugin {
             return Err(format!("Не удалось загрузить VST3 плагин «{name}»"));
         }
 
+        let init_lat = unsafe { aura_vst3_get_latency(handle) };
+        let latency_samples = Arc::new(AtomicU32::new(init_lat));
+
         let proc_handle = Vst3AudioProcessor {
             instance_id,
             is_instrument,
             bypass: false,
+            latency_samples: Arc::clone(&latency_samples),
             has_audio_in: has_in,
             handle,
             in_l: vec![0.0; MAX_FRAMES],
@@ -363,6 +390,7 @@ impl Vst3MainPlugin {
 
         let main_plugin = Self {
             name: name.to_string(),
+            latency_samples,
             handle,
             gui_box: Box::new(Vst3GuiBox {
                 handle,
@@ -371,6 +399,7 @@ impl Vst3MainPlugin {
             }),
             gui_created: false,
             win_cb_box: None,
+            latency_poll_tick: 0,
             last_polled_seq: 0,
         };
 
@@ -475,14 +504,24 @@ impl Vst3MainPlugin {
         if self.handle.is_null() || data.is_empty() {
             return false;
         }
-        unsafe { aura_vst3_set_state(self.handle, data.as_ptr(), data.len() as i32) }
+        let ok = unsafe { aura_vst3_set_state(self.handle, data.as_ptr(), data.len() as i32) };
+        if ok {
+            let lat = unsafe { aura_vst3_get_latency(self.handle) };
+            self.latency_samples.store(lat, Ordering::Relaxed);
+        }
+        ok
     }
 
     pub fn set_sample_rate(&self, sample_rate: u32) -> bool {
         if self.handle.is_null() {
             return false;
         }
-        unsafe { aura_vst3_set_sample_rate(self.handle, sample_rate as f64) }
+        let ok = unsafe { aura_vst3_set_sample_rate(self.handle, sample_rate as f64) };
+        if ok {
+            let lat = unsafe { aura_vst3_get_latency(self.handle) };
+            self.latency_samples.store(lat, Ordering::Relaxed);
+        }
+        ok
     }
 
     pub fn shutdown_on_main_thread(mut self) {
