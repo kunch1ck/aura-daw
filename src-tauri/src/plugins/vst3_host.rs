@@ -8,7 +8,7 @@ use super::clap_ffi::{ClapEventNote, CLAP_EVENT_NOTE_ON};
 use super::clap_host::DiscoveredPlugin;
 use super::win32_window::{
     create_plugin_window, destroy_plugin_window, resize_client_area, show_plugin_window, Hwnd,
-    WindowCallbackData,
+    PluginGuiInfo, WindowCallbackData,
 };
 
 const MAX_FRAMES: usize = 4096;
@@ -193,7 +193,7 @@ pub struct Vst3AudioProcessor {
     pub out_l: Vec<f32>,
     pub out_r: Vec<f32>,
     note_scratch: [AuraVst3NoteEvent; 64],
-    last_sent_params: [(u32, f64); 16],
+    last_sent_params: [(u32, f64); 64],
     last_sent_count: usize,
 }
 
@@ -225,7 +225,7 @@ impl Vst3AudioProcessor {
                 return;
             }
         }
-        if self.last_sent_count < 16 {
+        if self.last_sent_count < 64 {
             self.last_sent_params[self.last_sent_count] = (param_id, v);
             self.last_sent_count += 1;
         }
@@ -310,11 +310,15 @@ unsafe fn on_win32_resize_vst3(ctx: *mut c_void, width: u32, height: u32) {
 }
 
 pub struct Vst3MainPlugin {
+    pub instance_id: u64,
     pub name: String,
+    pub is_instrument: bool,
     pub latency_samples: Arc<AtomicU32>,
     handle: *mut AuraVst3Handle,
     gui_box: Box<Vst3GuiBox>,
     gui_created: bool,
+    last_w: u32,
+    last_h: u32,
     win_cb_box: Option<Box<WindowCallbackData>>,
     latency_poll_tick: u32,
     last_polled_seq: u32,
@@ -384,12 +388,14 @@ impl Vst3MainPlugin {
                 key: 60,
                 velocity: 0.0,
             }; 64],
-            last_sent_params: [(0, -1.0); 16],
+            last_sent_params: [(0, -1.0); 64],
             last_sent_count: 0,
         };
 
         let main_plugin = Self {
+            instance_id,
             name: name.to_string(),
+            is_instrument,
             latency_samples,
             handle,
             gui_box: Box::new(Vst3GuiBox {
@@ -398,6 +404,8 @@ impl Vst3MainPlugin {
                 resizable: false,
             }),
             gui_created: false,
+            last_w: 800,
+            last_h: 520,
             win_cb_box: None,
             latency_poll_tick: 0,
             last_polled_seq: 0,
@@ -440,10 +448,17 @@ impl Vst3MainPlugin {
         Some((param_id, clean_name, val))
     }
 
-    pub fn open_gui(&mut self) -> Result<(), String> {
+    pub fn open_gui(&mut self) -> Result<PluginGuiInfo, String> {
         if self.gui_created && !self.gui_box.hwnd.is_null() {
             show_plugin_window(self.gui_box.hwnd);
-            return Ok(());
+            return Ok(PluginGuiInfo {
+                instance_id: self.instance_id,
+                name: self.name.clone(),
+                width: self.last_w,
+                height: self.last_h,
+                resizable: self.gui_box.resizable,
+                is_instrument: self.is_instrument,
+            });
         }
 
         let cb_data = Box::new(WindowCallbackData::new(
@@ -451,7 +466,8 @@ impl Vst3MainPlugin {
             on_win32_resize_vst3,
         ));
 
-        let (hwnd, cb_box) = create_plugin_window(&self.name, 800, 520, true, cb_data);
+        let (hwnd, cb_box) =
+            create_plugin_window(self.instance_id, &self.name, 800, 520, true, cb_data);
         self.gui_box.hwnd = hwnd;
         self.win_cb_box = Some(cb_box);
 
@@ -479,10 +495,19 @@ impl Vst3MainPlugin {
         }
 
         self.gui_box.resizable = resizable;
-        resize_client_area(hwnd, w, h, resizable);
+        self.last_w = w.max(200);
+        self.last_h = h.max(120);
+        resize_client_area(hwnd, self.last_w, self.last_h, resizable);
         show_plugin_window(hwnd);
         self.gui_created = true;
-        Ok(())
+        Ok(PluginGuiInfo {
+            instance_id: self.instance_id,
+            name: self.name.clone(),
+            width: self.last_w,
+            height: self.last_h,
+            resizable,
+            is_instrument: self.is_instrument,
+        })
     }
 
     pub fn get_state(&self) -> Option<Vec<u8>> {

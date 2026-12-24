@@ -563,8 +563,54 @@ export interface AudioPreview {
   peaks_rms: number[];
 }
 
-export type PanelId = 'playlist' | 'matrix' | 'pianoroll' | 'mixer' | 'audio';
+export type PanelId = 'playlist' | 'matrix' | 'pianoroll' | 'mixer' | 'plugins' | 'audio';
 
+export interface MidiStatus {
+  available_ports: string[];
+  selected_port: string | null;
+  active_channel: number;
+  typing_enabled: boolean;
+  typing_octave: number;
+  activity_seq: number;
+  last_event: string;
+}
+
+export interface PluginGuiInfo {
+  instance_id: number;
+  name: string;
+  width: number;
+  height: number;
+  resizable: boolean;
+  is_instrument: boolean;
+}
+
+export interface OpenPluginTab extends PluginGuiInfo {
+  docked: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  zIndex: number;
+  isMinimized: boolean;
+}
+
+export interface RectDto {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PluginViewportLayout {
+  instance_id: number;
+  visible: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z_order: number;
+  occluders: RectDto[];
+}
 export interface PanelConfig {
   id: PanelId;
   title: string;

@@ -1077,11 +1077,11 @@ impl ChannelDsp {
             }
             BuiltinSource::Sampler => {
                 let Some(smp) = sample else {
-                    return (l, r);
+                    return self.apply_echo_fat(l, r, sample_rate);
                 };
                 let len = smp.left.len().min(smp.right.len());
                 if len == 0 {
-                    return (l, r);
+                    return self.apply_echo_fat(l, r, sample_rate);
                 }
 
                 let pb_s = ((self.sample_settings.playback_start.clamp(0.0, 0.99) as f64)
@@ -1112,26 +1112,31 @@ impl ChannelDsp {
                     {
                         let v = &mut self.voices[sv_idx];
                         if v.active {
-                            v.pitch_ratio += (v.target_pitch_ratio - v.pitch_ratio) * (slide_coeff as f64);
+                            v.pitch_ratio +=
+                                (v.target_pitch_ratio - v.pitch_ratio) * (slide_coeff as f64);
                             let amp_env = if v.fast_cut {
                                 v.env *= 0.985;
                                 if v.env < 0.001 {
                                     v.active = false;
-                                    return (l, r);
+                                    return self.apply_echo_fat(l, r, sample_rate);
                                 }
                                 v.env
                             } else if ins.vol_env.env.enabled {
                                 let e = v.vol_env.step(&ins.vol_env.env, sample_rate, bpm);
                                 if v.vol_env.stage == EnvStage::Done {
                                     v.active = false;
-                                    return (l, r);
+                                    v.last_l = 0.0;
+                                    v.last_r = 0.0;
+                                    return self.apply_echo_fat(l, r, sample_rate);
                                 }
                                 e
                             } else if v.releasing || v.force_fade {
                                 v.env *= 1.0 - (24.0 / sample_rate);
                                 if v.env < 0.001 {
                                     v.active = false;
-                                    return (l, r);
+                                    v.last_l = 0.0;
+                                    v.last_r = 0.0;
+                                    return self.apply_echo_fat(l, r, sample_rate);
                                 }
                                 v.env
                             } else {
@@ -1140,22 +1145,51 @@ impl ChannelDsp {
 
                             let kd = ((v.key as f32 - m.track_mid as f32) / 36.0).clamp(-1.0, 1.0);
                             let vlfo = v.vol_lfo.step(&ins.vol_env.lfo, sample_rate, bpm);
-                            let pan_mod = (m.level_pan
-                                + kd * m.track_pan
-                                + v.pan_lfo.step(&ins.pan_env.lfo, sample_rate, bpm))
-                            .clamp(-1.0, 1.0);
+                            let pan_e = if ins.pan_env.env.enabled {
+                                (v.pan_env.step(&ins.pan_env.env, sample_rate, bpm) - 0.5) * 2.0
+                            } else {
+                                0.0
+                            };
+                            let pan_mod = (pan_e
+                                + v.pan_lfo.step(&ins.pan_env.lfo, sample_rate, bpm)
+                                + m.level_pan
+                                + kd * m.track_pan)
+                                .clamp(-1.0, 1.0);
+                            let mx_e = if ins.mod_x_env.env.enabled {
+                                v.mod_x_env.step(&ins.mod_x_env.env, sample_rate, bpm)
+                                    * ((ins.mod_x_env.env.amount - 0.5) * 2.0)
+                            } else {
+                                0.0
+                            };
+                            let my_e = if ins.mod_y_env.env.enabled {
+                                v.mod_y_env.step(&ins.mod_y_env.env, sample_rate, bpm)
+                                    * ((ins.mod_y_env.env.amount - 0.5) * 2.0)
+                            } else {
+                                0.0
+                            };
                             let cut_eff = (ins.mod_x
+                                + mx_e
+                                + v.mod_x_lfo.step(&ins.mod_x_env.lfo, sample_rate, bpm)
                                 + m.level_mod_x
-                                + kd * m.track_mod_x
-                                + v.mod_x_lfo.step(&ins.mod_x_env.lfo, sample_rate, bpm))
-                            .clamp(0.0, 1.0);
+                                + kd * m.track_mod_x)
+                                .clamp(0.0, 1.0);
                             let res_eff = (ins.mod_y
+                                + my_e
+                                + v.mod_y_lfo.step(&ins.mod_y_env.lfo, sample_rate, bpm)
                                 + m.level_mod_y
-                                + kd * m.track_mod_y
-                                + v.mod_y_lfo.step(&ins.mod_y_env.lfo, sample_rate, bpm))
-                            .clamp(0.0, 0.96);
+                                + kd * m.track_mod_y)
+                                .clamp(0.0, 0.96);
 
-                            let full_pitch = v.pitch_ratio * stretch_pitch;
+                            let p_e = if ins.pitch_env.env.enabled {
+                                v.pitch_env.step(&ins.pitch_env.env, sample_rate, bpm)
+                                    * ((ins.pitch_env.env.amount - 0.5) * 2.0)
+                            } else {
+                                0.0
+                            };
+                            let p_lfo = v.pitch_lfo.step(&ins.pitch_env.lfo, sample_rate, bpm);
+                            let env_pitch_mult = 2.0_f64.powf((p_e + p_lfo) as f64);
+                            let full_pitch = v.pitch_ratio * stretch_pitch * env_pitch_mult;
+
                             let preserve_formants =
                                 self.sample_settings.stretch_mode == TimeStretchMode::StretchPro;
                             if v.sample_pos < 0.0 {
@@ -1189,7 +1223,9 @@ impl ChannelDsp {
                                 );
                                 if got == 0 {
                                     v.active = false;
-                                    return (l, r);
+                                    v.last_l = 0.0;
+                                    v.last_r = 0.0;
+                                    return self.apply_echo_fat(l, r, sample_rate);
                                 }
                                 self.stretch_cache_idx = 0;
                                 self.stretch_cache_len = got;
@@ -1211,6 +1247,13 @@ impl ChannelDsp {
                             let vr = fr * pa.sin() * 1.414;
                             v.last_l = vl;
                             v.last_r = vr;
+                            self.global_lfo_phases = [
+                                v.vol_lfo.phase,
+                                v.pan_lfo.phase,
+                                v.mod_x_lfo.phase,
+                                v.mod_y_lfo.phase,
+                                v.pitch_lfo.phase,
+                            ];
                             return self.apply_echo_fat(l + vl, r + vr, sample_rate);
                         }
                     }

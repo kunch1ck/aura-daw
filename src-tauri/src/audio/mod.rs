@@ -4,6 +4,7 @@ pub mod decoder;
 pub mod dsp_test;
 pub mod engine;
 pub mod fft;
+pub mod midi;
 pub mod modulation;
 pub mod protocol;
 pub mod recorder;

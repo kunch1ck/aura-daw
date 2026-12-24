@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use super::clap_ffi::*;
 use super::win32_window::{
     create_plugin_window, destroy_plugin_window, hide_plugin_window, resize_client_area,
-    show_plugin_window, GetCurrentThreadId, Hwnd, WindowCallbackData,
+    show_plugin_window, GetCurrentThreadId, Hwnd, PluginGuiInfo, WindowCallbackData,
 };
 
 const MAX_FRAMES: usize = 4096;
-const MAX_INPUT_EVENT_PTRS: usize = 80;
+const MAX_INPUT_EVENT_PTRS: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredPlugin {
@@ -348,9 +348,9 @@ pub struct ClapAudioProcessor {
     needs_restart: *const AtomicBool,
     host_box_ptr: *mut ClapHostBox,
     param_ranges: Vec<(u32, f64, f64, *mut c_void)>,
-    pending_param_events: [ClapEventParamValue; 16],
+    pending_param_events: [ClapEventParamValue; 64],
     pending_param_count: usize,
-    last_sent_params: [(u32, f64); 16],
+    last_sent_params: [(u32, f64); 64],
     last_sent_count: usize,
     is_processing: bool,
     pub in_l: Vec<f32>,
@@ -438,7 +438,7 @@ impl ClapAudioProcessor {
             .iter()
             .any(|x| x.0 == param_id)
         {
-            if self.last_sent_count < 16 {
+            if self.last_sent_count < 64 {
                 self.last_sent_params[self.last_sent_count] = (param_id, norm);
                 self.last_sent_count += 1;
             }
@@ -702,6 +702,8 @@ pub struct MainThreadPlugin {
     pub host_box: Box<ClapHostBox>,
     pub plugin: *const ClapPlugin,
     pub gui_created: bool,
+    pub last_w: u32,
+    pub last_h: u32,
     pub win_cb_box: Option<Box<WindowCallbackData>>,
     pub last_polled_param_seq: u32,
     pub latency_samples: Arc<AtomicU32>,
@@ -740,7 +742,7 @@ impl MainThreadPlugin {
                 .unwrap_or(ptr::null());
             if !params.is_null() {
                 if let (Some(cnt_fn), Some(info_fn)) = ((*params).count, (*params).get_info) {
-                    let cnt = cnt_fn(self.plugin).min(1024);
+                    let cnt = cnt_fn(self.plugin).min(4096);
                     for i in 0..cnt {
                         let mut info: ClapParamInfo = std::mem::zeroed();
                         if info_fn(self.plugin, i, &mut info) && info.id == pid {
@@ -884,14 +886,14 @@ impl MainThreadPlugin {
                 }
             }
 
-            // Читаем диапазоны параметров clap.params (до 512 параметров)
+            // Читаем диапазоны параметров clap.params (до 4096 параметров)
             let mut param_ranges = Vec::new();
             if let Some(get_ext) = (*plugin).get_extension {
                 let params_id = CString::new("clap.params").unwrap();
                 let params = get_ext(plugin, params_id.as_ptr()) as *const ClapPluginParams;
                 if !params.is_null() {
                     if let (Some(cnt_fn), Some(info_fn)) = ((*params).count, (*params).get_info) {
-                        let cnt = cnt_fn(plugin).min(512);
+                        let cnt = cnt_fn(plugin).min(4096);
                         param_ranges.reserve(cnt as usize);
                         for i in 0..cnt {
                             let mut info: ClapParamInfo = std::mem::zeroed();
@@ -952,9 +954,9 @@ impl MainThreadPlugin {
                 needs_restart: &host_box.needs_restart as *const AtomicBool,
                 host_box_ptr,
                 param_ranges,
-                pending_param_events: [zero_ev; 16],
+                pending_param_events: [zero_ev; 64],
                 pending_param_count: 0,
-                last_sent_params: [(0, -1.0); 16],
+                last_sent_params: [(0, -1.0); 64],
                 last_sent_count: 0,
                 is_processing: false,
                 in_l: vec![0.0; MAX_FRAMES],
@@ -974,6 +976,8 @@ impl MainThreadPlugin {
                 host_box,
                 plugin,
                 gui_created: false,
+                last_w: 800,
+                last_h: 520,
                 win_cb_box: None,
                 last_polled_param_seq: 0,
                 latency_samples,
@@ -985,11 +989,18 @@ impl MainThreadPlugin {
         }
     }
 
-    pub fn open_gui(&mut self) -> Result<(), String> {
+    pub fn open_gui(&mut self) -> Result<PluginGuiInfo, String> {
         unsafe {
             if self.gui_created && !self.host_box.hwnd.is_null() {
                 show_plugin_window(self.host_box.hwnd);
-                return Ok(());
+                return Ok(PluginGuiInfo {
+                    instance_id: self.instance_id,
+                    name: self.name.clone(),
+                    width: self.last_w,
+                    height: self.last_h,
+                    resizable: self.host_box.resizable,
+                    is_instrument: self.is_instrument,
+                });
             }
 
             let gui_id = CString::new("clap.gui").unwrap();
@@ -1027,14 +1038,22 @@ impl MainThreadPlugin {
                     .map(|f| f(self.plugin))
                     .unwrap_or(false);
                 self.host_box.resizable = resizable;
+                self.last_w = w.max(200);
+                self.last_h = h.max(120);
 
                 let cb_data = Box::new(WindowCallbackData::new(
                     &mut *self.host_box as *mut ClapHostBox as *mut c_void,
                     on_win32_resize,
                 ));
 
-                let (hwnd, cb_box) =
-                    create_plugin_window(&self.name, w, h, resizable, cb_data);
+                let (hwnd, cb_box) = create_plugin_window(
+                    self.instance_id,
+                    &self.name,
+                    self.last_w,
+                    self.last_h,
+                    resizable,
+                    cb_data,
+                );
                 self.host_box.hwnd = hwnd;
                 self.win_cb_box = Some(cb_box);
 
@@ -1050,7 +1069,14 @@ impl MainThreadPlugin {
                 }
                 show_plugin_window(hwnd);
                 self.gui_created = true;
-                return Ok(());
+                return Ok(PluginGuiInfo {
+                    instance_id: self.instance_id,
+                    name: self.name.clone(),
+                    width: self.last_w,
+                    height: self.last_h,
+                    resizable,
+                    is_instrument: self.is_instrument,
+                });
             }
 
             // Запасной вариант: если плагин поддерживает только floating окно
@@ -1068,7 +1094,14 @@ impl MainThreadPlugin {
                         let _ = show_fn(self.plugin);
                     }
                     self.gui_created = true;
-                    return Ok(());
+                    return Ok(PluginGuiInfo {
+                        instance_id: self.instance_id,
+                        name: self.name.clone(),
+                        width: 800,
+                        height: 520,
+                        resizable: true,
+                        is_instrument: self.is_instrument,
+                    });
                 }
             }
 

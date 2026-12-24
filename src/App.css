@@ -5525,3 +5525,183 @@ body {
   padding-top: 3px;
   border-top: 1px solid #212632;
 }
+
+/* === TOPBAR TYPING PIANO & MIDI LED === */
+.tb-piano-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: #0d1016;
+  border: 1px solid #242a36;
+  border-radius: 5px;
+  padding: 1px 4px 1px 2px;
+}
+
+.tb-t-btn.piano-tog {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.tb-t-btn.piano-tog.active {
+  background: rgba(168, 85, 247, 0.22);
+  border-color: #a855f7;
+  color: #f3e8ff;
+}
+
+.tb-oct-btn {
+  width: 15px;
+  height: 20px;
+  border: none;
+  background: transparent;
+  color: #8b94a3;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  border-radius: 3px;
+  padding: 0;
+}
+
+.tb-oct-btn:hover {
+  background: #232834;
+  color: #f8fafc;
+}
+
+.tb-oct-lbl {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+  min-width: 17px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.tb-midi-led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2b3240;
+  margin-left: 2px;
+  transition: background-color 0.05s ease, box-shadow 0.05s ease;
+}
+
+.tb-midi-led.hot {
+  background: #22c55e;
+  box-shadow: 0 0 8px #22c55e;
+}
+
+/* === IN-APP PLUGIN HOST WINDOW & TABS === */
+.phw-window {
+  background: #12151c;
+}
+
+.phw-titlebar {
+  height: 30px;
+  gap: 8px;
+}
+
+.phw-tabs-bar {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.phw-tabs-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.phw-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px 0 7px;
+  background: #141821;
+  border: 1px solid #262c38;
+  border-radius: 4px;
+  color: #94a3b8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 170px;
+}
+
+.phw-tab:hover {
+  border-color: #3a4354;
+  color: #e2e8f0;
+}
+
+.phw-tab.active {
+  background: #242c3b;
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.phw-tab-icon {
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.phw-tab-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.phw-tab-btn {
+  border: none;
+  background: transparent;
+  color: #6b7280;
+  font-size: 9.5px;
+  padding: 0 2px;
+  border-radius: 3px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.phw-tab-btn:hover {
+  color: #38bdf8;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.phw-tab-btn.close:hover {
+  color: #f87171;
+}
+
+.phw-viewport {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: #0d1016;
+  overflow: hidden;
+}
+
+.phw-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.phw-placeholder small {
+  font-size: 10px;
+  color: #475569;
+  font-weight: 500;
+}

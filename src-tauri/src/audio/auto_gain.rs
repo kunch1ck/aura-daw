@@ -127,7 +127,7 @@ impl AutoGainTracker {
         if frames == 0 {
             return (0.0, 0.0, 0.01);
         }
-        let sr = sample_rate.max(44100.0);
+        let sr = sample_rate.max(8000.0);
         let dt = frames as f32 / sr;
         let lp_c = 1.0 - (-TAU * 180.0 / sr).exp();
         let hp_c = (-TAU * 2200.0 / sr).exp();

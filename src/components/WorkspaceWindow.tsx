@@ -119,12 +119,15 @@ export function WorkspaceWindow({
 
   return (
     <section
+      data-ws-window={config.id}
+      data-ws-z={config.zIndex}
       className={`ws-window floating ${isFocused ? 'focused' : ''} ${
         config.isMaximized ? 'maximized' : ''
       }`}
       style={style}
       onMouseDownCapture={() => onFocus(config.id)}
     >
+
       <div
         className="ws-titlebar"
         onMouseDown={startDrag}

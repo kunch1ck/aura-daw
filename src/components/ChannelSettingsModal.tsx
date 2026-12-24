@@ -206,16 +206,36 @@ export function ChannelSettingsModal({
     };
   }, [target?.kind, filePath]);
 
+const flushPendingCommit = () => {
+    if (commitTimerRef.current !== null) {
+      window.clearTimeout(commitTimerRef.current);
+      commitTimerRef.current = null;
+    }
+    if (pendingCommitRef.current && target) {
+      const { s, m } = pendingCommitRef.current;
+      pendingCommitRef.current = null;
+      if (target.kind === 'channel') {
+        onUpdateChannelSampleSettings(target.channelId, s, m);
+      } else {
+        onUpdateAudioClipSettings(target.clipId, s, m, true);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        flushPendingCommit();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      flushPendingCommit();
+    };
   }, [target, onClose]);
 
   const peaksMin = clipObj?.peaks_min?.length
@@ -459,7 +479,14 @@ useEffect(() => {
           <span className="cs-mixer-tag">({mixerObj?.name ?? 'Master'})</span>
         </div>
 
-        <button className="ws-btn close" onClick={onClose} title="Закрыть (Esc)">
+        <button
+          className="ws-btn close"
+          onClick={() => {
+            flushPendingCommit();
+            onClose();
+          }}
+          title="Закрыть (Esc)"
+        >
           ✕
         </button>
       </div>

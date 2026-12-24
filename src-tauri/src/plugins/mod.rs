@@ -184,7 +184,7 @@ impl AnyMainPlugin {
         }
     }
 
-    pub fn open_gui(&mut self) -> Result<(), String> {
+    pub fn open_gui(&mut self) -> Result<win32_window::PluginGuiInfo, String> {
         match self {
             AnyMainPlugin::Clap(m) => m.open_gui(),
             AnyMainPlugin::Vst3(m) => m.open_gui(),

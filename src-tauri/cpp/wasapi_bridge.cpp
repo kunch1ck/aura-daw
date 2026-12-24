@@ -24,8 +24,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -631,12 +633,23 @@ AuraWasapiDevice* aura_wasapi_start_render(
     }
 
     struct StartSync {
-        std::atomic<bool> ready{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool ready = false;
         bool ok = false;
         uint32_t sr = 48000;
         uint32_t buf_frames = 480;
         uint32_t min_hw = 480;
         char err[256]{};
+
+        void notify_done(bool success) {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                ok = success;
+                ready = true;
+            }
+            cv.notify_one();
+        }
     };
 
     auto sync = std::make_shared<StartSync>();
@@ -648,8 +661,7 @@ AuraWasapiDevice* aura_wasapi_start_render(
 
         auto fail = [&](const char* msg, HRESULT hr = S_OK) {
             write_err(sync->err, sizeof(sync->err), msg, hr);
-            sync->ok = false;
-            sync->ready.store(true, std::memory_order_release);
+            sync->notify_done(false);
         };
 
         IMMDeviceEnumerator* enumerator = nullptr;
@@ -843,8 +855,7 @@ AuraWasapiDevice* aura_wasapi_start_render(
         sync->sr = sr;
         sync->buf_frames = use_excl ? bufFrames : std::min(period_frames, bufFrames);
         sync->min_hw = min_hw;
-        sync->ok = true;
-        sync->ready.store(true, std::memory_order_release);
+        sync->notify_done(true);
 
         DWORD taskIdx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
@@ -894,8 +905,9 @@ AuraWasapiDevice* aura_wasapi_start_render(
         ac->Release();
     });
 
-    while (!sync->ready.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
+    {
+        std::unique_lock<std::mutex> lk(sync->mtx);
+        sync->cv.wait(lk, [&]() { return sync->ready; });
     }
 
     if (!sync->ok) {
@@ -932,12 +944,23 @@ AuraWasapiDevice* aura_wasapi_start_capture(
     }
 
     struct StartSync {
-        std::atomic<bool> ready{false};
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool ready = false;
         bool ok = false;
         uint32_t sr = 48000;
         uint32_t buf_frames = 480;
         uint32_t min_hw = 480;
         char err[256]{};
+
+        void notify_done(bool success) {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                ok = success;
+                ready = true;
+            }
+            cv.notify_one();
+        }
     };
 
     auto sync = std::make_shared<StartSync>();
@@ -949,8 +972,7 @@ AuraWasapiDevice* aura_wasapi_start_capture(
 
         auto fail = [&](const char* msg, HRESULT hr = S_OK) {
             write_err(sync->err, sizeof(sync->err), msg, hr);
-            sync->ok = false;
-            sync->ready.store(true, std::memory_order_release);
+            sync->notify_done(false);
         };
 
         IMMDeviceEnumerator* enumerator = nullptr;
@@ -1129,8 +1151,7 @@ AuraWasapiDevice* aura_wasapi_start_capture(
         sync->sr = sr;
         sync->buf_frames = use_excl ? bufFrames : std::min(period_frames, bufFrames);
         sync->min_hw = min_hw;
-        sync->ok = true;
-        sync->ready.store(true, std::memory_order_release);
+        sync->notify_done(true);
 
         DWORD taskIdx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
@@ -1183,8 +1204,9 @@ AuraWasapiDevice* aura_wasapi_start_capture(
         ac->Release();
     });
 
-    while (!sync->ready.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
+    {
+        std::unique_lock<std::mutex> lk(sync->mtx);
+        sync->cv.wait(lk, [&]() { return sync->ready; });
     }
 
     if (!sync->ok) {

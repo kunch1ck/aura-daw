@@ -1,13 +1,17 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+
+use crate::audio::engine::AudioEngine;
+use crate::audio::midi::MidiManager;
+use crate::audio::protocol::AudioCommand;
 
 pub type Hwnd = *mut c_void;
-
-const HEADER_H: i32 = 26;
-const BORDER_PX: i32 = 1;
-const CLOSE_BTN_W: i32 = 28;
-const RESIZE_GRIP: i32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -23,24 +27,6 @@ struct Rect {
 struct Point {
     x: i32,
     y: i32,
-}
-
-#[repr(C)]
-struct PaintStruct {
-    hdc: *mut c_void,
-    f_erase: i32,
-    rc_paint: Rect,
-    f_restore: i32,
-    f_inc_update: i32,
-    rgb_reserved: [u8; 32],
-}
-
-#[repr(C)]
-struct TrackMouseEventStruct {
-    cb_size: u32,
-    dw_flags: u32,
-    hwnd_track: Hwnd,
-    dw_hover_time: u32,
 }
 
 #[repr(C)]
@@ -66,48 +52,27 @@ const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 
-const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const SW_HIDE: i32 = 0;
-const SW_SHOW: i32 = 5;
+const SW_SHOWNOACTIVATE: i32 = 4;
 
 const WM_SIZE: u32 = 0x0005;
-const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
-const WM_NCHITTEST: u32 = 0x0084;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_LBUTTONUP: u32 = 0x0202;
-const WM_MOUSELEAVE: u32 = 0x02A3;
-
-const HTCLIENT: isize = 1;
-const HTCAPTION: isize = 2;
-const HTLEFT: isize = 10;
-const HTRIGHT: isize = 11;
-const HTTOP: isize = 12;
-const HTTOPLEFT: isize = 13;
-const HTTOPRIGHT: isize = 14;
-const HTBOTTOM: isize = 15;
-const HTBOTTOMLEFT: isize = 16;
-const HTBOTTOMRIGHT: isize = 17;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
 
 const GWLP_USERDATA: i32 = -21;
-const GW_OWNER: u32 = 4;
-const HWND_TOPMOST: Hwnd = (-1isize) as Hwnd;
-const HWND_NOTOPMOST: Hwnd = (-2isize) as Hwnd;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const IDC_ARROW: usize = 32512;
-const TME_LEAVE: u32 = 0x0000_0002;
 
-const TRANSPARENT_BK: i32 = 1;
-const DT_LEFT: u32 = 0x0000_0000;
-const DT_CENTER: u32 = 0x0000_0001;
-const DT_VCENTER: u32 = 0x0000_0004;
-const DT_SINGLELINE: u32 = 0x0000_0020;
-const DT_END_ELLIPSIS: u32 = 0x0000_8000;
+const RGN_AND: i32 = 1;
+const RGN_DIFF: i32 = 4;
+const NULLREGION: i32 = 1;
+const WH_KEYBOARD: i32 = 2;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -115,39 +80,17 @@ unsafe extern "system" {
     pub fn GetCurrentThreadId() -> u32;
 }
 
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(
-        hwnd: Hwnd,
-        dw_attribute: u32,
-        pv_attribute: *const c_void,
-        cb_attribute: u32,
-    ) -> i32;
-}
-
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateSolidBrush(color: u32) -> *mut c_void;
     fn DeleteObject(ho: *mut c_void) -> i32;
-    fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
-    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-    fn CreateFontW(
-        c_height: i32,
-        c_width: i32,
-        c_escapement: i32,
-        c_orientation: i32,
-        c_weight: i32,
-        b_italic: u32,
-        b_underline: u32,
-        b_strike_out: u32,
-        i_char_set: u32,
-        i_out_precision: u32,
-        i_clip_precision: u32,
-        i_quality: u32,
-        i_pitch_and_family: u32,
-        psz_face_name: *const u16,
-    ) -> *mut c_void;
+    fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut c_void;
+    fn CombineRgn(
+        hrgn_dst: *mut c_void,
+        hrgn_src1: *mut c_void,
+        hrgn_src2: *mut c_void,
+        i_mode: i32,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -170,7 +113,6 @@ unsafe extern "system" {
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
     fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
-    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn SetWindowPos(
         hwnd: Hwnd,
         hwnd_insert_after: Hwnd,
@@ -180,282 +122,329 @@ unsafe extern "system" {
         cy: i32,
         u_flags: u32,
     ) -> i32;
+    fn SetWindowRgn(hwnd: Hwnd, hrgn: *mut c_void, b_redraw: i32) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
     fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: *const u16) -> *mut c_void;
-    fn EnumThreadWindows(
-        dw_thread_id: u32,
-        lpfn: unsafe extern "system" fn(Hwnd, isize) -> i32,
-        l_param: isize,
-    ) -> i32;
-    fn IsWindowVisible(hwnd: Hwnd) -> i32;
-    fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
     fn GetParent(hwnd: Hwnd) -> Hwnd;
-    fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
-    fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> i32;
-    fn BeginPaint(hwnd: Hwnd, lp_paint: *mut PaintStruct) -> *mut c_void;
-    fn EndPaint(hwnd: Hwnd, lp_paint: *const PaintStruct) -> i32;
-    fn FillRect(hdc: *mut c_void, lprc: *const Rect, hbr: *mut c_void) -> i32;
-    fn DrawTextW(
-        hdc: *mut c_void,
-        lpch_text: *const u16,
-        cch_text: i32,
-        lprc: *mut Rect,
-        format: u32,
-    ) -> i32;
-    fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: i32) -> i32;
-    fn TrackMouseEvent(lp_event_track: *mut TrackMouseEventStruct) -> i32;
-    fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
-    fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
-    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> i32;
+    fn IsIconic(hwnd: Hwnd) -> i32;
+    fn GetForegroundWindow() -> Hwnd;
+    fn GetFocus() -> Hwnd;
+    fn IsChild(hwnd_parent: Hwnd, hwnd: Hwnd) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetKeyState(n_virt_key: i32) -> i16;
+    fn SetWindowsHookExW(
+        id_hook: i32,
+        lpfn: Option<unsafe extern "system" fn(i32, usize, isize) -> isize>,
+        hmod: *mut c_void,
+        dw_thread_id: u32,
+    ) -> *mut c_void;
+    fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
 }
 
-#[allow(dead_code)]
-unsafe extern "system" fn find_daw_window_cb(hwnd: Hwnd, l_param: isize) -> i32 {
-    unsafe {
-        if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() {
-            let mut buf = [0u16; 64];
-            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), 64) as usize;
-            let cls = String::from_utf16_lossy(&buf[..len]);
-            if cls != "AuraDawPluginFrame" && cls != "AuraDawPluginHost" {
-                let out_ptr = l_param as *mut Hwnd;
-                *out_ptr = hwnd;
-                return 0;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginGuiInfo {
+    pub instance_id: u64,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub resizable: bool,
+    pub is_instrument: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RectDto {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginViewportLayoutDto {
+    pub instance_id: u64,
+    pub visible: bool,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub z_order: u32,
+    pub occluders: Vec<RectDto>,
+}
+
+#[derive(Clone, Copy)]
+struct ViewportEntry {
+    instance_id: u64,
+    outer_hwnd: Hwnd,
+    inner_hwnd: Hwnd,
+    native_w: u32,
+    native_h: u32,
+    resizable: bool,
+    last_phys: (i32, i32, i32, i32),
+    last_shown: bool,
+}
+
+unsafe impl Send for ViewportEntry {}
+
+struct CachedSyncState {
+    workspace_rect: RectDto,
+    css_w: f64,
+    css_h: f64,
+    layouts: Vec<PluginViewportLayoutDto>,
+}
+
+struct HookServices {
+    app: tauri::AppHandle,
+    midi: Arc<MidiManager>,
+    audio: Arc<AudioEngine>,
+    playing_mirror: AtomicBool,
+}
+
+static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
+static HOOK_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static HOOK_SERVICES: OnceLock<HookServices> = OnceLock::new();
+static ACTIVE_VIEWPORTS: OnceLock<Mutex<HashMap<u64, ViewportEntry>>> = OnceLock::new();
+static CACHED_SYNC: OnceLock<Mutex<Option<CachedSyncState>>> = OnceLock::new();
+static HELD_SCAN_MASK: AtomicU32 = AtomicU32::new(0);
+static HELD_SCAN_NOTES: OnceLock<Mutex<[Option<u8>; 64]>> = OnceLock::new();
+
+fn viewports_map() -> &'static Mutex<HashMap<u64, ViewportEntry>> {
+    ACTIVE_VIEWPORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_sync_slot() -> &'static Mutex<Option<CachedSyncState>> {
+    CACHED_SYNC.get_or_init(|| Mutex::new(None))
+}
+
+fn held_scan_notes_map() -> &'static Mutex<[Option<u8>; 64]> {
+    HELD_SCAN_NOTES.get_or_init(|| Mutex::new([None; 64]))
+}
+
+pub fn set_playing_mirror(playing: bool) {
+    if let Some(svc) = HOOK_SERVICES.get() {
+        svc.playing_mirror.store(playing, Ordering::Relaxed);
+    }
+}
+
+pub fn init_main_window(
+    main_hwnd: usize,
+    app: tauri::AppHandle,
+    midi: Arc<MidiManager>,
+    audio: Arc<AudioEngine>,
+) {
+    MAIN_HWND.store(main_hwnd, Ordering::Release);
+    let _ = HOOK_SERVICES.set(HookServices {
+        app,
+        midi,
+        audio,
+        playing_mirror: AtomicBool::new(false),
+    });
+
+    if HOOK_HANDLE.load(Ordering::Acquire) == 0 {
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_KEYBOARD, Some(keyboard_hook_proc), ptr::null_mut(), tid);
+            if !hook.is_null() {
+                HOOK_HANDLE.store(hook as usize, Ordering::Release);
             }
         }
-        1
     }
 }
 
-#[allow(dead_code)]
-fn find_daw_owner_hwnd() -> Hwnd {
-    let mut found: Hwnd = ptr::null_mut();
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            find_daw_window_cb,
-            &mut found as *mut Hwnd as isize,
-        );
+#[inline]
+fn scan_to_semitone(scan: u8) -> Option<i32> {
+    match scan {
+        0x2C => Some(0),  // Z
+        0x1F => Some(1),  // S
+        0x2D => Some(2),  // X
+        0x20 => Some(3),  // D
+        0x2E => Some(4),  // C
+        0x2F => Some(5),  // V
+        0x22 => Some(6),  // G
+        0x30 => Some(7),  // B
+        0x23 => Some(8),  // H
+        0x31 => Some(9),  // N
+        0x24 => Some(10), // J
+        0x32 => Some(11), // M
+        0x10 => Some(12), // Q
+        0x03 => Some(13), // 2
+        0x11 => Some(14), // W
+        0x04 => Some(15), // 3
+        0x12 => Some(16), // E
+        0x13 => Some(17), // R
+        0x06 => Some(18), // 5
+        0x14 => Some(19), // T
+        0x07 => Some(20), // 6
+        0x15 => Some(21), // Y
+        0x08 => Some(22), // 7
+        0x16 => Some(23), // U
+        0x17 => Some(24), // I
+        0x0A => Some(25), // 9
+        0x18 => Some(26), // O
+        0x0B => Some(27), // 0
+        0x19 => Some(28), // P
+        _ => None,
     }
-    found
+}
+
+unsafe fn is_plugin_hwnd_focused() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let Ok(map) = viewports_map().lock() else {
+            return false;
+        };
+        for vp in map.values() {
+            if vp.outer_hwnd == fg || IsChild(vp.outer_hwnd, fg) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn is_native_edit_focused() -> bool {
+    unsafe {
+        let f = GetFocus();
+        if f.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 32];
+        let n = GetClassNameW(f, buf.as_mut_ptr(), 32) as usize;
+        let cls = String::from_utf16_lossy(&buf[..n]);
+        cls.eq_ignore_ascii_case("Edit")
+    }
+}
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param: isize) -> isize {
+    unsafe {
+        let hook = HOOK_HANDLE.load(Ordering::Relaxed) as *mut c_void;
+        if code != 0 {
+            return CallNextHookEx(hook, code, w_param, l_param);
+        }
+
+        let Some(svc) = HOOK_SERVICES.get() else {
+            return CallNextHookEx(hook, code, w_param, l_param);
+        };
+
+        let scan = ((l_param >> 16) & 0xFF) as u8;
+        let is_extended = (l_param & (1 << 24)) != 0;
+        let was_down = (l_param & (1 << 30)) != 0;
+        let is_up = (l_param & (1 << 31)) != 0;
+
+        // Всегда отпускаем зажатую по скан-коду ноту при KeyUp, даже если фокус сменился
+        if is_up && (scan as usize) < 64 {
+            if let Ok(mut held) = held_scan_notes_map().lock() {
+                if let Some(key) = held[scan as usize].take() {
+                    HELD_SCAN_MASK.fetch_and(!(1u32 << (scan.min(31))), Ordering::Relaxed);
+                    svc.midi.send_typing_note(key, false);
+                    return 1;
+                }
+            }
+        }
+
+        if !is_plugin_hwnd_focused() {
+            return CallNextHookEx(hook, code, w_param, l_param);
+        }
+
+        let ctrl_down = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+        let alt_down = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+
+        // Ctrl+T внутри плагина: переключить Typing Keyboard
+        if !is_up && !was_down && ctrl_down && !alt_down && scan == 0x14 {
+            let next = !svc.midi.is_typing_enabled();
+            svc.midi.set_typing_piano(next, svc.midi.typing_octave());
+            let _ = svc.app.emit("aura:typing-toggled", next);
+            return 1;
+        }
+
+        // F4..F10 из плагина -> пробрасываем в DAW (чтобы можно было вызвать F9 Микшер и т.д.)
+        if !is_up && !was_down && !ctrl_down && !alt_down && (0x73..=0x79).contains(&w_param) {
+            let key_name = match w_param {
+                0x73 => "F4",
+                0x74 => "F5",
+                0x75 => "F6",
+                0x76 => "F7",
+                0x77 => "F8",
+                0x78 => "F9",
+                0x79 => "F10",
+                _ => "",
+            };
+            if !key_name.is_empty() {
+                let _ = svc.app.emit("aura:hotkey", key_name);
+                return 1;
+            }
+        }
+
+        if is_native_edit_focused() {
+            return CallNextHookEx(hook, code, w_param, l_param);
+        }
+
+        // Space -> Play / Pause прямо из плагина
+        if !is_up && !was_down && !ctrl_down && !alt_down && scan == 0x39 {
+            let next = !svc.playing_mirror.load(Ordering::Relaxed);
+            svc.playing_mirror.store(next, Ordering::Relaxed);
+            svc.audio.send_command(AudioCommand::SetPlaying(next));
+            let _ = svc.app.emit("aura:transport-sync", next);
+            return 1;
+        }
+
+        // Игровые ноты клавиатуры
+        if svc.midi.is_typing_enabled() && !ctrl_down && !alt_down && !is_extended {
+            if let Some(semi) = scan_to_semitone(scan) {
+                if !is_up {
+                    if !was_down {
+                        let base = 48 + semi + svc.midi.typing_octave() * 12;
+                        let note = base.clamp(0, 127) as u8;
+                        if let Ok(mut held) = held_scan_notes_map().lock() {
+                            if held[scan as usize].is_none() {
+                                held[scan as usize] = Some(note);
+                                svc.midi.send_typing_note(note, true);
+                            }
+                        }
+                    }
+                    return 1;
+                }
+            }
+        }
+
+        CallNextHookEx(hook, code, w_param, l_param)
+    }
 }
 
 pub type ResizeFn = unsafe fn(ctx: *mut c_void, width: u32, height: u32);
 
 pub struct WindowCallbackData {
+    pub instance_id: u64,
     pub ctx: *mut c_void,
     pub on_resize: ResizeFn,
     pub internal_resize: bool,
+    pub in_host_resize: bool,
     outer_hwnd: Hwnd,
     inner_hwnd: Hwnd,
     resizable: bool,
-    close_hover: bool,
-    close_down: bool,
-    pinned: bool,
-    pin_hover: bool,
-    pin_down: bool,
 }
 
 impl WindowCallbackData {
     pub fn new(ctx: *mut c_void, on_resize: ResizeFn) -> Self {
         Self {
+            instance_id: 0,
             ctx,
             on_resize,
             internal_resize: false,
+            in_host_resize: false,
             outer_hwnd: ptr::null_mut(),
             inner_hwnd: ptr::null_mut(),
             resizable: false,
-            close_hover: false,
-            close_down: false,
-            pinned: false,
-            pin_hover: false,
-            pin_down: false,
         }
     }
 }
 
-#[inline]
-fn close_rect(rc: &Rect) -> Rect {
-    Rect {
-        left: (rc.right - BORDER_PX - CLOSE_BTN_W).max(BORDER_PX),
-        top: BORDER_PX,
-        right: rc.right - BORDER_PX,
-        bottom: HEADER_H,
-    }
-}
-
-#[inline]
-fn pin_rect(rc: &Rect) -> Rect {
-    let c = close_rect(rc);
-    Rect {
-        left: (c.left - 34).max(BORDER_PX),
-        top: BORDER_PX,
-        right: c.left,
-        bottom: HEADER_H,
-    }
-}
-
-#[inline]
-fn in_rect(r: &Rect, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
-#[inline]
-fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    r | (g << 8) | (b << 16)
-}
-
-unsafe fn paint_frame(hwnd: Hwnd, data: *const WindowCallbackData) {
-    unsafe {
-        let mut ps: PaintStruct = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.is_null() {
-            return;
-        }
-
-        let mut rc: Rect = std::mem::zeroed();
-        GetClientRect(hwnd, &mut rc);
-
-        let br_border = CreateSolidBrush(rgb(0x32, 0x3C, 0x52));
-        let br_bg = CreateSolidBrush(rgb(0x14, 0x18, 0x22));
-        let br_hdr = CreateSolidBrush(rgb(0x1D, 0x23, 0x31));
-        let br_sep = CreateSolidBrush(rgb(0x2B, 0x34, 0x47));
-        let br_dot = CreateSolidBrush(rgb(0x22, 0xD3, 0xEE));
-
-        // 1px рамка вокруг всего окна
-        FillRect(hdc, &rc, br_border);
-
-        // Тело окна
-        let body_rc = Rect {
-            left: BORDER_PX,
-            top: HEADER_H,
-            right: rc.right - BORDER_PX,
-            bottom: rc.bottom - BORDER_PX,
-        };
-        FillRect(hdc, &body_rc, br_bg);
-
-        // Компактный тёмный заголовок
-        let hdr_rc = Rect {
-            left: BORDER_PX,
-            top: BORDER_PX,
-            right: rc.right - BORDER_PX,
-            bottom: HEADER_H - 1,
-        };
-        FillRect(hdc, &hdr_rc, br_hdr);
-
-        let sep_rc = Rect {
-            left: BORDER_PX,
-            top: HEADER_H - 1,
-            right: rc.right - BORDER_PX,
-            bottom: HEADER_H,
-        };
-        FillRect(hdc, &sep_rc, br_sep);
-
-        // Индикатор-точка слева
-        let dot_rc = Rect {
-            left: 10,
-            top: 10,
-            right: 16,
-            bottom: 16,
-        };
-        FillRect(hdc, &dot_rc, br_dot);
-
-// Кнопка PIN и крестик справа
-        let c_rc = close_rect(&rc);
-        let p_rc = pin_rect(&rc);
-        let hovered = !data.is_null() && (*data).close_hover;
-        let pinned = !data.is_null() && (*data).pinned;
-        let p_hov = !data.is_null() && (*data).pin_hover;
-
-        if pinned {
-            let br_pin = CreateSolidBrush(rgb(0x0E, 0x74, 0x90));
-            FillRect(hdc, &p_rc, br_pin);
-            DeleteObject(br_pin);
-        } else if p_hov {
-            let br_pin = CreateSolidBrush(rgb(0x2B, 0x34, 0x47));
-            FillRect(hdc, &p_rc, br_pin);
-            DeleteObject(br_pin);
-        }
-
-        if hovered {
-            let br_close = CreateSolidBrush(rgb(0xBE, 0x12, 0x3C));
-            FillRect(hdc, &c_rc, br_close);
-            DeleteObject(br_close);
-        }
-
-        let font_face = to_wide("Segoe UI");
-        let font = CreateFontW(
-            -12, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr(),
-        );
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT_BK);
-
-        // Название плагина
-        let t_len = GetWindowTextLengthW(hwnd);
-        if t_len > 0 {
-            let mut t_buf = vec![0u16; (t_len as usize) + 1];
-            let copied = GetWindowTextW(hwnd, t_buf.as_mut_ptr(), t_buf.len() as i32);
-            if copied > 0 {
-                SetTextColor(hdc, rgb(0xE2, 0xE8, 0xF0));
-                let mut text_rc = Rect {
-                    left: 23,
-                    top: BORDER_PX,
-                    right: p_rc.left - 6,
-                    bottom: HEADER_H - 1,
-                };
-                DrawTextW(
-                    hdc,
-                    t_buf.as_ptr(),
-                    copied,
-                    &mut text_rc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                );
-            }
-        }
-
-        // Текст кнопки PIN
-        SetTextColor(
-            hdc,
-            if pinned || p_hov { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x64, 0x74, 0x8B) },
-        );
-        let pin_txt = to_wide("PIN");
-        let mut pr = p_rc;
-        DrawTextW(
-            hdc,
-            pin_txt.as_ptr(),
-            3,
-            &mut pr,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        // Символ крестика
-        SetTextColor(
-            hdc,
-            if hovered { rgb(0xFF, 0xFF, 0xFF) } else { rgb(0x94, 0xA3, 0xB8) },
-        );
-        let close_txt = to_wide("✕");
-        let mut x_rc = c_rc;
-        DrawTextW(
-            hdc,
-            close_txt.as_ptr(),
-            1,
-            &mut x_rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        SelectObject(hdc, old_font);
-        DeleteObject(font);
-        DeleteObject(br_border);
-        DeleteObject(br_bg);
-        DeleteObject(br_hdr);
-        DeleteObject(br_sep);
-        DeleteObject(br_dot);
-        EndPaint(hwnd, &ps);
-    }
-}
-
-unsafe extern "system" fn frame_wnd_proc(
+unsafe extern "system" fn viewport_wnd_proc(
     hwnd: Hwnd,
     msg: u32,
     w_param: usize,
@@ -465,156 +454,49 @@ unsafe extern "system" fn frame_wnd_proc(
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCallbackData;
         match msg {
             WM_ERASEBKGND => 1,
-            WM_PAINT => {
-                paint_frame(hwnd, ptr);
-                0
-            }
-            WM_NCHITTEST => {
-                let mut pt = Point {
-                    x: (l_param as i16) as i32,
-                    y: ((l_param >> 16) as i16) as i32,
-                };
-                ScreenToClient(hwnd, &mut pt);
-                let mut rc: Rect = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-
-                if !ptr.is_null() && (*ptr).resizable {
-                    let left = pt.x < RESIZE_GRIP;
-                    let right = pt.x >= rc.right - RESIZE_GRIP;
-                    let top = pt.y < RESIZE_GRIP;
-                    let bottom = pt.y >= rc.bottom - RESIZE_GRIP;
-                    if top && left { return HTTOPLEFT; }
-                    if top && right { return HTTOPRIGHT; }
-                    if bottom && left { return HTBOTTOMLEFT; }
-                    if bottom && right { return HTBOTTOMRIGHT; }
-                    if left { return HTLEFT; }
-                    if right { return HTRIGHT; }
-                    if top { return HTTOP; }
-                    if bottom { return HTBOTTOM; }
-                }
-
-let c_rc = close_rect(&rc);
-                let p_rc = pin_rect(&rc);
-                if in_rect(&c_rc, pt.x, pt.y) || in_rect(&p_rc, pt.x, pt.y) {
-                    return HTCLIENT;
-                }
-                if pt.y >= 0 && pt.y < HEADER_H {
-                    return HTCAPTION;
-                }
-                HTCLIENT
-            }
-            WM_MOUSEMOVE => {
+            WM_MOUSEACTIVATE => {
                 if !ptr.is_null() {
-                    let x = (l_param as i16) as i32;
-                    let y = ((l_param >> 16) as i16) as i32;
-                    let mut rc: Rect = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    let hov = in_rect(&close_rect(&rc), x, y);
-                    let p_hov = in_rect(&pin_rect(&rc), x, y);
-                    if hov != (*ptr).close_hover || p_hov != (*ptr).pin_hover {
-                        (*ptr).close_hover = hov;
-                        (*ptr).pin_hover = p_hov;
-                        if hov || p_hov {
-                            let mut tme = TrackMouseEventStruct {
-                                cb_size: std::mem::size_of::<TrackMouseEventStruct>() as u32,
-                                dw_flags: TME_LEAVE,
-                                hwnd_track: hwnd,
-                                dw_hover_time: 0,
-                            };
-                            TrackMouseEvent(&mut tme);
-                        }
-                        InvalidateRect(hwnd, ptr::null(), 0);
-                    }
-                }
-                0
-            }
-            WM_MOUSELEAVE => {
-                if !ptr.is_null()
-                    && ((*ptr).close_hover
-                        || (*ptr).close_down
-                        || (*ptr).pin_hover
-                        || (*ptr).pin_down)
-                {
-                    (*ptr).close_hover = false;
-                    (*ptr).close_down = false;
-                    (*ptr).pin_hover = false;
-                    (*ptr).pin_down = false;
-                    InvalidateRect(hwnd, ptr::null(), 0);
-                }
-                0
-            }
-            WM_LBUTTONDOWN => {
-                if !ptr.is_null() {
-                    let x = (l_param as i16) as i32;
-                    let y = ((l_param >> 16) as i16) as i32;
-                    let mut rc: Rect = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    if in_rect(&close_rect(&rc), x, y) {
-                        (*ptr).close_down = true;
-                    } else if in_rect(&pin_rect(&rc), x, y) {
-                        (*ptr).pin_down = true;
-                    }
-                }
-                0
-            }
-            WM_LBUTTONUP => {
-                if !ptr.is_null() {
-                    let x = (l_param as i16) as i32;
-                    let y = ((l_param >> 16) as i16) as i32;
-                    let mut rc: Rect = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    if (*ptr).close_down {
-                        (*ptr).close_down = false;
-                        if in_rect(&close_rect(&rc), x, y) {
-                            ShowWindow(hwnd, SW_HIDE);
-                        }
-                    } else if (*ptr).pin_down {
-                        (*ptr).pin_down = false;
-                        if in_rect(&pin_rect(&rc), x, y) {
-                            (*ptr).pinned = !(*ptr).pinned;
-                            SetWindowPos(
-                                hwnd,
-                                if (*ptr).pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE | SWP_NOSIZE,
-                            );
-                            InvalidateRect(hwnd, ptr::null(), 0);
+                    let inst_id = (*ptr).instance_id;
+                    if inst_id != 0 {
+                        if let Some(svc) = HOOK_SERVICES.get() {
+                            let _ = svc.app.emit("aura:plugin-focus", inst_id);
                         }
                     }
                 }
-                0
+                DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             WM_CLOSE => {
                 ShowWindow(hwnd, SW_HIDE);
+                if !ptr.is_null() {
+                    let inst_id = (*ptr).instance_id;
+                    if inst_id != 0 {
+                        if let Some(svc) = HOOK_SERVICES.get() {
+                            let _ = svc.app.emit("aura:plugin-close-req", inst_id);
+                        }
+                    }
+                }
                 0
             }
             WM_SIZE => {
                 if !ptr.is_null() {
-                    let data = &*ptr;
+                    let data = &mut *ptr;
                     let w = (l_param & 0xFFFF) as i32;
                     let h = ((l_param >> 16) & 0xFFFF) as i32;
-                    let inner_w = (w - BORDER_PX * 2).max(1);
-                    let inner_h = (h - HEADER_H - BORDER_PX).max(1);
-
-                    if !data.inner_hwnd.is_null() {
+                    if data.resizable && !data.inner_hwnd.is_null() && w > 0 && h > 0 {
                         SetWindowPos(
                             data.inner_hwnd,
                             ptr::null_mut(),
-                            BORDER_PX,
-                            HEADER_H,
-                            inner_w,
-                            inner_h,
+                            0,
+                            0,
+                            w,
+                            h,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
-                    }
-
-                    InvalidateRect(hwnd, ptr::null(), 0);
-
-                    if !data.internal_resize && inner_w > 0 && inner_h > 0 {
-                        (data.on_resize)(data.ctx, inner_w as u32, inner_h as u32);
+                        if !data.internal_resize {
+                            data.in_host_resize = true;
+                            (data.on_resize)(data.ctx, w as u32, h as u32);
+                            data.in_host_resize = false;
+                        }
                     }
                 }
                 DefWindowProcW(hwnd, msg, w_param, l_param)
@@ -639,23 +521,24 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn ensure_classes_registered() -> (Vec<u16>, Vec<u16>) {
     static INIT: Once = Once::new();
-    let frame_cls = to_wide("AuraDawPluginFrame");
+    let frame_cls = to_wide("AuraDawPluginViewport");
     let host_cls = to_wide("AuraDawPluginHost");
 
     INIT.call_once(|| unsafe {
         let h_inst = GetModuleHandleW(ptr::null());
         let cursor = LoadCursorW(ptr::null_mut(), IDC_ARROW as *const u16);
+        let bg_brush = CreateSolidBrush(0x001E1612);
 
         let wc_frame = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
-            lpfn_wnd_proc: Some(frame_wnd_proc),
+            lpfn_wnd_proc: Some(viewport_wnd_proc),
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: h_inst,
             h_icon: ptr::null_mut(),
             h_cursor: cursor,
-            hbr_background: ptr::null_mut(),
+            hbr_background: bg_brush,
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: frame_cls.as_ptr(),
             h_icon_sm: ptr::null_mut(),
@@ -671,7 +554,7 @@ fn ensure_classes_registered() -> (Vec<u16>, Vec<u16>) {
             h_instance: h_inst,
             h_icon: ptr::null_mut(),
             h_cursor: cursor,
-            hbr_background: ptr::null_mut(),
+            hbr_background: bg_brush,
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: host_cls.as_ptr(),
             h_icon_sm: ptr::null_mut(),
@@ -683,6 +566,7 @@ fn ensure_classes_registered() -> (Vec<u16>, Vec<u16>) {
 }
 
 pub fn create_plugin_window(
+    instance_id: u64,
     title: &str,
     client_w: u32,
     client_h: u32,
@@ -690,44 +574,30 @@ pub fn create_plugin_window(
     mut cb_data: Box<WindowCallbackData>,
 ) -> (Hwnd, Box<WindowCallbackData>) {
     let (frame_cls, host_cls) = ensure_classes_registered();
-let wide_title = to_wide(title);
+    let wide_title = to_wide(title);
 
     let inner_w = client_w.max(200) as i32;
     let inner_h = client_h.max(120) as i32;
-    let total_w = inner_w + BORDER_PX * 2;
-    let total_h = inner_h + HEADER_H + BORDER_PX;
-
+    cb_data.instance_id = instance_id;
     cb_data.resizable = resizable;
 
-    unsafe {
-        let screen_w = GetSystemMetrics(0).max(1280);
-        let screen_h = GetSystemMetrics(1).max(720);
-        let pos_x = ((screen_w - total_w) / 2).max(40);
-        let pos_y = ((screen_h - total_h) / 2).max(40);
+    let owner_hwnd = MAIN_HWND.load(Ordering::Acquire) as Hwnd;
 
+    unsafe {
         let h_inst = GetModuleHandleW(ptr::null());
         let outer_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             frame_cls.as_ptr(),
             wide_title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            if pos_x > 0 { pos_x } else { CW_USEDEFAULT },
-            if pos_y > 0 { pos_y } else { CW_USEDEFAULT },
-            total_w,
-            total_h,
-            ptr::null_mut(),
+            -32000,
+            -32000,
+            inner_w,
+            inner_h,
+            owner_hwnd,
             ptr::null_mut(),
             h_inst,
             ptr::null_mut(),
-        );
-
-        // Включаем нативное скругление Win11 (мягкая тень + 1px рамка)
-        let corner_pref: u32 = 2; // DWMWCP_ROUND
-        let _ = DwmSetWindowAttribute(
-            outer_hwnd,
-            33,
-            &corner_pref as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
         );
 
         let inner_hwnd = CreateWindowExW(
@@ -735,8 +605,8 @@ let wide_title = to_wide(title);
             host_cls.as_ptr(),
             ptr::null(),
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            BORDER_PX,
-            HEADER_H,
+            0,
+            0,
             inner_w,
             inner_h,
             outer_hwnd,
@@ -751,6 +621,23 @@ let wide_title = to_wide(title);
         let raw_cb = Box::into_raw(cb_data);
         SetWindowLongPtrW(outer_hwnd, GWLP_USERDATA, raw_cb as isize);
         let cb_box = Box::from_raw(raw_cb);
+
+        if let Ok(mut map) = viewports_map().lock() {
+            map.insert(
+                instance_id,
+                ViewportEntry {
+                    instance_id,
+                    outer_hwnd,
+                    inner_hwnd,
+                    native_w: inner_w as u32,
+                    native_h: inner_h as u32,
+                    resizable,
+                    last_phys: (-32000, -32000, inner_w, inner_h),
+                    last_shown: false,
+                },
+            );
+        }
+
         (inner_hwnd, cb_box)
     }
 }
@@ -772,47 +659,62 @@ pub fn resize_client_area(hwnd: Hwnd, client_w: u32, client_h: u32, resizable: b
     }
     let inner_w = client_w.max(200) as i32;
     let inner_h = client_h.max(120) as i32;
-    let total_w = inner_w + BORDER_PX * 2;
-    let total_h = inner_h + HEADER_H + BORDER_PX;
 
     unsafe {
         let ptr = GetWindowLongPtrW(outer, GWLP_USERDATA) as *mut WindowCallbackData;
         if !ptr.is_null() {
+            if (*ptr).in_host_resize {
+                return;
+            }
             (*ptr).internal_resize = true;
             (*ptr).resizable = resizable;
-        }
-        SetWindowPos(
-            outer,
-            ptr::null_mut(),
-            0,
-            0,
-            total_w,
-            total_h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        if !ptr.is_null() {
-            (*ptr).internal_resize = false;
-        }
-    }
-}
-
-pub fn show_plugin_window(hwnd: Hwnd) {
-    let outer = outer_for(hwnd);
-    if !outer.is_null() {
-        unsafe {
-            ShowWindow(outer, SW_SHOW);
+            let inst_id = (*ptr).instance_id;
+            if let Ok(mut map) = viewports_map().lock() {
+                if let Some(vp) = map.get_mut(&inst_id) {
+                    vp.native_w = inner_w as u32;
+                    vp.native_h = inner_h as u32;
+                    vp.resizable = resizable;
+                }
+            }
+            if !(*ptr).inner_hwnd.is_null() {
+                SetWindowPos(
+                    (*ptr).inner_hwnd,
+                    ptr::null_mut(),
+                    0,
+                    0,
+                    inner_w,
+                    inner_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             SetWindowPos(
                 outer,
                 ptr::null_mut(),
                 0,
                 0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
+                inner_w,
+                inner_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            SetForegroundWindow(outer);
+            (*ptr).internal_resize = false;
+
+            if let Some(svc) = HOOK_SERVICES.get() {
+                let _ = svc.app.emit(
+                    "aura:plugin-resized",
+                    serde_json::json!({
+                        "instance_id": inst_id,
+                        "width": inner_w,
+                        "height": inner_h,
+                        "resizable": resizable
+                    }),
+                );
+            }
         }
     }
+}
+
+pub fn show_plugin_window(_hwnd: Hwnd) {
+    // Видимостью и Z-order теперь управляет sync_plugin_viewports из React
 }
 
 pub fn hide_plugin_window(hwnd: Hwnd) {
@@ -824,12 +726,253 @@ pub fn hide_plugin_window(hwnd: Hwnd) {
     }
 }
 
+pub fn hide_viewport_by_id(instance_id: u64) {
+    if let Ok(mut map) = viewports_map().lock() {
+        if let Some(vp) = map.get_mut(&instance_id) {
+            vp.last_shown = false;
+            unsafe {
+                ShowWindow(vp.outer_hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
 pub fn destroy_plugin_window(hwnd: Hwnd) {
     let outer = outer_for(hwnd);
     if !outer.is_null() {
         unsafe {
+            let ptr = GetWindowLongPtrW(outer, GWLP_USERDATA) as *mut WindowCallbackData;
+            if !ptr.is_null() {
+                let inst_id = (*ptr).instance_id;
+                if let Ok(mut map) = viewports_map().lock() {
+                    map.remove(&inst_id);
+                }
+                if let Some(svc) = HOOK_SERVICES.get() {
+                    let _ = svc.app.emit("aura:plugin-closed", inst_id);
+                }
+            }
             SetWindowLongPtrW(outer, GWLP_USERDATA, 0);
             DestroyWindow(outer);
+        }
+    }
+}
+
+pub fn sync_viewports_on_main_thread(
+    workspace_rect: RectDto,
+    css_w: f64,
+    css_h: f64,
+    layouts: Vec<PluginViewportLayoutDto>,
+) {
+    if let Ok(mut cache) = cached_sync_slot().lock() {
+        *cache = Some(CachedSyncState {
+            workspace_rect: workspace_rect.clone(),
+            css_w,
+            css_h,
+            layouts: layouts.clone(),
+        });
+    }
+    apply_viewport_layouts(&workspace_rect, css_w, css_h, &layouts);
+}
+
+pub fn reapply_cached_layouts_on_main_thread(app: &tauri::AppHandle) {
+    let snap = cached_sync_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| (c.workspace_rect.clone(), c.css_w, c.css_h, c.layouts.clone())));
+    let Some((ws, cw, ch, layouts)) = snap else {
+        return;
+    };
+    if layouts.is_empty() {
+        return;
+    }
+    let _ = app.run_on_main_thread(move || {
+        apply_viewport_layouts(&ws, cw, ch, &layouts);
+    });
+}
+
+fn apply_viewport_layouts(
+    workspace_rect: &RectDto,
+    css_w: f64,
+    css_h: f64,
+    layouts: &[PluginViewportLayoutDto],
+) {
+    let main_hwnd = MAIN_HWND.load(Ordering::Acquire) as Hwnd;
+    if main_hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        if IsIconic(main_hwnd) != 0 {
+            if let Ok(mut map) = viewports_map().lock() {
+                for vp in map.values_mut() {
+                    if vp.last_shown {
+                        ShowWindow(vp.outer_hwnd, SW_HIDE);
+                        vp.last_shown = false;
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut client_rc: Rect = std::mem::zeroed();
+        GetClientRect(main_hwnd, &mut client_rc);
+        let phys_w = (client_rc.right - client_rc.left).max(1) as f64;
+        let phys_h = (client_rc.bottom - client_rc.top).max(1) as f64;
+
+        let mut origin = Point { x: 0, y: 0 };
+        ClientToScreen(main_hwnd, &mut origin);
+
+        let sx = phys_w / css_w.max(1.0);
+        let sy = phys_h / css_h.max(1.0);
+
+        let ws_l = origin.x + (workspace_rect.x * sx).round() as i32;
+        let ws_t = origin.y + (workspace_rect.y * sy).round() as i32;
+        let ws_r = origin.x + ((workspace_rect.x + workspace_rect.w) * sx).round() as i32;
+        let ws_b = origin.y + ((workspace_rect.y + workspace_rect.h) * sy).round() as i32;
+
+        let Ok(mut map) = viewports_map().lock() else {
+            return;
+        };
+
+        let mut sorted: Vec<&PluginViewportLayoutDto> = layouts.iter().collect();
+        sorted.sort_by(|a, b| b.z_order.cmp(&a.z_order));
+
+        let mut visible_z_chain: Vec<Hwnd> = Vec::new();
+
+        for lay in &sorted {
+            let Some(vp) = map.get_mut(&lay.instance_id) else {
+                continue;
+            };
+
+            if !lay.visible || lay.w < 4.0 || lay.h < 4.0 {
+                if vp.last_shown {
+                    ShowWindow(vp.outer_hwnd, SW_HIDE);
+                    vp.last_shown = false;
+                }
+                continue;
+            }
+
+            let px = origin.x + (lay.x * sx).round() as i32;
+            let py = origin.y + (lay.y * sy).round() as i32;
+            let pw = (lay.w * sx).round().max(1.0) as i32;
+            let ph = (lay.h * sy).round().max(1.0) as i32;
+
+            // Пересечение окна плагина с областью workspace-canvas
+            let vis_l = (ws_l - px).clamp(0, pw);
+            let vis_t = (ws_t - py).clamp(0, ph);
+            let vis_r = (ws_r - px).clamp(0, pw);
+            let vis_b = (ws_b - py).clamp(0, ph);
+
+            if vis_r <= vis_l || vis_b <= vis_t {
+                if vp.last_shown {
+                    ShowWindow(vp.outer_hwnd, SW_HIDE);
+                    vp.last_shown = false;
+                }
+                continue;
+            }
+
+            let rgn = CreateRectRgn(0, 0, pw, ph);
+            let ws_rgn = CreateRectRgn(vis_l, vis_t, vis_r, vis_b);
+            let mut reg_res = CombineRgn(rgn, rgn, ws_rgn, RGN_AND);
+            DeleteObject(ws_rgn);
+
+            let mut clipped = vis_l > 0 || vis_t > 0 || vis_r < pw || vis_b < ph;
+
+            for occ in &lay.occluders {
+                let ox1 = (origin.x + (occ.x * sx).floor() as i32 - px).clamp(0, pw);
+                let oy1 = (origin.y + (occ.y * sy).floor() as i32 - py).clamp(0, ph);
+                let ox2 = (origin.x + ((occ.x + occ.w) * sx).ceil() as i32 - px).clamp(0, pw);
+                let oy2 = (origin.y + ((occ.y + occ.h) * sy).ceil() as i32 - py).clamp(0, ph);
+                if ox2 > ox1 && oy2 > oy1 {
+                    let occ_rgn = CreateRectRgn(ox1, oy1, ox2, oy2);
+                    reg_res = CombineRgn(rgn, rgn, occ_rgn, RGN_DIFF);
+                    DeleteObject(occ_rgn);
+                    clipped = true;
+                }
+            }
+
+            if reg_res == NULLREGION {
+                DeleteObject(rgn);
+                if vp.last_shown {
+                    ShowWindow(vp.outer_hwnd, SW_HIDE);
+                    vp.last_shown = false;
+                }
+                continue;
+            }
+
+            let rect_tuple = (px, py, pw, ph);
+            if vp.last_phys != rect_tuple {
+                let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                if vp.last_phys.0 == px && vp.last_phys.1 == py {
+                    flags |= SWP_NOMOVE;
+                }
+                if vp.last_phys.2 == pw && vp.last_phys.3 == ph {
+                    flags |= SWP_NOSIZE;
+                }
+                let cb_ptr = GetWindowLongPtrW(vp.outer_hwnd, GWLP_USERDATA) as *mut WindowCallbackData;
+                if !cb_ptr.is_null() {
+                    (*cb_ptr).in_host_resize = true;
+                }
+                SetWindowPos(vp.outer_hwnd, ptr::null_mut(), px, py, pw, ph, flags);
+                if vp.resizable {
+                    SetWindowPos(
+                        vp.inner_hwnd,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        pw,
+                        ph,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                } else {
+                    let ix = ((pw - vp.native_w as i32) / 2).max(0);
+                    let iy = ((ph - vp.native_h as i32) / 2).max(0);
+                    SetWindowPos(
+                        vp.inner_hwnd,
+                        ptr::null_mut(),
+                        ix,
+                        iy,
+                        vp.native_w as i32,
+                        vp.native_h as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if !cb_ptr.is_null() {
+                    (*cb_ptr).in_host_resize = false;
+                }
+                vp.last_phys = rect_tuple;
+            }
+
+            if clipped {
+                if SetWindowRgn(vp.outer_hwnd, rgn, 1) == 0 {
+                    DeleteObject(rgn);
+                }
+            } else {
+                SetWindowRgn(vp.outer_hwnd, ptr::null_mut(), 1);
+                DeleteObject(rgn);
+            }
+
+            if !vp.last_shown {
+                ShowWindow(vp.outer_hwnd, SW_SHOWNOACTIVATE);
+                vp.last_shown = true;
+            }
+
+            visible_z_chain.push(vp.outer_hwnd);
+        }
+
+        // Выстраиваем Z-order между видимыми плагинами (от верхнего к нижнему)
+        let mut prev_hwnd: Hwnd = ptr::null_mut(); // HWND_TOP = 0
+        for &hwnd in &visible_z_chain {
+            SetWindowPos(
+                hwnd,
+                prev_hwnd,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            prev_hwnd = hwnd;
         }
     }
 }

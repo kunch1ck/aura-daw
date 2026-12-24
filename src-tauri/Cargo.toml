@@ -32,6 +32,7 @@ rtrb = "0.3"
 libloading = "0.8"
 symphonia = { version = "0.5", features = ["all"] }
 rfd = "0.15"
+midir = "0.10"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

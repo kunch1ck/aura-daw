@@ -739,7 +739,7 @@ void aura_vst3_sync_gui_params(AuraVst3Handle* handle) {
     uint32_t w = handle->guiSyncWriteIdx.load(std::memory_order_acquire);
     if (r == w) return;
 
-    PendingParam latest[32]{};
+    PendingParam latest[64]{};
     int32_t count = 0;
     while (r != w) {
         const auto& p = handle->guiSyncRing[r];
@@ -751,7 +751,7 @@ void aura_vst3_sync_gui_params(AuraVst3Handle* handle) {
                 break;
             }
         }
-        if (!found && count < 32) {
+        if (!found && count < 64) {
             latest[count++] = p;
         }
         r = (r + 1) % AuraComponentHandler::CAP;

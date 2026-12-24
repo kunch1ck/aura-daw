@@ -7,12 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use tauri::{Emitter, Manager};
+
 use plugins::clap_host::DiscoveredPlugin;
+use plugins::win32_window::{
+    self, PluginGuiInfo, PluginViewportLayoutDto, RectDto,
+};
 use plugins::{scan_all_plugins, AnyMainPlugin};
 
 use audio::auto_gain::{analyze_beat_auto_mix, AutoGainRole};
 use audio::decoder::{is_supported_audio_ext, DecodedAudio, SampleCache};
 use audio::engine::{build_starter_arrangement, AudioConfigRequest, AudioEngine};
+use audio::midi::{MidiManager, MidiStatusDto};
+
 use audio::modulation::{ChannelStripConfig, ModTargetKind, ModWireDto};
 use audio::protocol::{
     ArrangementSnapshot, AudioClipDto, AudioCommand, AudioConfigStatus, AudioLiveMeters,
@@ -400,6 +407,7 @@ struct AppState {
     project: Arc<ProjectState>,
     samples: Arc<SampleCache>,
     recorder: Arc<RecorderManager>,
+    midi: Arc<MidiManager>,
 }
 
 #[tauri::command]
@@ -465,6 +473,7 @@ fn get_audio_live_meters(state: tauri::State<'_, AppState>) -> AudioLiveMeters {
 
 #[tauri::command]
 fn set_playing(state: tauri::State<'_, AppState>, playing: bool) {
+    win32_window::set_playing_mirror(playing);
     state.audio.send_command(AudioCommand::SetPlaying(playing));
     if !playing {
         state.recorder.send(RecCtrlMsg::StopAll);
@@ -2814,11 +2823,66 @@ fn send_note(
         state
             .audio
             .send_command(AudioCommand::NoteOn { channel_id, key, velocity });
+        state.midi.bump_activity("Note");
     } else {
         state
             .audio
             .send_command(AudioCommand::NoteOff { channel_id, key });
     }
+}
+
+#[tauri::command]
+fn get_midi_status(state: tauri::State<'_, AppState>) -> MidiStatusDto {
+    state.midi.reconnect();
+    state.midi.status()
+}
+
+#[tauri::command]
+fn poll_midi_status(state: tauri::State<'_, AppState>) -> MidiStatusDto {
+    state.midi.status()
+}
+
+#[tauri::command]
+fn select_midi_input(
+    state: tauri::State<'_, AppState>,
+    port_name: Option<String>,
+) -> MidiStatusDto {
+    state.midi.select_port(port_name)
+}
+
+#[tauri::command]
+fn set_active_midi_channel(state: tauri::State<'_, AppState>, channel_id: usize) {
+    state.midi.set_active_channel(channel_id);
+}
+
+#[tauri::command]
+fn set_typing_piano(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+    octave_offset: i32,
+) -> MidiStatusDto {
+    state.midi.set_typing_piano(enabled, octave_offset);
+    state.midi.status()
+}
+
+#[tauri::command]
+fn sync_plugin_viewports(
+    app: tauri::AppHandle,
+    workspace_rect: RectDto,
+    css_width: f64,
+    css_height: f64,
+    layouts: Vec<PluginViewportLayoutDto>,
+) {
+    let _ = app.run_on_main_thread(move || {
+        win32_window::sync_viewports_on_main_thread(workspace_rect, css_width, css_height, layouts);
+    });
+}
+
+#[tauri::command]
+fn hide_plugin_gui(app: tauri::AppHandle, instance_id: u64) {
+    let _ = app.run_on_main_thread(move || {
+        win32_window::hide_viewport_by_id(instance_id);
+    });
 }
 
 #[tauri::command]
@@ -2865,6 +2929,7 @@ async fn load_plugin(
     let registry = Arc::clone(&state.plugins);
     let project = Arc::clone(&state.project);
     let force_replace = replace_channel.unwrap_or(false);
+    let app_for_emit = app.clone();
 
     let (tx, rx) = mpsc::sync_channel::<Result<ProjectSnapshotDto, String>>(1);
 
@@ -2885,7 +2950,9 @@ async fn load_plugin(
             })
             .join()
             .unwrap();
-            let _ = main_plug.open_gui();
+            if let Ok(gui_info) = main_plug.open_gui() {
+                let _ = app_for_emit.emit("aura:plugin-opened", gui_info);
+            }
             if let Ok(mut map) = registry.loaded.lock() {
                 map.insert(instance_id, main_plug);
             }
@@ -3024,9 +3091,10 @@ async fn open_plugin_gui(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     instance_id: u64,
-) -> Result<(), String> {
+) -> Result<PluginGuiInfo, String> {
     let registry = Arc::clone(&state.plugins);
-    let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let app_for_emit = app.clone();
+    let (tx, rx) = mpsc::sync_channel::<Result<PluginGuiInfo, String>>(1);
 
     app.run_on_main_thread(move || {
         let res = if let Ok(mut map) = registry.loaded.lock() {
@@ -3038,6 +3106,9 @@ async fn open_plugin_gui(
         } else {
             Err("Lock error".into())
         };
+        if let Ok(ref info) = res {
+            let _ = app_for_emit.emit("aura:plugin-opened", info.clone());
+        }
         let _ = tx.send(res);
     })
     .map_err(|e| format!("{e}"))?;
@@ -3108,9 +3179,12 @@ pub fn run() {
     let project = Arc::new(ProjectState::new());
     let samples = Arc::new(SampleCache::new());
     let recorder = Arc::new(RecorderManager::new(Arc::clone(&samples)));
+    let midi = Arc::new(MidiManager::new(Arc::clone(&audio)));
 
     let audio_for_pump = Arc::clone(&audio);
     let plugins_for_pump = Arc::clone(&plugins);
+    let audio_for_setup = Arc::clone(&audio);
+    let midi_for_setup = Arc::clone(&midi);
 
     tauri::Builder::default()
         .manage(AppState {
@@ -3119,9 +3193,29 @@ pub fn run() {
             project,
             samples,
             recorder,
+            midi,
+        })
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                win32_window::reapply_cached_layouts_on_main_thread(window.app_handle());
+            }
         })
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = main_win.hwnd() {
+                    let h = hwnd.0 as usize;
+                    let ah = app_handle.clone();
+                    let mm = Arc::clone(&midi_for_setup);
+                    let au = Arc::clone(&audio_for_setup);
+                    let _ = app_handle.run_on_main_thread(move || {
+                        win32_window::init_main_window(h, ah, mm, au);
+                    });
+                }
+            }
             let pump_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             std::thread::Builder::new()
                 .name("aura-plugin-pump".into())
@@ -3194,6 +3288,13 @@ pub fn run() {
             set_audio_live_routing,
             get_audio_live_meters,
             split_pattern_by_channel,
+            get_midi_status,
+            poll_midi_status,
+            select_midi_input,
+            set_active_midi_channel,
+            set_typing_piano,
+            sync_plugin_viewports,
+            hide_plugin_gui,
             set_playlist_state,
             upsert_playlist_clip,
             delete_playlist_clip,

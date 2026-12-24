@@ -4,11 +4,13 @@ import type {
   AudioConfigRequest,
   AudioConfigStatus,
   AudioLiveMeters,
+  MidiStatus,
   MixerTrackInfo,
 } from '../types/audio';
 
 interface AudioStudioPanelProps {
   audioStatus: AudioConfigStatus | null;
+  midiStatus: MidiStatus | null;
   mixerTracks: MixerTrackInfo[];
   onConfigureAudio: (req: AudioConfigRequest) => void;
   onSetLiveRouting: (
@@ -17,6 +19,8 @@ interface AudioStudioPanelProps {
     inputGain: number,
     mirrorVolume: number
   ) => void;
+  onRefreshMidi: () => void;
+  onSelectMidiPort: (portName: string | null) => void;
 }
 
 const BUFFER_CHIPS = [16, 32, 64, 96, 128, 256, 480, 512, 1024];
@@ -35,9 +39,12 @@ function formatDb(peak: number): string {
 
 export function AudioStudioPanel({
   audioStatus,
+  midiStatus,
   mixerTracks,
   onConfigureAudio,
   onSetLiveRouting,
+  onRefreshMidi,
+  onSelectMidiPort,
 }: AudioStudioPanelProps) {
   const [meters, setMeters] = useState<AudioLiveMeters>({
     input_peak_l: 0,
@@ -435,6 +442,49 @@ export function AudioStudioPanel({
               </div>
               <span className="as-meter-db">{formatDb(meters.input_peak_r)}</span>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Секция 4: Аппаратный MIDI контроллер */}
+      <div className="as-card">
+        <div className="as-card-hdr">
+          <span>🎹 Аппаратный MIDI-вход</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span className="as-mini-meta">
+              {midiStatus?.last_event || 'Ожидание нот...'}
+            </span>
+            <button className="as-chip" onClick={onRefreshMidi} title="Обновить список MIDI">
+              ↻ Обновить
+            </button>
+          </div>
+        </div>
+
+        <div className="as-grid-2">
+          <select
+            className="as-select"
+            value={midiStatus?.selected_port ?? ''}
+            onChange={(e) => onSelectMidiPort(e.target.value ? e.target.value : null)}
+          >
+            <option value="">
+              ★ Все MIDI-устройства ({midiStatus?.available_ports.length ?? 0})
+            </option>
+            {(midiStatus?.available_ports ?? []).map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+
+          <div className="as-sub-info" style={{ display: 'flex', alignItems: 'center' }}>
+            {midiStatus && midiStatus.available_ports.length > 0 ? (
+              <span>
+                Подключено устройств: <b>{midiStatus.available_ports.length}</b> · Sustain CC64
+                поддерживается
+              </span>
+            ) : (
+              <span>MIDI-контроллеры не обнаружены (клавиатура ПК всегда активна по Ctrl+T)</span>
+            )}
           </div>
         </div>
       </div>

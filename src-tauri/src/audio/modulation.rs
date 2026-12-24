@@ -173,7 +173,7 @@ impl MasterPolishDsp {
             return;
         }
 
-        let sr = sample_rate.max(44100.0);
+        let sr = sample_rate.max(8000.0);
         let in_gain = 10.0_f32.powf(cfg.input_gain_db.clamp(-12.0, 12.0) / 20.0);
         let air_gain = cfg.air_amount.clamp(0.0, 1.0) * 0.50;
         let air_c = 1.0 - (-TAU * 9500.0 / sr).exp();
@@ -186,9 +186,27 @@ impl MasterPolishDsp {
         let att_c = 1.0 - (-1.0 / (0.00015 * sr)).exp();
         let rel_c = 1.0 - (-1.0 / (0.075 * sr)).exp();
 
+        if !self.air_lp_l.is_finite() {
+            self.air_lp_l = 0.0;
+        }
+        if !self.air_lp_r.is_finite() {
+            self.air_lp_r = 0.0;
+        }
+        if !self.lim_gr.is_finite() {
+            self.lim_gr = 1.0;
+        }
+
         for i in 0..frames {
-            let mut l = buf_l[i] * in_gain;
-            let mut r = buf_r[i] * in_gain;
+            let mut l = if buf_l[i].is_finite() {
+                buf_l[i] * in_gain
+            } else {
+                0.0
+            };
+            let mut r = if buf_r[i].is_finite() {
+                buf_r[i] * in_gain
+            } else {
+                0.0
+            };
 
             if air_gain > 0.001 {
                 self.air_lp_l += (l - self.air_lp_l) * air_c;
@@ -469,11 +487,17 @@ impl TptSvfChannel {
 
     #[inline]
     pub fn process(&mut self, x: f32, a1: f32, a2: f32, a3: f32, k: f32, is_hp: bool) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let v3 = x - self.ic2eq;
         let v1 = a1 * self.ic1eq + a2 * v3;
         let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
         self.ic1eq = 2.0 * v1 - self.ic1eq;
         self.ic2eq = 2.0 * v2 - self.ic2eq;
+        if !self.ic1eq.is_finite() || !self.ic2eq.is_finite() {
+            self.ic1eq = 0.0;
+            self.ic2eq = 0.0;
+            return x;
+        }
         if self.ic1eq.abs() < 1e-20 {
             self.ic1eq = 0.0;
         }
@@ -501,6 +525,10 @@ impl HoldEnvelope {
 
     #[inline]
     fn step(&mut self, input_abs: f32, att_c: f32, rel_c: f32, hold_samples: u32) -> f32 {
+        let input_abs = if input_abs.is_finite() { input_abs } else { 0.0 };
+        if !self.env.is_finite() {
+            self.env = 0.0;
+        }
         if input_abs >= self.env {
             self.env = input_abs + (self.env - input_abs) * att_c;
             self.hold_left = hold_samples;
@@ -545,11 +573,17 @@ impl DynamicSvfBell {
 
     #[inline]
     fn process_coeffs(&mut self, x: f32, a1: f32, a2: f32, a3: f32, m1: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let v3 = x - self.ic2eq;
         let v1 = a1 * self.ic1eq + a2 * v3;
         let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
         self.ic1eq = 2.0 * v1 - self.ic1eq;
         self.ic2eq = 2.0 * v2 - self.ic2eq;
+        if !self.ic1eq.is_finite() || !self.ic2eq.is_finite() {
+            self.ic1eq = 0.0;
+            self.ic2eq = 0.0;
+            return x;
+        }
         if self.ic1eq.abs() < 1e-20 {
             self.ic1eq = 0.0;
         }
@@ -565,11 +599,17 @@ impl DynamicSvfBell {
 
     #[inline]
     fn process_bp(&mut self, x: f32, a1: f32, a2: f32, a3: f32, k: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let v3 = x - self.ic2eq;
         let v1 = a1 * self.ic1eq + a2 * v3;
         let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
         self.ic1eq = 2.0 * v1 - self.ic1eq;
         self.ic2eq = 2.0 * v2 - self.ic2eq;
+        if !self.ic1eq.is_finite() || !self.ic2eq.is_finite() {
+            self.ic1eq = 0.0;
+            self.ic2eq = 0.0;
+            return 0.0;
+        }
         if self.ic1eq.abs() < 1e-20 {
             self.ic1eq = 0.0;
         }
@@ -621,7 +661,7 @@ impl SidechainDuckerDsp {
         }
     }
 
-pub fn process_block(
+    pub fn process_block(
         &mut self,
         cfg: &SidechainDuckConfig,
         sc_l: &[f32],
@@ -647,7 +687,7 @@ pub fn process_block(
             };
         }
 
-        let sr = sample_rate.max(44100.0);
+        let sr = sample_rate.max(8000.0);
         let att_c = (-1.0 / (cfg.attack_ms.max(0.2) * 0.001 * sr)).exp();
         let rel_c = (-1.0 / (cfg.release_ms.max(10.0) * 0.001 * sr)).exp();
         let band_att_c = (-1.0 / (1.2_f32 * 0.001 * sr)).exp();
@@ -697,7 +737,9 @@ pub fn process_block(
         let mut b_envs = [0.0_f32; SC_BANDS];
 
         for i in 0..frames {
-            let sc_mono = (sc_l[i] + sc_r[i]) * 0.5;
+            let sl = if sc_l[i].is_finite() { sc_l[i] } else { 0.0 };
+            let sr_s = if sc_r[i].is_finite() { sc_r[i] } else { 0.0 };
+            let sc_mono = (sl + sr_s) * 0.5;
             let full_env = self
                 .sc_full_env
                 .step(sc_mono.abs(), att_c, rel_c, hold_samples);
@@ -755,13 +797,15 @@ pub fn process_block(
                             self.smoothed_gain_db[b] = 0.0;
                         }
                         let auto_g = (PI * self.tracked_hz.clamp(25.0, sr * 0.4) / sr).tan();
-                        c_auto_mid = DynamicSvfBell::calc_coeffs(auto_g, eff_q, self.smoothed_gain_db[0]);
+                        c_auto_mid =
+                            DynamicSvfBell::calc_coeffs(auto_g, eff_q, self.smoothed_gain_db[0]);
                         c_auto_side = DynamicSvfBell::calc_coeffs(
                             auto_g,
                             eff_q,
                             self.smoothed_gain_db[0] * side_scale,
                         );
-                        c_click_mid = DynamicSvfBell::calc_coeffs(bell_g[5], 0.9, self.smoothed_gain_db[5]);
+                        c_click_mid =
+                            DynamicSvfBell::calc_coeffs(bell_g[5], 0.9, self.smoothed_gain_db[5]);
                         c_click_side = DynamicSvfBell::calc_coeffs(
                             bell_g[5],
                             0.9,
@@ -812,8 +856,10 @@ pub fn process_block(
                     (target_broad_gain - self.smoothed_broad_gain) * smooth_param_c;
             }
 
-            let mid_in = (dst_l[i] + dst_r[i]) * 0.5;
-            let side_in = (dst_l[i] - dst_r[i]) * 0.5;
+            let dl = if dst_l[i].is_finite() { dst_l[i] } else { 0.0 };
+            let dr = if dst_r[i].is_finite() { dst_r[i] } else { 0.0 };
+            let mid_in = (dl + dr) * 0.5;
+            let side_in = (dl - dr) * 0.5;
             let mut mid_out = mid_in;
             let mut side_out = side_in;
 
@@ -1016,6 +1062,10 @@ impl ChannelStripDsp {
         sr: f32,
         frames: usize,
     ) {
+        let src_abs = if src_abs.is_finite() { src_abs } else { 0.0 };
+        if !self.peak_env.is_finite() {
+            self.peak_env = 0.0;
+        }
         let dt = frames as f32 / sr.max(1.0);
         let att_c = (-dt / (attack_ms.max(0.5) * 0.001)).exp();
         let rel_c = (-dt / (release_ms.max(5.0) * 0.001)).exp();
@@ -1059,7 +1109,7 @@ impl ChannelStripDsp {
         if frames == 0 {
             return;
         }
-        let sr = sample_rate.max(44100.0);
+        let sr = sample_rate.max(8000.0);
         let eff_bpm = bpm.clamp(20.0, 300.0);
         let inv_n = 1.0 / frames as f32;
 
@@ -1114,8 +1164,8 @@ impl ChannelStripDsp {
             cur_w += step_width;
             cur_dg += step_drive;
 
-            let mut l = buf_l[i];
-            let mut r = buf_r[i];
+            let mut l = if buf_l[i].is_finite() { buf_l[i] } else { 0.0 };
+            let mut r = if buf_r[i].is_finite() { buf_r[i] } else { 0.0 };
 
             if cur_dg > 1.02 {
                 let xl = (l * cur_dg).clamp(-3.0, 3.0);

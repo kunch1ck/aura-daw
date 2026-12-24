@@ -35,6 +35,7 @@ interface PlaylistProps {
   patterns: PatternData[];
   clips: PlaylistClip[];
   audioClips: AudioClipInfo[];
+  typingPianoEnabled?: boolean;
   automationClips: AutomationClipInfo[];
   liveRecClips?: LiveRecClip[];
   countInBeatsLeft?: number;
@@ -353,6 +354,7 @@ export function Playlist({
   patterns,
   clips,
   audioClips,
+  typingPianoEnabled = false,
   automationClips,
   liveRecClips = [],
   countInBeatsLeft = 0,
@@ -767,18 +769,21 @@ export function Playlist({
         return;
       }
 
-      if (e.code === 'KeyP' || e.code === 'KeyB') {
-        setTool('draw');
-        return;
-      }
-      if (e.code === 'KeyC') {
-        setTool('slice');
-        return;
-      }
-      if (e.code === 'KeyE') {
-        setTool('erase');
-        return;
-      }
+           if (!typingPianoEnabled) {
+             if (e.code === 'KeyP' || e.code === 'KeyB') {
+               setTool('draw');
+               return;
+             }
+             if (e.code === 'KeyC') {
+               setTool('slice');
+               return;
+             }
+             if (e.code === 'KeyE') {
+               setTool('erase');
+               return;
+             }
+           }
+
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
         const sp = selPatRef.current;

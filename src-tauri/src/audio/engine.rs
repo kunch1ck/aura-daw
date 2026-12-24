@@ -371,7 +371,7 @@ impl ChannelPool {
                 .name(format!("aura-dsp-worker-{w_id}"))
                 .spawn(move || {
                     #[cfg(target_os = "windows")]
-                    unsafe {
+                    let mmcss_handle: *mut std::ffi::c_void = unsafe {
                         #[link(name = "kernel32")]
                         unsafe extern "system" {
                             fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -380,8 +380,31 @@ impl ChannelPool {
                                 n_priority: i32,
                             ) -> i32;
                         }
-                        SetThreadPriority(GetCurrentThread(), 2);
-                    }
+                        #[link(name = "avrt")]
+                        unsafe extern "system" {
+                            fn AvSetMmThreadCharacteristicsW(
+                                task_name: *const u16,
+                                task_index: *mut u32,
+                            ) -> *mut std::ffi::c_void;
+                            fn AvSetMmThreadPriority(
+                                avrt_handle: *mut std::ffi::c_void,
+                                priority: i32,
+                            ) -> i32;
+                        }
+                        const TASK_NAME: [u16; 10] = [
+                            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+                            b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+                        ];
+                        let mut task_idx: u32 = 0;
+                        let h = AvSetMmThreadCharacteristicsW(TASK_NAME.as_ptr(), &mut task_idx);
+                        if !h.is_null() {
+                            AvSetMmThreadPriority(h, 2); // AVRT_PRIORITY_CRITICAL
+                        } else {
+                            SetThreadPriority(GetCurrentThread(), 2);
+                        }
+                        h
+                    };
+
                     let mut local_epoch = 0u64;
                     loop {
                         if sh.shutdown.load(Ordering::Acquire) {
@@ -400,25 +423,21 @@ impl ChannelPool {
                                 break;
                             }
                             let job = unsafe { (*sh.jobs.get())[j] };
-                            if !job.ch_ptr.is_null() {
-                                unsafe {
-                                    let ch = &mut *job.ch_ptr;
-                                    if let Some(inst) = &mut ch.instrument {
-                                        inst.process_stereo(
-                                            &mut ch.buf_l[..job.chunk],
-                                            &mut ch.buf_r[..job.chunk],
-                                            &ch.note_events[..job.ev_count],
-                                            job.sample_rate,
-                                            job.eff_bpm,
-                                            job.is_playing,
-                                            job.beat_phase,
-                                            true,
-                                            job.loop_range,
-                                        );
-                                    }
-                                }
-                            }
+                            Self::run_job(job);
                             sh.done_count.fetch_add(1, Ordering::Release);
+                        }
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    if !mmcss_handle.is_null() {
+                        unsafe {
+                            #[link(name = "avrt")]
+                            unsafe extern "system" {
+                                fn AvRevertMmThreadCharacteristics(
+                                    avrt_handle: *mut std::ffi::c_void,
+                                ) -> i32;
+                            }
+                            AvRevertMmThreadCharacteristics(mmcss_handle);
                         }
                     }
                 })
@@ -430,9 +449,36 @@ impl ChannelPool {
         Self { shared, workers }
     }
 
+    #[inline]
+    fn run_job(job: ChannelJob) {
+        if !job.ch_ptr.is_null() {
+            unsafe {
+                let ch = &mut *job.ch_ptr;
+                if let Some(inst) = &mut ch.instrument {
+                    inst.process_stereo(
+                        &mut ch.buf_l[..job.chunk],
+                        &mut ch.buf_r[..job.chunk],
+                        &ch.note_events[..job.ev_count],
+                        job.sample_rate,
+                        job.eff_bpm,
+                        job.is_playing,
+                        job.beat_phase,
+                        true,
+                        job.loop_range,
+                    );
+                }
+            }
+        }
+    }
+
     fn execute_jobs(&self, jobs: &[ChannelJob]) {
         let count = jobs.len().min(MAX_CHANNELS);
         if count == 0 {
+            return;
+        }
+        // Если активен только 1 VST-инструмент — выполняем прямо тут без синхронизации и unpark
+        if count == 1 {
+            Self::run_job(jobs[0]);
             return;
         }
         unsafe {
@@ -453,25 +499,7 @@ impl ChannelPool {
             if j >= count {
                 break;
             }
-            let job = jobs[j];
-            if !job.ch_ptr.is_null() {
-                unsafe {
-                    let ch = &mut *job.ch_ptr;
-                    if let Some(inst) = &mut ch.instrument {
-                        inst.process_stereo(
-                            &mut ch.buf_l[..job.chunk],
-                            &mut ch.buf_r[..job.chunk],
-                            &ch.note_events[..job.ev_count],
-                            job.sample_rate,
-                            job.eff_bpm,
-                            job.is_playing,
-                            job.beat_phase,
-                            true,
-                            job.loop_range,
-                        );
-                    }
-                }
-            }
+            Self::run_job(jobs[j]);
             self.shared.done_count.fetch_add(1, Ordering::Release);
         }
 
@@ -515,6 +543,7 @@ pub struct MixerTrackSlot {
     pub monitor_mode: u8,
     pub input_source: u8,
     pub rec_prod: Option<rtrb::Producer<f32>>,
+    pub pdc_out_samples: u32,
     pub auto_gain_enabled: bool,
     pub auto_gain_role: AutoGainRole,
     pub auto_gain: AutoGainTracker,
@@ -552,6 +581,7 @@ impl MixerTrackSlot {
             pdc_delay: PdcDelayLine::new(),
             buf_l: vec![0.0; SCRATCH_SIZE],
             buf_r: vec![0.0; SCRATCH_SIZE],
+            pdc_out_samples: 0,
             env_peak: 0.0,
             idle_samples: 0,
             arm: false,
@@ -783,6 +813,8 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
         let used = actual_in[m].saturating_add(fx_lat[m]);
         let delay = req_out[m].saturating_sub(used);
         st.mixer_tracks[m].pdc_delay.set_delay(delay);
+        st.mixer_tracks[m].pdc_out_samples = used.saturating_add(delay);
+
         actual_out[m] = used.saturating_add(delay);
         for r in &st.mixer_tracks[m].routes {
             if r.enabled && r.target_id < mix_n && r.target_id != m {
@@ -794,6 +826,7 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
     }
 
     st.mixer_tracks[0].pdc_delay.set_delay(0);
+    st.mixer_tracks[0].pdc_out_samples = master_req_in;
 
     // 4. Компенсируем разницу между инструментами на одном треке
     for c in 0..ch_count {
@@ -2748,6 +2781,7 @@ fn run_audio_callback(
                     mt.solo = false;
                     mt.idle_samples = 0;
                     mt.pdc_delay.reset();
+                    mt.pdc_out_samples = 0;
                     mt.arm = false;
                     mt.monitor_mode = 0;
                     mt.input_source = 0;
@@ -4214,14 +4248,15 @@ fn run_audio_callback(
         for m_i in 0..active_mix {
             let mt = &mut st.mixer_tracks[m_i];
             let sp = mt.strip_params;
+            let shaper_beat = st.beat_phase - (mt.pdc_out_samples as f64) * beats_per_sample;
             let (s1, _) = mt
                 .strip_dsp
                 .shaper1
-                .step_block(st.beat_phase, chunk, sample_rate);
+                .step_block(shaper_beat, chunk, sample_rate);
             let (s2, _) = mt
                 .strip_dsp
                 .shaper2
-                .step_block(st.beat_phase, chunk, sample_rate);
+                .step_block(shaper_beat, chunk, sample_rate);
             let trig_ch = sp.midi_trigger_channel.min(MAX_CHANNELS - 1);
             mt.strip_dsp.step_midi_env(
                 channel_triggered[trig_ch],
@@ -4477,6 +4512,9 @@ fn run_audio_callback(
                         TrackDevice::Stretch(_) => {}
                     }
                 }
+
+                mt.pdc_delay
+                    .process_in_place(&mut mt.buf_l[..chunk], &mut mt.buf_r[..chunk]);
             }
 
             let mut sc_cfg = st.mixer_tracks[m_idx].strip_params.sidechain;
@@ -4718,6 +4756,7 @@ fn run_audio_callback(
                     (sp.filter_cutoff * 2.0_f32.powf(cutoff_oct)).clamp(20.0, 20000.0)
                 });
 
+                let pdc_beat = st.beat_phase - (mt.pdc_out_samples as f64) * beats_per_sample;
                 mt.strip_dsp.process_audio(
                     &mut mt.buf_l[..chunk],
                     &mut mt.buf_r[..chunk],
@@ -4734,7 +4773,7 @@ fn run_audio_callback(
                     base_pan.clamp(-1.0, 1.0),
                     &trem_cfg,
                     effective_playing,
-                    st.beat_phase,
+                    pdc_beat,
                     eff_bpm,
                 );
 
@@ -4788,9 +4827,6 @@ fn run_audio_callback(
                 }
                 mt.env_peak = (mt.env_peak * 0.86).max(m_peak);
                 TelemetryAtomics::store_f32(&atomics.mixer_peaks_bits[m_idx], mt.env_peak);
-
-                mt.pdc_delay
-                    .process_in_place(&mut mt.buf_l[..chunk], &mut mt.buf_r[..chunk]);
 
                 for (r_idx, r) in mt.routes.iter().enumerate() {
                     let base_r = if r_idx < send_over.len() {
@@ -4983,6 +5019,8 @@ fn run_audio_callback(
                 }
             }
 
+            let master_pdc_beat =
+                st.beat_phase - (master.pdc_out_samples as f64) * beats_per_sample;
             master.strip_dsp.process_audio(
                 &mut master.buf_l[..chunk],
                 &mut master.buf_r[..chunk],
@@ -4999,7 +5037,7 @@ fn run_audio_callback(
                 pan_eff,
                 &trem_cfg,
                 effective_playing,
-                st.beat_phase,
+                master_pdc_beat,
                 eff_bpm,
             );
 

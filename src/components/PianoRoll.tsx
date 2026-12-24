@@ -346,14 +346,12 @@ export function PianoRoll({
         heldPcKeysRef.current.delete(note);
         void invoke('send_note', { channelId: channel.id, key: note, velocity: 0.0, isOn: false });
       }
-    };
+         };
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
+         window.addEventListener('keydown', onKeyDown);
+         return () => {
+           window.removeEventListener('keydown', onKeyDown);
+         };
   }, [isFocused, channel?.id, pattern?.id, autoLenBeats]);
 
   useEffect(() => {
@@ -1088,10 +1086,13 @@ export function PianoRoll({
     }
   };
 
+  const finishInteractionRef = useRef(finishInteraction);
+  finishInteractionRef.current = finishInteraction;
+
   const attachWindowMouseUp = () => {
     const onWinUp = () => {
       window.removeEventListener('mouseup', onWinUp);
-      finishInteraction();
+      finishInteractionRef.current();
     };
     window.addEventListener('mouseup', onWinUp);
   };
@@ -1618,7 +1619,6 @@ export function PianoRoll({
           }}
           onMouseDown={handleGridMouseDown}
           onMouseMove={handleGridMouseMove}
-          onMouseUp={finishInteraction}
         />
         <canvas
           ref={playheadCanvasRef}

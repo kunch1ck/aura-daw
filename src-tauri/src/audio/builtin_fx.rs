@@ -67,7 +67,7 @@ impl EqBandDsp {
     }
 
     pub fn update_coeffs(&mut self, sample_rate: f32) {
-        let sr = sample_rate.max(44100.0);
+        let sr = sample_rate.max(8000.0);
         let freq = self.params.freq.clamp(20.0, sr * 0.45);
         let gain_db = self.params.gain_db.clamp(-18.0, 18.0);
         let q = self.params.q.clamp(0.25, 10.0);

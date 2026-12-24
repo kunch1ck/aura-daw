@@ -31,6 +31,12 @@ interface TopBarProps {
   onToggleLowLatency: () => void;
   onToggleRecPostFx: () => void;
   onTransportStopped: () => void;
+  typingPianoEnabled: boolean;
+  typingOctave: number;
+  midiLedHot: boolean;
+  selectedChannelName: string;
+  onToggleTypingPiano: () => void;
+  onChangeTypingOctave: (nextOct: number) => void;
 }
 
 const TABS: WorkspaceTab[] = ['Session', 'Arrangement', 'Modular'];
@@ -128,6 +134,12 @@ export function TopBar({
   onToggleLowLatency,
   onToggleRecPostFx,
   onTransportStopped,
+  typingPianoEnabled,
+  typingOctave,
+  midiLedHot,
+  selectedChannelName,
+  onToggleTypingPiano,
+  onChangeTypingOctave,
 }: TopBarProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [bpm, setBpm] = useState(projectBpm || 128.0);
@@ -210,6 +222,22 @@ export function TopBar({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onSaveProject, onTransportStopped]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen<boolean>('aura:transport-sync', (ev) => {
+        playingRef.current = ev.payload;
+        setIsPlaying(ev.payload);
+        if (!ev.payload) onTransportStopped();
+      }).then((fn) => {
+        unlisten = fn;
+      })
+    );
+    return () => {
+      unlisten?.();
+    };
+  }, [onTransportStopped]);
 
   useEffect(() => {
     let rafId = 0;
@@ -677,6 +705,56 @@ export function TopBar({
           >
             {inCountIn ? Math.ceil(countInBeatsLeft) : <IconRec />}
           </button>
+
+          <span className="tb-sep-v" />
+
+          <button
+            className={`tb-t-btn metro ${metronome ? 'active' : ''}`}
+            onClick={onToggleMetronome}
+            title="Метроном (клик по долям)"
+          >
+            <IconMetro />
+          </button>
+          <button
+            className={`tb-t-btn lowlat ${lowLatencyMonitor ? 'active' : ''}`}
+            onClick={onToggleLowLatency}
+            title="Low-Latency Monitor: обход тяжёлых VST на Master при мониторинге входа"
+          >
+            <IconBolt />
+          </button>
+
+          <div
+            className="tb-piano-wrap"
+            title={`Typing Piano → ${selectedChannelName} (Ctrl+T · работает даже в окне VST/CLAP)`}
+          >
+            <button
+              className={`tb-t-btn piano-tog ${typingPianoEnabled ? 'active' : ''}`}
+              onClick={onToggleTypingPiano}
+            >
+              🎹
+            </button>
+            <button
+              className="tb-oct-btn"
+              onClick={() => onChangeTypingOctave(Math.max(-2, typingOctave - 1))}
+              title="Октава ниже"
+            >
+              −
+            </button>
+            <span className="tb-oct-lbl" title="Базовая октава клавиатуры">
+              C{3 + typingOctave}
+            </span>
+            <button
+              className="tb-oct-btn"
+              onClick={() => onChangeTypingOctave(Math.min(2, typingOctave + 1))}
+              title="Октава выше"
+            >
+              +
+            </button>
+            <span
+              className={`tb-midi-led ${midiLedHot ? 'hot' : ''}`}
+              title={`Индикатор входящих MIDI / клавиш → ${selectedChannelName}`}
+            />
+          </div>
 
           <span className="tb-sep-v" />
 
