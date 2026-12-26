@@ -129,6 +129,15 @@ unsafe extern "system" {
     fn GetParent(hwnd: Hwnd) -> Hwnd;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: Hwnd, lp_point: *mut Point) -> i32;
+    fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+    fn RedrawWindow(
+        hwnd: Hwnd,
+        lprc_update: *const Rect,
+        hrgn_update: *mut c_void,
+        flags: u32,
+    ) -> i32;
+    fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
+    fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn IsIconic(hwnd: Hwnd) -> i32;
     fn GetForegroundWindow() -> Hwnd;
     fn GetFocus() -> Hwnd;
@@ -172,6 +181,8 @@ pub struct PluginViewportLayoutDto {
     pub h: f64,
     pub z_order: u32,
     pub occluders: Vec<RectDto>,
+    #[serde(default)]
+    pub clip_rect: Option<RectDto>,
 }
 
 #[derive(Clone, Copy)]
@@ -226,6 +237,24 @@ pub fn set_playing_mirror(playing: bool) {
     if let Some(svc) = HOOK_SERVICES.get() {
         svc.playing_mirror.store(playing, Ordering::Relaxed);
     }
+}
+
+#[allow(dead_code)]
+pub fn main_dpi_scale() -> f64 {
+    let main_hwnd = MAIN_HWND.load(Ordering::Acquire) as Hwnd;
+    if main_hwnd.is_null() {
+        return 1.0;
+    }
+    unsafe {
+        let dpi = GetDpiForWindow(main_hwnd);
+        if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 }
+    }
+}
+
+pub fn get_viewport_size(instance_id: u64) -> Option<(u32, u32, bool)> {
+    let map = viewports_map().lock().ok()?;
+    let vp = map.get(&instance_id)?;
+    Some((vp.native_w, vp.native_h, vp.resizable))
 }
 
 pub fn init_main_window(
@@ -295,7 +324,7 @@ unsafe fn is_plugin_hwnd_focused() -> bool {
         if fg.is_null() {
             return false;
         }
-        let Ok(map) = viewports_map().lock() else {
+        let Ok(map) = viewports_map().try_lock() else {
             return false;
         };
         for vp in map.values() {
@@ -336,7 +365,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
         let was_down = (l_param & (1 << 30)) != 0;
         let is_up = (l_param & (1 << 31)) != 0;
 
-        // Всегда отпускаем зажатую по скан-коду ноту при KeyUp, даже если фокус сменился
         if is_up && (scan as usize) < 64 {
             if let Ok(mut held) = held_scan_notes_map().lock() {
                 if let Some(key) = held[scan as usize].take() {
@@ -354,7 +382,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
         let ctrl_down = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
         let alt_down = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
 
-        // Ctrl+T внутри плагина: переключить Typing Keyboard
         if !is_up && !was_down && ctrl_down && !alt_down && scan == 0x14 {
             let next = !svc.midi.is_typing_enabled();
             svc.midi.set_typing_piano(next, svc.midi.typing_octave());
@@ -362,7 +389,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
             return 1;
         }
 
-        // F4..F10 из плагина -> пробрасываем в DAW (чтобы можно было вызвать F9 Микшер и т.д.)
         if !is_up && !was_down && !ctrl_down && !alt_down && (0x73..=0x79).contains(&w_param) {
             let key_name = match w_param {
                 0x73 => "F4",
@@ -384,7 +410,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
             return CallNextHookEx(hook, code, w_param, l_param);
         }
 
-        // Space -> Play / Pause прямо из плагина
         if !is_up && !was_down && !ctrl_down && !alt_down && scan == 0x39 {
             let next = !svc.playing_mirror.load(Ordering::Relaxed);
             svc.playing_mirror.store(next, Ordering::Relaxed);
@@ -393,7 +418,6 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
             return 1;
         }
 
-        // Игровые ноты клавиатуры
         if svc.midi.is_typing_enabled() && !ctrl_down && !alt_down && !is_extended {
             if let Some(semi) = scan_to_semitone(scan) {
                 if !is_up {
@@ -416,7 +440,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, w_param: usize, l_param:
     }
 }
 
-pub type ResizeFn = unsafe fn(ctx: *mut c_void, width: u32, height: u32);
+pub type ResizeFn = unsafe fn(ctx: *mut c_void, width: u32, height: u32) -> (u32, u32);
 
 pub struct WindowCallbackData {
     pub instance_id: u64,
@@ -424,6 +448,8 @@ pub struct WindowCallbackData {
     pub on_resize: ResizeFn,
     pub internal_resize: bool,
     pub in_host_resize: bool,
+    pub last_actual_w: u32,
+    pub last_actual_h: u32,
     outer_hwnd: Hwnd,
     inner_hwnd: Hwnd,
     resizable: bool,
@@ -437,6 +463,8 @@ impl WindowCallbackData {
             on_resize,
             internal_resize: false,
             in_host_resize: false,
+            last_actual_w: 0,
+            last_actual_h: 0,
             outer_hwnd: ptr::null_mut(),
             inner_hwnd: ptr::null_mut(),
             resizable: false,
@@ -453,7 +481,6 @@ unsafe extern "system" fn viewport_wnd_proc(
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCallbackData;
         match msg {
-            WM_ERASEBKGND => 1,
             WM_MOUSEACTIVATE => {
                 if !ptr.is_null() {
                     let inst_id = (*ptr).instance_id;
@@ -483,19 +510,35 @@ unsafe extern "system" fn viewport_wnd_proc(
                     let w = (l_param & 0xFFFF) as i32;
                     let h = ((l_param >> 16) & 0xFFFF) as i32;
                     if data.resizable && !data.inner_hwnd.is_null() && w > 0 && h > 0 {
-                        SetWindowPos(
-                            data.inner_hwnd,
-                            ptr::null_mut(),
-                            0,
-                            0,
-                            w,
-                            h,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
                         if !data.internal_resize {
                             data.in_host_resize = true;
-                            (data.on_resize)(data.ctx, w as u32, h as u32);
+                            let (aw, ah) = (data.on_resize)(data.ctx, w as u32, h as u32);
                             data.in_host_resize = false;
+                            let aw_i = (aw as i32).max(100);
+                            let ah_i = (ah as i32).max(80);
+                            data.last_actual_w = aw_i as u32;
+                            data.last_actual_h = ah_i as u32;
+                            let ix = ((w - aw_i) / 2).max(0);
+                            let iy = ((h - ah_i) / 2).max(0);
+                            SetWindowPos(
+                                data.inner_hwnd,
+                                ptr::null_mut(),
+                                ix,
+                                iy,
+                                aw_i,
+                                ah_i,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        } else {
+                            SetWindowPos(
+                                data.inner_hwnd,
+                                ptr::null_mut(),
+                                0,
+                                0,
+                                w,
+                                h,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
                         }
                     }
                 }
@@ -512,7 +555,12 @@ unsafe extern "system" fn host_wnd_proc(
     w_param: usize,
     l_param: isize,
 ) -> isize {
-    unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    unsafe {
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        DefWindowProcW(hwnd, msg, w_param, l_param)
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -554,7 +602,7 @@ fn ensure_classes_registered() -> (Vec<u16>, Vec<u16>) {
             h_instance: h_inst,
             h_icon: ptr::null_mut(),
             h_cursor: cursor,
-            hbr_background: bg_brush,
+            hbr_background: ptr::null_mut(),
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: host_cls.as_ptr(),
             h_icon_sm: ptr::null_mut(),
@@ -580,18 +628,30 @@ pub fn create_plugin_window(
     let inner_h = client_h.max(120) as i32;
     cb_data.instance_id = instance_id;
     cb_data.resizable = resizable;
+    cb_data.last_actual_w = inner_w as u32;
+    cb_data.last_actual_h = inner_h as u32;
 
     let owner_hwnd = MAIN_HWND.load(Ordering::Acquire) as Hwnd;
 
     unsafe {
+        let mut spawn_x = 0i32;
+        let mut spawn_y = 0i32;
+        if !owner_hwnd.is_null() {
+            let mut origin = Point { x: 0, y: 0 };
+            if ClientToScreen(owner_hwnd, &mut origin) != 0 {
+                spawn_x = origin.x;
+                spawn_y = origin.y;
+            }
+        }
+
         let h_inst = GetModuleHandleW(ptr::null());
         let outer_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             frame_cls.as_ptr(),
             wide_title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            -32000,
-            -32000,
+            spawn_x,
+            spawn_y,
             inner_w,
             inner_h,
             owner_hwnd,
@@ -632,7 +692,7 @@ pub fn create_plugin_window(
                     native_w: inner_w as u32,
                     native_h: inner_h as u32,
                     resizable,
-                    last_phys: (-32000, -32000, inner_w, inner_h),
+                    last_phys: (spawn_x, spawn_y, inner_w, inner_h),
                     last_shown: false,
                 },
             );
@@ -668,7 +728,11 @@ pub fn resize_client_area(hwnd: Hwnd, client_w: u32, client_h: u32, resizable: b
             }
             (*ptr).internal_resize = true;
             (*ptr).resizable = resizable;
+            (*ptr).last_actual_w = inner_w as u32;
+            (*ptr).last_actual_h = inner_h as u32;
             let inst_id = (*ptr).instance_id;
+            let inner_hwnd = (*ptr).inner_hwnd;
+
             if let Ok(mut map) = viewports_map().lock() {
                 if let Some(vp) = map.get_mut(&inst_id) {
                     vp.native_w = inner_w as u32;
@@ -676,9 +740,10 @@ pub fn resize_client_area(hwnd: Hwnd, client_w: u32, client_h: u32, resizable: b
                     vp.resizable = resizable;
                 }
             }
-            if !(*ptr).inner_hwnd.is_null() {
+
+            if !inner_hwnd.is_null() {
                 SetWindowPos(
-                    (*ptr).inner_hwnd,
+                    inner_hwnd,
                     ptr::null_mut(),
                     0,
                     0,
@@ -714,7 +779,7 @@ pub fn resize_client_area(hwnd: Hwnd, client_w: u32, client_h: u32, resizable: b
 }
 
 pub fn show_plugin_window(_hwnd: Hwnd) {
-    // Видимостью и Z-order теперь управляет sync_plugin_viewports из React
+    // Видимостью и Z-order управляет sync_plugin_viewports из React
 }
 
 pub fn hide_plugin_window(hwnd: Hwnd) {
@@ -730,8 +795,10 @@ pub fn hide_viewport_by_id(instance_id: u64) {
     if let Ok(mut map) = viewports_map().lock() {
         if let Some(vp) = map.get_mut(&instance_id) {
             vp.last_shown = false;
+            let outer = vp.outer_hwnd;
+            drop(map);
             unsafe {
-                ShowWindow(vp.outer_hwnd, SW_HIDE);
+                ShowWindow(outer, SW_HIDE);
             }
         }
     }
@@ -775,10 +842,10 @@ pub fn sync_viewports_on_main_thread(
 }
 
 pub fn reapply_cached_layouts_on_main_thread(app: &tauri::AppHandle) {
-    let snap = cached_sync_slot()
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|c| (c.workspace_rect.clone(), c.css_w, c.css_h, c.layouts.clone())));
+    let snap = cached_sync_slot().lock().ok().and_then(|g| {
+        g.as_ref()
+            .map(|c| (c.workspace_rect.clone(), c.css_w, c.css_h, c.layouts.clone()))
+    });
     let Some((ws, cw, ch, layouts)) = snap else {
         return;
     };
@@ -801,13 +868,29 @@ fn apply_viewport_layouts(
         return;
     }
 
+    // 1. Быстро забираем снимок состояний без удержания Mutex во время Win32-вызовов (иначе возможен deadlock с Waves!)
+    let mut snapshot: HashMap<u64, ViewportEntry> = {
+        let Ok(map) = viewports_map().lock() else {
+            return;
+        };
+        map.clone()
+    };
+
     unsafe {
         if IsIconic(main_hwnd) != 0 {
-            if let Ok(mut map) = viewports_map().lock() {
-                for vp in map.values_mut() {
-                    if vp.last_shown {
-                        ShowWindow(vp.outer_hwnd, SW_HIDE);
-                        vp.last_shown = false;
+            let mut hidden_ids = Vec::new();
+            for vp in snapshot.values() {
+                if vp.last_shown {
+                    ShowWindow(vp.outer_hwnd, SW_HIDE);
+                    hidden_ids.push(vp.instance_id);
+                }
+            }
+            if !hidden_ids.is_empty() {
+                if let Ok(mut map) = viewports_map().lock() {
+                    for id in hidden_ids {
+                        if let Some(vp) = map.get_mut(&id) {
+                            vp.last_shown = false;
+                        }
                     }
                 }
             }
@@ -830,17 +913,22 @@ fn apply_viewport_layouts(
         let ws_r = origin.x + ((workspace_rect.x + workspace_rect.w) * sx).round() as i32;
         let ws_b = origin.y + ((workspace_rect.y + workspace_rect.h) * sy).round() as i32;
 
-        let Ok(mut map) = viewports_map().lock() else {
-            return;
-        };
+        let fg = GetForegroundWindow();
+        let app_in_foreground = !fg.is_null()
+            && (fg == main_hwnd
+                || IsChild(main_hwnd, fg) != 0
+                || snapshot
+                    .values()
+                    .any(|vp| vp.outer_hwnd == fg || IsChild(vp.outer_hwnd, fg) != 0));
 
         let mut sorted: Vec<&PluginViewportLayoutDto> = layouts.iter().collect();
         sorted.sort_by(|a, b| b.z_order.cmp(&a.z_order));
 
         let mut visible_z_chain: Vec<Hwnd> = Vec::new();
+        let mut updates: Vec<(u64, u32, u32, (i32, i32, i32, i32), bool)> = Vec::new();
 
         for lay in &sorted {
-            let Some(vp) = map.get_mut(&lay.instance_id) else {
+            let Some(mut vp) = snapshot.get(&lay.instance_id).copied() else {
                 continue;
             };
 
@@ -848,6 +936,7 @@ fn apply_viewport_layouts(
                 if vp.last_shown {
                     ShowWindow(vp.outer_hwnd, SW_HIDE);
                     vp.last_shown = false;
+                    updates.push((vp.instance_id, vp.native_w, vp.native_h, vp.last_phys, false));
                 }
                 continue;
             }
@@ -857,16 +946,26 @@ fn apply_viewport_layouts(
             let pw = (lay.w * sx).round().max(1.0) as i32;
             let ph = (lay.h * sy).round().max(1.0) as i32;
 
-            // Пересечение окна плагина с областью workspace-canvas
-            let vis_l = (ws_l - px).clamp(0, pw);
-            let vis_t = (ws_t - py).clamp(0, ph);
-            let vis_r = (ws_r - px).clamp(0, pw);
-            let vis_b = (ws_b - py).clamp(0, ph);
+            let (cl_l, cl_t, cl_r, cl_b) = if let Some(cr) = &lay.clip_rect {
+                let c_l = origin.x + (cr.x * sx).round() as i32;
+                let c_t = origin.y + (cr.y * sy).round() as i32;
+                let c_r = origin.x + ((cr.x + cr.w) * sx).round() as i32;
+                let c_b = origin.y + ((cr.y + cr.h) * sy).round() as i32;
+                (ws_l.max(c_l), ws_t.max(c_t), ws_r.min(c_r), ws_b.min(c_b))
+            } else {
+                (ws_l, ws_t, ws_r, ws_b)
+            };
+
+            let vis_l = (cl_l - px).clamp(0, pw);
+            let vis_t = (cl_t - py).clamp(0, ph);
+            let vis_r = (cl_r - px).clamp(0, pw);
+            let vis_b = (cl_b - py).clamp(0, ph);
 
             if vis_r <= vis_l || vis_b <= vis_t {
                 if vp.last_shown {
                     ShowWindow(vp.outer_hwnd, SW_HIDE);
                     vp.last_shown = false;
+                    updates.push((vp.instance_id, vp.native_w, vp.native_h, vp.last_phys, false));
                 }
                 continue;
             }
@@ -896,6 +995,7 @@ fn apply_viewport_layouts(
                 if vp.last_shown {
                     ShowWindow(vp.outer_hwnd, SW_HIDE);
                     vp.last_shown = false;
+                    updates.push((vp.instance_id, vp.native_w, vp.native_h, vp.last_phys, false));
                 }
                 continue;
             }
@@ -909,21 +1009,27 @@ fn apply_viewport_layouts(
                 if vp.last_phys.2 == pw && vp.last_phys.3 == ph {
                     flags |= SWP_NOSIZE;
                 }
-                let cb_ptr = GetWindowLongPtrW(vp.outer_hwnd, GWLP_USERDATA) as *mut WindowCallbackData;
-                if !cb_ptr.is_null() {
-                    (*cb_ptr).in_host_resize = true;
-                }
+                let cb_ptr =
+                    GetWindowLongPtrW(vp.outer_hwnd, GWLP_USERDATA) as *mut WindowCallbackData;
                 SetWindowPos(vp.outer_hwnd, ptr::null_mut(), px, py, pw, ph, flags);
                 if vp.resizable {
-                    SetWindowPos(
-                        vp.inner_hwnd,
-                        ptr::null_mut(),
-                        0,
-                        0,
-                        pw,
-                        ph,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    if !cb_ptr.is_null()
+                        && (*cb_ptr).last_actual_w > 0
+                        && (*cb_ptr).last_actual_h > 0
+                    {
+                        vp.native_w = (*cb_ptr).last_actual_w;
+                        vp.native_h = (*cb_ptr).last_actual_h;
+                    } else {
+                        SetWindowPos(
+                            vp.inner_hwnd,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            pw,
+                            ph,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
                 } else {
                     let ix = ((pw - vp.native_w as i32) / 2).max(0);
                     let iy = ((ph - vp.native_h as i32) / 2).max(0);
@@ -937,9 +1043,7 @@ fn apply_viewport_layouts(
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                if !cb_ptr.is_null() {
-                    (*cb_ptr).in_host_resize = false;
-                }
+                RedrawWindow(vp.outer_hwnd, ptr::null(), ptr::null_mut(), 0x0001 | 0x0004);
                 vp.last_phys = rect_tuple;
             }
 
@@ -953,26 +1057,54 @@ fn apply_viewport_layouts(
             }
 
             if !vp.last_shown {
+                let child = GetWindow(vp.inner_hwnd, 5); // GW_CHILD
+                if !child.is_null() && IsWindowVisible(child) == 0 {
+                    ShowWindow(child, SW_SHOWNOACTIVATE);
+                }
+                ShowWindow(vp.inner_hwnd, SW_SHOWNOACTIVATE);
                 ShowWindow(vp.outer_hwnd, SW_SHOWNOACTIVATE);
+                // Только асинхронная перерисовка (без RDW_UPDATENOW, чтобы не ловить синхронный deadlock на Waves/OpenGL)
+                RedrawWindow(vp.outer_hwnd, ptr::null(), ptr::null_mut(), 0x0001 | 0x0080);
                 vp.last_shown = true;
             }
 
+            updates.push((
+                vp.instance_id,
+                vp.native_w,
+                vp.native_h,
+                vp.last_phys,
+                vp.last_shown,
+            ));
+            snapshot.insert(vp.instance_id, vp);
             visible_z_chain.push(vp.outer_hwnd);
         }
 
-        // Выстраиваем Z-order между видимыми плагинами (от верхнего к нижнему)
-        let mut prev_hwnd: Hwnd = ptr::null_mut(); // HWND_TOP = 0
-        for &hwnd in &visible_z_chain {
-            SetWindowPos(
-                hwnd,
-                prev_hwnd,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            prev_hwnd = hwnd;
+        if let Ok(mut map) = viewports_map().lock() {
+            for (id, nw, nh, lp, ls) in updates {
+                if let Some(vp) = map.get_mut(&id) {
+                    vp.native_w = nw;
+                    vp.native_h = nh;
+                    vp.last_phys = lp;
+                    vp.last_shown = ls;
+                }
+            }
+        }
+
+        // Поднимаем плагины поверх окна DAW ТОЛЬКО если Aura сейчас активное окно (не перекрываем VS Code!)
+        if app_in_foreground {
+            let mut prev_hwnd: Hwnd = ptr::null_mut();
+            for &hwnd in &visible_z_chain {
+                SetWindowPos(
+                    hwnd,
+                    prev_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                prev_hwnd = hwnd;
+            }
         }
     }
 }

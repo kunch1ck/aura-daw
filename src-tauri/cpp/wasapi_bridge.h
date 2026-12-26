@@ -16,6 +16,7 @@ typedef struct AuraWasapiEndpoint {
     uint32_t min_shared_frames;
     uint32_t default_shared_frames;
     uint32_t max_shared_frames;
+    uint32_t exclusive_rates_mask;
 } AuraWasapiEndpoint;
 
 typedef void (*AuraWasapiRenderCb)(

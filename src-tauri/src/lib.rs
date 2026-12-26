@@ -1292,6 +1292,12 @@ fn update_audio_clip_group_mix(
             ac.sample_settings.enabled = enabled;
         }
     }
+    eprintln!(
+        "[AudioClip Mix] group_id={} -> mixer_track={} (total_clips={})",
+        group_id,
+        clamped_mix,
+        proj.audio_clips.len()
+    );
     state
         .project
         .sync_arrangement_to_audio(&state.audio, &state.samples, &proj);
@@ -2879,6 +2885,11 @@ fn sync_plugin_viewports(
 }
 
 #[tauri::command]
+fn get_plugin_viewport_size(instance_id: u64) -> Option<(u32, u32, bool)> {
+    win32_window::get_viewport_size(instance_id)
+}
+
+#[tauri::command]
 fn hide_plugin_gui(app: tauri::AppHandle, instance_id: u64) {
     let _ = app.run_on_main_thread(move || {
         win32_window::hide_viewport_by_id(instance_id);
@@ -3275,6 +3286,7 @@ pub fn run() {
             configure_audio,
             set_playing,
             set_bpm,
+            get_plugin_viewport_size,
             set_master_gain,
             reset_playhead,
             seek_beats,

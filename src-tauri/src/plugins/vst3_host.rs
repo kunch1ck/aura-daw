@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::clap_ffi::{ClapEventNote, CLAP_EVENT_NOTE_ON};
 use super::clap_host::DiscoveredPlugin;
 use super::win32_window::{
-    create_plugin_window, destroy_plugin_window, resize_client_area, show_plugin_window, Hwnd,
-    PluginGuiInfo, WindowCallbackData,
+    create_plugin_window, destroy_plugin_window, get_viewport_size, main_dpi_scale,
+    resize_client_area, show_plugin_window, Hwnd, PluginGuiInfo, WindowCallbackData,
 };
 
 const MAX_FRAMES: usize = 4096;
@@ -67,16 +67,27 @@ unsafe extern "C" {
         is_playing: bool,
         beat_pos: f64,
     );
+    fn aura_vst3_prepare_gui(
+        handle: *mut AuraVst3Handle,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_resizable: *mut bool,
+    ) -> bool;
     fn aura_vst3_open_gui(
         handle: *mut AuraVst3Handle,
         hwnd: *mut c_void,
+        scale_factor: f32,
         out_w: *mut u32,
         out_h: *mut u32,
         out_resizable: *mut bool,
         resize_cb: AuraVst3ResizeCb,
         resize_ctx: *mut c_void,
     ) -> bool;
-    fn aura_vst3_resize_gui(handle: *mut AuraVst3Handle, width: u32, height: u32);
+    fn aura_vst3_resize_gui(
+        handle: *mut AuraVst3Handle,
+        io_width: *mut u32,
+        io_height: *mut u32,
+    );
     fn aura_vst3_destroy(handle: *mut AuraVst3Handle);
     fn aura_vst3_get_state(handle: *mut AuraVst3Handle, out_len: *mut i32) -> *mut u8;
     fn aura_vst3_set_state(handle: *mut AuraVst3Handle, data: *const u8, len: i32) -> bool;
@@ -297,15 +308,18 @@ unsafe extern "C" fn on_plugin_resize_req(ctx: *mut c_void, width: u32, height: 
     }
 }
 
-unsafe fn on_win32_resize_vst3(ctx: *mut c_void, width: u32, height: u32) {
+unsafe fn on_win32_resize_vst3(ctx: *mut c_void, width: u32, height: u32) -> (u32, u32) {
     unsafe {
         if ctx.is_null() {
-            return;
+            return (width, height);
         }
         let g = &*(ctx as *const Vst3GuiBox);
+        let mut w = width;
+        let mut h = height;
         if g.resizable && !g.handle.is_null() {
-            aura_vst3_resize_gui(g.handle, width, height);
+            aura_vst3_resize_gui(g.handle, &mut w, &mut h);
         }
+        (w, h)
     }
 }
 
@@ -450,16 +464,29 @@ impl Vst3MainPlugin {
 
     pub fn open_gui(&mut self) -> Result<PluginGuiInfo, String> {
         if self.gui_created && !self.gui_box.hwnd.is_null() {
+            let (w, h, resizable) = get_viewport_size(self.instance_id)
+                .unwrap_or((self.last_w, self.last_h, self.gui_box.resizable));
+            self.last_w = w;
+            self.last_h = h;
             show_plugin_window(self.gui_box.hwnd);
             return Ok(PluginGuiInfo {
                 instance_id: self.instance_id,
                 name: self.name.clone(),
-                width: self.last_w,
-                height: self.last_h,
-                resizable: self.gui_box.resizable,
+                width: w,
+                height: h,
+                resizable,
                 is_instrument: self.is_instrument,
             });
         }
+
+        let mut w = 800u32;
+        let mut h = 520u32;
+        let mut resizable = false;
+        if !unsafe { aura_vst3_prepare_gui(self.handle, &mut w, &mut h, &mut resizable) } {
+            return Err("VST3 плагин не предоставил Win32 GUI".into());
+        }
+        w = w.max(200);
+        h = h.max(120);
 
         let cb_data = Box::new(WindowCallbackData::new(
             &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
@@ -467,45 +494,56 @@ impl Vst3MainPlugin {
         ));
 
         let (hwnd, cb_box) =
-            create_plugin_window(self.instance_id, &self.name, 800, 520, true, cb_data);
+            create_plugin_window(self.instance_id, &self.name, w, h, resizable, cb_data);
         self.gui_box.hwnd = hwnd;
+        self.gui_box.resizable = resizable;
         self.win_cb_box = Some(cb_box);
 
-        let mut w = 800u32;
-        let mut h = 520u32;
-        let mut resizable = false;
+        let mut post_w = w;
+        let mut post_h = h;
+        let mut post_res = resizable;
+        let dpi_scale = main_dpi_scale() as f32;
 
         let ok = unsafe {
             aura_vst3_open_gui(
                 self.handle,
                 hwnd,
-                &mut w,
-                &mut h,
-                &mut resizable,
+                dpi_scale,
+                &mut post_w,
+                &mut post_h,
+                &mut post_res,
                 on_plugin_resize_req,
                 &mut *self.gui_box as *mut Vst3GuiBox as *mut c_void,
             )
         };
 
         if !ok {
-            destroy_plugin_window(hwnd);
             self.gui_box.hwnd = ptr::null_mut();
             self.win_cb_box = None;
-            return Err("VST3 плагин не предоставил Win32 GUI".into());
+            destroy_plugin_window(hwnd);
+            return Err("Не удалось встроить GUI VST3 плагина".into());
         }
 
-        self.gui_box.resizable = resizable;
-        self.last_w = w.max(200);
-        self.last_h = h.max(120);
-        resize_client_area(hwnd, self.last_w, self.last_h, resizable);
-        show_plugin_window(hwnd);
         self.gui_created = true;
+        self.last_w = post_w.max(200);
+        self.last_h = post_h.max(120);
+        self.gui_box.resizable = post_res;
+
+        if self.last_w != w || self.last_h != h || post_res != resizable {
+            resize_client_area(hwnd, self.last_w, self.last_h, post_res);
+        }
+        show_plugin_window(hwnd);
+        eprintln!(
+            "[VST3 GUI] '{}' id={} size={}x{} resizable={}",
+            self.name, self.instance_id, self.last_w, self.last_h, post_res
+        );
+
         Ok(PluginGuiInfo {
             instance_id: self.instance_id,
             name: self.name.clone(),
             width: self.last_w,
             height: self.last_h,
-            resizable,
+            resizable: post_res,
             is_instrument: self.is_instrument,
         })
     }

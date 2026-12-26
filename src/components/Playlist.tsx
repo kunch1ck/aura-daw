@@ -18,6 +18,7 @@ import {
   type SampleSettingsDto,
 } from '../types/audio';
 import type { LastTouchedParam } from '../types/modulation';
+import { MixerTrackPicker } from './MixerTrackPicker';
 import {
   drawCrispFallbackWaveform,
   drawHdWaveform,
@@ -52,6 +53,13 @@ interface PlaylistProps {
   onSelectPattern: (id: number) => void;
   onDoubleClickPattern: (id: number) => void;
   onOpenAudioClipSettings: (clipId: number) => void;
+  onUpdateAudioClipGroupMix: (
+    groupId: number,
+    mixerTrack: number,
+    volume: number,
+    pan: number,
+    enabled: boolean
+  ) => void;
   onCreatePattern: (name: string) => void;
   onDeletePattern: (id: number) => void;
   onSplitPattern: (id: number) => void;
@@ -355,6 +363,7 @@ export function Playlist({
   clips,
   audioClips,
   typingPianoEnabled = false,
+  onUpdateAudioClipGroupMix,
   automationClips,
   liveRecClips = [],
   countInBeatsLeft = 0,
@@ -3315,6 +3324,10 @@ export function Playlist({
   };
 
   const totalSel = selPatIds.size + selAudIds.size + selAutoIds.size;
+  const selectedAudioClip =
+    selAudIds.size > 0
+      ? localAudioClips.find((a) => selAudIds.has(a.id))
+      : undefined;
   const selTrackName = mixerTracks.find((m) => m.id === selectedMixerTrackId)?.name ?? 'Master';
 
   return (
@@ -3614,6 +3627,72 @@ export function Playlist({
             </button>
           </div>
         </div>
+
+        {selectedAudioClip && (
+          <div className="audio-clip-inspector">
+            <span className="aci-title" title={selectedAudioClip.name}>
+              🎵 {selectedAudioClip.name}
+            </span>
+
+            <label className="aci-ctrl">
+              <span>Канал</span>
+<MixerTrackPicker
+                value={selectedAudioClip.mixer_track ?? 0}
+                tracks={mixerTracks}
+                className="plx-select"
+                title="Канал микшера для аудиоклипа"
+                onChange={(nextMix) => {
+                  const gid =
+                    selectedAudioClip.group_id && selectedAudioClip.group_id !== 0
+                      ? selectedAudioClip.group_id
+                      : selectedAudioClip.id;
+                  const vol =
+                    selectedAudioClip.volume ??
+                    selectedAudioClip.sample_settings?.vol ??
+                    1.0;
+                  const pan = selectedAudioClip.sample_settings?.pan ?? 0.0;
+                  const en = selectedAudioClip.sample_settings?.enabled ?? true;
+                  onUpdateAudioClipGroupMix(gid, nextMix, vol, pan, en);
+                }}
+              />
+            </label>
+
+            <label className="aci-ctrl">
+              <span>Vol {Math.round((selectedAudioClip.volume ?? 1.0) * 100)}%</span>
+              <input
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.01}
+                value={selectedAudioClip.volume ?? 1.0}
+                onChange={(e) => {
+                  const nextVol = Number(e.target.value);
+                  const gid =
+                    selectedAudioClip.group_id && selectedAudioClip.group_id !== 0
+                      ? selectedAudioClip.group_id
+                      : selectedAudioClip.id;
+                  const pan = selectedAudioClip.sample_settings?.pan ?? 0.0;
+                  const en = selectedAudioClip.sample_settings?.enabled ?? true;
+                  onUpdateAudioClipGroupMix(
+                    gid,
+                    selectedAudioClip.mixer_track ?? 0,
+                    nextVol,
+                    pan,
+                    en
+                  );
+                }}
+              />
+            </label>
+
+            <button
+              className="mini-action-btn"
+              onClick={() => onOpenAudioClipSettings(selectedAudioClip.id)}
+              title="Открыть полные настройки аудиоклипа"
+            >
+              ⚙ Настройки
+            </button>
+          </div>
+        )}
 
         {editedAutoClip && (
           <div className="auto-clip-inspector">

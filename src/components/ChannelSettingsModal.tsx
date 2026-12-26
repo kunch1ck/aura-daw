@@ -15,6 +15,7 @@ import {
 import { ChannelSettingsTabEnv } from './ChannelSettingsTabEnv';
 import { defaultInstrumentTabSettings } from '../types/audio';
 import { ChannelSettingsTabMisc } from './ChannelSettingsTabMisc';
+import { MixerTrackPicker } from './MixerTrackPicker';
 import { defaultMiscTabSettings } from '../types/audio';
 import {
   drawCrispFallbackWaveform,
@@ -34,6 +35,13 @@ interface ChannelSettingsModalProps {
   mixerTracks: MixerTrackInfo[];
   uiScale?: number;
   onClose: () => void;
+  onQuickAudioClipMix?: (
+    groupId: number,
+    mixerTrack: number,
+    volume: number,
+    pan: number,
+    enabled: boolean
+  ) => void;
   onUpdateChannelSampleSettings: (
     channelId: number,
     settings: SampleSettingsDto,
@@ -118,6 +126,7 @@ export function ChannelSettingsModal({
   mixerTracks,
   uiScale = 1,
   onClose,
+  onQuickAudioClipMix,
   onUpdateChannelSampleSettings,
   onUpdateAudioClipSettings,
   onMakeAudioClipUnique,
@@ -585,21 +594,28 @@ useEffect(() => {
           </div>
 
           <div className="cs-track-box" title="Маршрут в канал микшера">
-            <select
+            <MixerTrackPicker
               className="cs-track-select"
               value={mixerTrack}
-              onChange={(e) => {
-                const m = Number(e.target.value);
+              tracks={mixerTracks}
+              title="Маршрут в канал микшера"
+              onChange={(m) => {
                 setMixerTrack(m);
-                commitNow(settings, m);
+                if (target.kind === 'audioClip' && clipObj && onQuickAudioClipMix) {
+                  const gid =
+                    clipObj.group_id && clipObj.group_id !== 0 ? clipObj.group_id : clipObj.id;
+                  onQuickAudioClipMix(
+                    gid,
+                    m,
+                    settings.vol,
+                    settings.pan,
+                    settings.enabled
+                  );
+                } else {
+                  commitNow(settings, m);
+                }
               }}
-            >
-              {mixerTracks.map((mt) => (
-                <option key={mt.id} value={mt.id}>
-                  {mt.id === 0 ? 'Master' : mt.is_send ? mt.name : `${mt.id} · ${mt.name}`}
-                </option>
-              ))}
-            </select>
+            />
             <span className="cs-micro-lbl">TRACK</span>
           </div>
         </div>

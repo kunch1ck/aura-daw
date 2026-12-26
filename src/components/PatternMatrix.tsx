@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { subscribeTelemetry } from '../state/telemetryBus';
+import { MixerTrackPicker } from './MixerTrackPicker';
 import {
   getPatternAutoLengthBeats,
   type AudioClipInfo,
@@ -552,21 +553,14 @@ export function PatternMatrix({
 
                   <span className="pmx-idx">{idx + 1}</span>
 
-                  <select
+                  <MixerTrackPicker
+                    compact
                     className="pmx-mix-pill"
                     value={ch.mixer_track}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) =>
-                      onUpdateChannelMix(ch, { mixer_track: Number(e.target.value) })
-                    }
+                    tracks={mixerTracks}
                     title="Направить в канал микшера"
-                  >
-                    {mixerTracks.map((mt) => (
-                      <option key={mt.id} value={mt.id}>
-                        {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(nextMix) => onUpdateChannelMix(ch, { mixer_track: nextMix })}
+                  />
 
                   <span
                     className="pmx-ch-name"
@@ -782,27 +776,16 @@ export function PatternMatrix({
                     <span className={`pmx-led secondary ${enabled ? 'on' : ''}`} />
                     <span className="pmx-idx">A{idx + 1}</span>
 
-                    <select
+                    <MixerTrackPicker
+                      compact
                       className="pmx-mix-pill"
                       value={mix}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        onUpdateAudioClipGroupMix(
-                          groupId,
-                          Number(e.target.value),
-                          vol,
-                          pan,
-                          enabled
-                        )
-                      }
+                      tracks={mixerTracks}
                       title="Канал микшера для аудиоклипа"
-                    >
-                      {mixerTracks.map((mt) => (
-                        <option key={mt.id} value={mt.id}>
-                          {mt.id === 0 ? 'M' : mt.is_send ? mt.name : mt.id}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(nextMix) =>
+                        onUpdateAudioClipGroupMix(groupId, nextMix, vol, pan, enabled)
+                      }
+                    />
 
                     <span
                       className="pmx-ch-name audio-name"

@@ -24,6 +24,12 @@ interface AudioStudioPanelProps {
 }
 
 const BUFFER_CHIPS = [16, 32, 64, 96, 128, 256, 480, 512, 1024];
+const SAMPLE_RATE_CHIPS = [44100, 48000, 88200, 96000, 176400, 192000];
+
+function formatSrKhz(sr: number): string {
+  const khz = sr / 1000;
+  return Number.isInteger(khz) ? `${khz}` : `${khz.toFixed(1)}`;
+}
 
 function toMeterPct(peak: number): number {
   if (peak <= 0.0001) return 0;
@@ -97,6 +103,12 @@ export function AudioStudioPanel({
   const isExclusive = audioStatus.driver_name.includes('Exclusive');
   const isAsio = audioStatus.driver_name.toUpperCase() === 'ASIO';
   const sharedFixed = isAuraDriver && !isExclusive && audioStatus.min_hw_frames >= 480;
+  const supportedRates =
+    isAuraDriver && !isExclusive
+      ? [audioStatus.sample_rate]
+      : audioStatus.supported_sample_rates && audioStatus.supported_sample_rates.length > 0
+        ? audioStatus.supported_sample_rates
+        : [audioStatus.sample_rate];
 
   const inputChoices = audioStatus.input_loopback
     ? audioStatus.available_devices
@@ -201,6 +213,34 @@ export function AudioStudioPanel({
             >
               Auto
             </button>
+          </div>
+        </div>
+
+        <div className="as-buf-row">
+          <span className="as-lbl">Частота (kHz):</span>
+          <div className="as-buf-chips">
+            {SAMPLE_RATE_CHIPS.map((sr) => {
+              const active = audioStatus.sample_rate === sr;
+              const supported = supportedRates.includes(sr);
+              return (
+                <button
+                  key={sr}
+                  disabled={!supported}
+                  style={!supported ? { opacity: 0.35, cursor: 'not-allowed' } : undefined}
+                  className={`as-chip ${active ? 'active' : ''}`}
+                  onClick={() => onConfigureAudio({ sample_rate: sr })}
+                  title={
+                    !supported
+                      ? isAuraDriver && !isExclusive
+                        ? 'В Shared-режиме частота фиксирована системой Windows. Для смены выбери Exclusive или ASIO'
+                        : `Карта не поддерживает ${formatSrKhz(sr)} kHz в этом режиме`
+                      : `Переключить частоту на ${sr} Hz`
+                  }
+                >
+                  {formatSrKhz(sr)}
+                </button>
+              );
+            })}
           </div>
         </div>
 

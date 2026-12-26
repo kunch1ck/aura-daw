@@ -314,22 +314,28 @@ unsafe extern "C" fn host_log(_host: *const ClapHost, _severity: i32, msg: *cons
     }
 }
 
-unsafe fn on_win32_resize(ctx: *mut c_void, width: u32, height: u32) {
+unsafe fn on_win32_resize(ctx: *mut c_void, width: u32, height: u32) -> (u32, u32) {
     unsafe {
         let box_ptr = ctx as *mut ClapHostBox;
         if box_ptr.is_null() || (*box_ptr).plugin.is_null() || !(*box_ptr).resizable {
-            return;
+            return (width, height);
         }
         let plugin = (*box_ptr).plugin;
         let gui_ext_id = CString::new("clap.gui").unwrap();
+        let mut w = width;
+        let mut h = height;
         if let Some(get_ext) = (*plugin).get_extension {
             let gui = get_ext(plugin, gui_ext_id.as_ptr()) as *const ClapPluginGui;
             if !gui.is_null() {
+                if let Some(adjust) = (*gui).adjust_size {
+                    let _ = adjust(plugin, &mut w, &mut h);
+                }
                 if let Some(set_size) = (*gui).set_size {
-                    set_size(plugin, width, height);
+                    set_size(plugin, w, h);
                 }
             }
         }
+        (w, h)
     }
 }
 
@@ -992,13 +998,17 @@ impl MainThreadPlugin {
     pub fn open_gui(&mut self) -> Result<PluginGuiInfo, String> {
         unsafe {
             if self.gui_created && !self.host_box.hwnd.is_null() {
+                let (w, h, resizable) = super::win32_window::get_viewport_size(self.instance_id)
+                    .unwrap_or((self.last_w, self.last_h, self.host_box.resizable));
+                self.last_w = w;
+                self.last_h = h;
                 show_plugin_window(self.host_box.hwnd);
                 return Ok(PluginGuiInfo {
                     instance_id: self.instance_id,
                     name: self.name.clone(),
-                    width: self.last_w,
-                    height: self.last_h,
-                    resizable: self.host_box.resizable,
+                    width: w,
+                    height: h,
+                    resizable,
                     is_instrument: self.is_instrument,
                 });
             }
@@ -1026,6 +1036,10 @@ impl MainThreadPlugin {
                     .unwrap_or(false);
                 if !created {
                     return Err("clap_gui.create() failed".into());
+                }
+
+                if let Some(set_scale) = (*gui).set_scale {
+                    let _ = set_scale(self.plugin, super::win32_window::main_dpi_scale());
                 }
 
                 let mut w: u32 = 800;
@@ -1066,6 +1080,20 @@ impl MainThreadPlugin {
                 }
                 if let Some(show_fn) = (*gui).show {
                     let _ = show_fn(self.plugin);
+                }
+
+                let mut post_w = self.last_w;
+                let mut post_h = self.last_h;
+                if let Some(get_size) = (*gui).get_size {
+                    if get_size(self.plugin, &mut post_w, &mut post_h) {
+                        post_w = post_w.max(200);
+                        post_h = post_h.max(120);
+                        if post_w != self.last_w || post_h != self.last_h {
+                            self.last_w = post_w;
+                            self.last_h = post_h;
+                            resize_client_area(hwnd, post_w, post_h, resizable);
+                        }
+                    }
                 }
                 show_plugin_window(hwnd);
                 self.gui_created = true;

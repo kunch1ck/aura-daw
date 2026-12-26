@@ -51,9 +51,17 @@ void aura_vst3_process(
     double beat_pos
 );
 
+bool aura_vst3_prepare_gui(
+    AuraVst3Handle* handle,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    bool* out_resizable
+);
+
 bool aura_vst3_open_gui(
     AuraVst3Handle* handle,
     void* hwnd,
+    float scale_factor,
     uint32_t* out_w,
     uint32_t* out_h,
     bool* out_resizable,
@@ -61,7 +69,7 @@ bool aura_vst3_open_gui(
     void* resize_ctx
 );
 
-void aura_vst3_resize_gui(AuraVst3Handle* handle, uint32_t width, uint32_t height);
+void aura_vst3_resize_gui(AuraVst3Handle* handle, uint32_t* io_width, uint32_t* io_height);
 void aura_vst3_close_gui(AuraVst3Handle* handle);
 void aura_vst3_destroy(AuraVst3Handle* handle);
 
@@ -86,6 +94,7 @@ void aura_vst3_sync_gui_params(AuraVst3Handle* handle);
 
 uint32_t aura_vst3_get_latency(AuraVst3Handle* handle);
 bool aura_vst3_take_latency_dirty(AuraVst3Handle* handle);
+
 #ifdef __cplusplus
 }
 #endif

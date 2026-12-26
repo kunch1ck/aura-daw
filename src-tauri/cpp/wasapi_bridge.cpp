@@ -183,45 +183,31 @@ static WAVEFORMATEXTENSIBLE make_legacy_fmt(
     return fmt;
 }
 
-static bool try_exclusive_formats_for_ch(
+static constexpr uint32_t kStandardRates[6] = {
+    44100, 48000, 88200, 96000, 176400, 192000
+};
+
+static bool supports_exclusive_fmt_for_ch(
     IAudioClient* ac,
-    uint32_t preferred_sr,
+    uint32_t sr,
     uint16_t ch,
     WAVEFORMATEXTENSIBLE* out_fmt
 ) {
-    uint32_t rates[4] = {
-        preferred_sr > 0 ? preferred_sr : 48000,
-        48000,
-        44100,
-        96000
+    WAVEFORMATEXTENSIBLE cands[8] = {
+        make_ext_fmt(sr, ch, 32, 32, true),
+        make_ext_fmt(sr, ch, 32, 32, false),
+        make_ext_fmt(sr, ch, 32, 24, false),
+        make_ext_fmt(sr, ch, 24, 24, false),
+        make_ext_fmt(sr, ch, 16, 16, false),
+        make_legacy_fmt(sr, ch, 32, true),
+        make_legacy_fmt(sr, ch, 24, false),
+        make_legacy_fmt(sr, ch, 16, false),
     };
-    for (int r = 0; r < 4; r++) {
-        uint32_t sr = rates[r];
-        bool dup = false;
-        for (int prev = 0; prev < r; prev++) {
-            if (rates[prev] == sr) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) continue;
-
-        WAVEFORMATEXTENSIBLE cands[8] = {
-            make_ext_fmt(sr, ch, 32, 32, true),
-            make_ext_fmt(sr, ch, 32, 32, false),
-            make_ext_fmt(sr, ch, 32, 24, false),
-            make_ext_fmt(sr, ch, 24, 24, false),
-            make_ext_fmt(sr, ch, 16, 16, false),
-            make_legacy_fmt(sr, ch, 32, true),
-            make_legacy_fmt(sr, ch, 24, false),
-            make_legacy_fmt(sr, ch, 16, false),
-        };
-        for (const auto& c : cands) {
-            HRESULT hr = ac->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &c.Format, nullptr);
-            if (hr == S_OK) {
-                *out_fmt = c;
-                return true;
-            }
+    for (const auto& c : cands) {
+        HRESULT hr = ac->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &c.Format, nullptr);
+        if (hr == S_OK) {
+            if (out_fmt) *out_fmt = c;
+            return true;
         }
     }
     return false;
@@ -233,18 +219,57 @@ static bool pick_exclusive_format(
     uint16_t preferred_ch,
     WAVEFORMATEXTENSIBLE* out_fmt
 ) {
-    if (try_exclusive_formats_for_ch(ac, preferred_sr, 2, out_fmt)) {
-        return true;
-    }
-    if (preferred_ch >= 1 && preferred_ch != 2 && preferred_ch <= 16) {
-        if (try_exclusive_formats_for_ch(ac, preferred_sr, preferred_ch, out_fmt)) {
-            return true;
+    uint32_t rates[7] = {
+        preferred_sr > 0 ? preferred_sr : 48000,
+        48000,
+        44100,
+        96000,
+        88200,
+        192000,
+        176400
+    };
+    for (int r = 0; r < 7; r++) {
+        uint32_t sr = rates[r];
+        bool dup = false;
+        for (int prev = 0; prev < r; prev++) {
+            if (rates[prev] == sr) {
+                dup = true;
+                break;
+            }
         }
-    }
-    if (preferred_ch != 1 && try_exclusive_formats_for_ch(ac, preferred_sr, 1, out_fmt)) {
-        return true;
+        if (dup) continue;
+        if (supports_exclusive_fmt_for_ch(ac, sr, 2, out_fmt)) return true;
+        if (preferred_ch >= 1 && preferred_ch != 2 && preferred_ch <= 16) {
+            if (supports_exclusive_fmt_for_ch(ac, sr, preferred_ch, out_fmt)) return true;
+        }
+        if (preferred_ch != 1 && supports_exclusive_fmt_for_ch(ac, sr, 1, out_fmt)) return true;
     }
     return false;
+}
+
+static uint32_t query_exclusive_rates_mask(IMMDevice* dev) {
+    uint32_t mask = 0;
+    IAudioClient* ac = nullptr;
+    if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) || !ac) {
+        return 0;
+    }
+    uint16_t pref_ch = 2;
+    WAVEFORMATEX* mixFmt = nullptr;
+    if (SUCCEEDED(ac->GetMixFormat(&mixFmt)) && mixFmt) {
+        pref_ch = mixFmt->nChannels;
+        CoTaskMemFree(mixFmt);
+    }
+    for (int i = 0; i < 6; i++) {
+        uint32_t sr = kStandardRates[i];
+        bool ok = supports_exclusive_fmt_for_ch(ac, sr, 2, nullptr)
+               || (pref_ch >= 1 && pref_ch != 2 && pref_ch <= 16 && supports_exclusive_fmt_for_ch(ac, sr, pref_ch, nullptr))
+               || (pref_ch != 1 && supports_exclusive_fmt_for_ch(ac, sr, 1, nullptr));
+        if (ok) {
+            mask |= (1u << i);
+        }
+    }
+    ac->Release();
+    return mask;
 }
 
 static HRESULT init_exclusive_client(
@@ -604,6 +629,7 @@ int32_t aura_wasapi_list_endpoints(
             &ep.default_shared_frames,
             &ep.max_shared_frames
         );
+        ep.exclusive_rates_mask = query_exclusive_rates_mask(dev);
 
         out_list[written++] = ep;
         dev->Release();

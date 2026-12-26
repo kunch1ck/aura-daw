@@ -469,6 +469,8 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
     pub sample_rate: u32,
     pub min_shared_frames: u32,
+    #[serde(default)]
+    pub exclusive_rates: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +481,8 @@ pub struct AudioConfigStatus {
     pub device_id: String,
     pub device_name: String,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub supported_sample_rates: Vec<u32>,
     pub buffer_size: u32,
     pub min_hw_frames: u32,
     pub latency_ms: f32,

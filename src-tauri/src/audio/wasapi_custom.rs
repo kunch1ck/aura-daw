@@ -22,6 +22,7 @@ pub struct AuraWasapiEndpointRaw {
     pub min_shared_frames: u32,
     pub default_shared_frames: u32,
     pub max_shared_frames: u32,
+    pub exclusive_rates_mask: u32,
 }
 
 type RenderCb = unsafe extern "C" fn(
@@ -88,6 +89,7 @@ pub struct WasapiEndpointInfo {
     pub min_shared_frames: u32,
     pub default_shared_frames: u32,
     pub max_shared_frames: u32,
+    pub exclusive_rates: Vec<u32>,
 }
 
 pub fn list_wasapi_endpoints(is_capture: bool) -> Vec<WasapiEndpointInfo> {
@@ -99,7 +101,10 @@ pub fn list_wasapi_endpoints(is_capture: bool) -> Vec<WasapiEndpointInfo> {
         min_shared_frames: 480,
         default_shared_frames: 480,
         max_shared_frames: 480,
+        exclusive_rates_mask: 0,
     }; 64];
+
+    const STD_RATES: [u32; 6] = [44100, 48000, 88200, 96000, 176400, 192000];
 
     let count = unsafe { aura_wasapi_list_endpoints(is_capture, raw.as_mut_ptr(), 64) };
     let mut out = Vec::new();
@@ -110,6 +115,14 @@ pub fn list_wasapi_endpoints(is_capture: bool) -> Vec<WasapiEndpointInfo> {
         let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        let exclusive_rates = STD_RATES
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(bit, rate)| {
+                ((item.exclusive_rates_mask & (1 << bit)) != 0).then_some(rate)
+            })
+            .collect();
         out.push(WasapiEndpointInfo {
             id,
             name,
@@ -118,6 +131,7 @@ pub fn list_wasapi_endpoints(is_capture: bool) -> Vec<WasapiEndpointInfo> {
             min_shared_frames: item.min_shared_frames,
             default_shared_frames: item.default_shared_frames,
             max_shared_frames: item.max_shared_frames,
+            exclusive_rates,
         });
     }
     out

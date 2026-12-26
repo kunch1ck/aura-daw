@@ -482,6 +482,7 @@ export interface AudioDeviceInfo {
   id: string;
   name: string;
   is_default: boolean;
+  exclusive_rates?: number[];
   sample_rate: number;
   min_shared_frames: number;
 }
@@ -496,6 +497,7 @@ export interface AudioConfigStatus {
   buffer_size: number;
   min_hw_frames: number;
   latency_ms: number;
+  supported_sample_rates?: number[];
   available_devices: AudioDeviceInfo[];
   available_inputs: AudioDeviceInfo[];
   input_enabled: boolean;
@@ -530,6 +532,7 @@ export interface AudioConfigRequest {
   device_name?: string;
   buffer_size?: number;
   input_enabled?: boolean;
+  sample_rate?: number;
   input_device_id?: string;
   input_loopback?: boolean;
   input_exclusive?: boolean;
@@ -609,6 +612,7 @@ export interface PluginViewportLayout {
   w: number;
   h: number;
   z_order: number;
+  clip_rect?: RectDto;
   occluders: RectDto[];
 }
 export interface PanelConfig {

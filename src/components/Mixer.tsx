@@ -109,6 +109,44 @@ export function Mixer({
 }: MixerProps) {
   const [meterMode, setMeterMode] = useState<'peak' | 'wave'>('peak');
 
+  const stripsScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = stripsScrollRef.current;
+    if (!el) return;
+    let target = el.scrollLeft;
+    let rafId: number | null = null;
+
+    const step = () => {
+      const diff = target - el.scrollLeft;
+      if (Math.abs(diff) < 0.5) {
+        el.scrollLeft = target;
+        rafId = null;
+        return;
+      }
+      el.scrollLeft += diff * 0.22;
+      rafId = requestAnimationFrame(step);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const maxScroll = el.scrollWidth - el.clientWidth;
+      if (maxScroll <= 0 || e.ctrlKey) return;
+      const routeList = (e.target as HTMLElement | null)?.closest('.route-list');
+      if (routeList && routeList.scrollHeight > routeList.clientHeight) return;
+
+      e.preventDefault();
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (rafId === null) target = el.scrollLeft;
+      target = Math.max(0, Math.min(maxScroll, target + delta * 1.1));
+      if (rafId === null) rafId = requestAnimationFrame(step);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, []);
   const meterRefs = useRef<(HTMLDivElement | null)[]>([]);
   const peakHoldRefs = useRef<(HTMLDivElement | null)[]>([]);
   const sigDbRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -498,7 +536,7 @@ if (ctx) {
 
       {/* Основная зона: Стрипы + Правая панель FX/Routing */}
       <div className="mx-body">
-        <div className="mx-strips-scroll">
+        <div className="mx-strips-scroll" ref={stripsScrollRef}>
           {tracks.map((mt) => {
             const selected = mt.id === selectedMixerId;
             const isMaster = mt.id === 0;

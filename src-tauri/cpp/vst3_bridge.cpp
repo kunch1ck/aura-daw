@@ -20,6 +20,10 @@
 #include "public.sdk/source/common/memorystream.h"
 #include "pluginterfaces/base/funknown.h"
 #include "pluginterfaces/gui/iplugview.h"
+#if defined(__has_include) && __has_include("pluginterfaces/gui/iplugviewcontentscalesupport.h")
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
+#define AURA_HAS_VST3_CONTENT_SCALE 1
+#endif
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -475,16 +479,19 @@ void aura_vst3_process(
     }
 }
 
-bool aura_vst3_open_gui(
+bool aura_vst3_prepare_gui(
     AuraVst3Handle* handle,
-    void* hwnd,
     uint32_t* out_w,
     uint32_t* out_h,
-    bool* out_resizable,
-    AuraVst3ResizeCb resize_cb,
-    void* resize_ctx
+    bool* out_resizable
+);
+bool aura_vst3_prepare_gui(
+    AuraVst3Handle* handle,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    bool* out_resizable
 ) {
-    if (!handle || !handle->controller || !hwnd) return false;
+    if (!handle || !handle->controller) return false;
 
     if (!handle->plugView) {
         handle->plugView = owned(handle->controller->createView(ViewType::kEditor));
@@ -507,6 +514,23 @@ bool aura_vst3_open_gui(
     if (out_resizable) {
         *out_resizable = (handle->plugView->canResize() == kResultTrue);
     }
+    return true;
+}
+
+bool aura_vst3_open_gui(
+    AuraVst3Handle* handle,
+    void* hwnd,
+    float scale_factor,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    bool* out_resizable,
+    AuraVst3ResizeCb resize_cb,
+    void* resize_ctx
+) {
+    (void)scale_factor;
+    if (!aura_vst3_prepare_gui(handle, out_w, out_h, out_resizable) || !hwnd) {
+        return false;
+    }
 
     if (!handle->guiAttached) {
         handle->plugFrame = owned(new AuraPlugFrame());
@@ -522,14 +546,28 @@ bool aura_vst3_open_gui(
         handle->guiAttached = true;
     }
 
+    ViewRect rect{};
+    if (handle->plugView->getSize(&rect) == kResultOk) {
+        uint32_t rw = rect.getWidth() > 0 ? static_cast<uint32_t>(rect.getWidth()) : 800;
+        uint32_t rh = rect.getHeight() > 0 ? static_cast<uint32_t>(rect.getHeight()) : 520;
+        if (out_w) *out_w = rw;
+        if (out_h) *out_h = rh;
+        ViewRect r(0, 0, static_cast<int32>(rw), static_cast<int32>(rh));
+        handle->plugView->onSize(&r);
+    }
+
     return true;
 }
 
-void aura_vst3_resize_gui(AuraVst3Handle* handle, uint32_t width, uint32_t height) {
-    if (!handle || !handle->plugView || !handle->guiAttached) return;
-    ViewRect r(0, 0, static_cast<int32>(width), static_cast<int32>(height));
+void aura_vst3_resize_gui(AuraVst3Handle* handle, uint32_t* io_width, uint32_t* io_height) {
+    if (!handle || !handle->plugView || !handle->guiAttached || !io_width || !io_height) return;
+    ViewRect r(0, 0, static_cast<int32>(*io_width), static_cast<int32>(*io_height));
     handle->plugView->checkSizeConstraint(&r);
-    handle->plugView->onSize(&r);
+    if (r.getWidth() > 0 && r.getHeight() > 0) {
+        handle->plugView->onSize(&r);
+        *io_width = static_cast<uint32_t>(r.getWidth());
+        *io_height = static_cast<uint32_t>(r.getHeight());
+    }
 }
 
 void aura_vst3_close_gui(AuraVst3Handle* handle) {

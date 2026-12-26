@@ -108,6 +108,17 @@ function IconBolt() {
   );
 }
 
+function IconPiano() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M5.8 2.5v11M10.2 2.5v11" stroke="currentColor" strokeWidth="1" opacity="0.55" />
+      <rect x="4.5" y="2.5" width="2.4" height="6.2" rx="0.6" fill="currentColor" />
+      <rect x="9.1" y="2.5" width="2.4" height="6.2" rx="0.6" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function TopBar({
   activeTab,
   onTabChange,
@@ -223,7 +234,8 @@ export function TopBar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onSaveProject, onTransportStopped]);
 
-  useEffect(() => {
+useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void import('@tauri-apps/api/event').then(({ listen }) =>
       listen<boolean>('aura:transport-sync', (ev) => {
@@ -231,10 +243,12 @@ export function TopBar({
         setIsPlaying(ev.payload);
         if (!ev.payload) onTransportStopped();
       }).then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
     );
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [onTransportStopped]);
@@ -562,7 +576,7 @@ export function TopBar({
   const handleTitlebarMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const interactive = (e.target as HTMLElement).closest(
-      'button, input, select, canvas, .tb-bpm-box, .tb-rec-wrap, .tb-rec-popover, .file-menu-wrap, .mode-switch, .tb-tabs, .tb-metric-box, .win-controls'
+      'button, input, select, canvas, .tb-bpm-box, .tb-rec-wrap, .tb-rec-popover, .file-menu-wrap, .mode-switch, .tb-tabs, .tb-metric-box, .tb-status-pill, .tb-piano-wrap, .win-controls'
     );
     if (interactive) return;
 
@@ -580,84 +594,114 @@ export function TopBar({
   const d1 = intBpm % 10;
   const inCountIn = isRecording && countInBeatsLeft > 0.01;
 
-  return (
+return (
     <header
-      className="tb-bar"
+      className="tb-bar tb-pro-two-row"
       onMouseDown={handleTitlebarMouseDown}
       onContextMenu={(e) => {
         if ((e.target as HTMLElement).tagName !== 'INPUT') e.preventDefault();
       }}
     >
-      <div className="tb-group">
-        <div className="tb-brand">AURA</div>
+      {/* Строка 1: Строгий заголовок окна + File + Вкладки + Телеметрия + ─ □ ✕ */}
+      <div className="tb-row-1">
+        <div className="tb-group">
+          <div className="tb-brand">AURA</div>
 
-        <div className="file-menu-wrap" onClick={(e) => e.stopPropagation()}>
-          <button
-            className="tb-file-btn"
-            onClick={() => {
-              setRecMenuOpen(false);
-              setFileMenuOpen((v) => !v);
-            }}
-          >
-            <span>File</span>
-            <span className="tb-caret">▾</span>
-          </button>
-          {fileMenuOpen && (
-            <div className="file-dropdown">
-              <button onClick={() => { setFileMenuOpen(false); onNewProject(); }}>
-                New Project
-              </button>
-              <button onClick={() => { setFileMenuOpen(false); onOpenProject(); }}>
-                Open (.aura)...
-              </button>
-              <div className="menu-sep" />
-              <button onClick={() => { setFileMenuOpen(false); onSaveProject(false); }}>
-                Save (Ctrl+S)
-              </button>
-              <button onClick={() => { setFileMenuOpen(false); onSaveProject(true); }}>
-                Save As...
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="tb-tabs">
-          {TABS.map((tab) => (
+          <div className="file-menu-wrap" onClick={(e) => e.stopPropagation()}>
             <button
-              key={tab}
-              className={`tb-tab-btn ${activeTab === tab ? 'active' : ''}`}
-              onClick={() => onTabChange(tab)}
+              className="tb-file-btn"
+              onClick={() => {
+                setRecMenuOpen(false);
+                setFileMenuOpen((v) => !v);
+              }}
             >
-              {tab}
+              <span>File</span>
+              <span className="tb-caret">▾</span>
             </button>
-          ))}
-        </div>
-      </div>
+            {fileMenuOpen && (
+              <div className="file-dropdown">
+                <button onClick={() => { setFileMenuOpen(false); onNewProject(); }}>
+                  New Project
+                </button>
+                <button onClick={() => { setFileMenuOpen(false); onOpenProject(); }}>
+                  Open (.aura)...
+                </button>
+                <div className="menu-sep" />
+                <button onClick={() => { setFileMenuOpen(false); onSaveProject(false); }}>
+                  Save (Ctrl+S)
+                </button>
+                <button onClick={() => { setFileMenuOpen(false); onSaveProject(true); }}>
+                  Save As...
+                </button>
+              </div>
+            )}
+          </div>
 
-      <div className="tb-group">
-        <div
-          className="tb-metric-box"
-          title={audioStatus ? `${audioStatus.driver_name} · ${audioStatus.device_name}` : 'Audio'}
-        >
-          <span ref={latencyTextRef} className="tb-metric-val">
-            {audioStatus ? `${audioStatus.latency_ms.toFixed(1)}ms` : '0.0ms'}
-          </span>
-          <span className="tb-metric-sub">{shortDriverLabel(audioStatus?.driver_name)}</span>
+          <div className="tb-tabs">
+            {TABS.map((tab) => (
+              <button
+                key={tab}
+                className={`tb-tab-btn ${activeTab === tab ? 'active' : ''}`}
+                onClick={() => onTabChange(tab)}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="tb-metric-box tb-cpu-box">
-          <div className="tb-cpu-hdr">
-            <span className="tb-metric-sub">CPU</span>
+        <div className="tb-drag-spacer" />
+
+        <div className="tb-group tb-r1-right">
+          <div
+            className="tb-status-pill"
+            title={audioStatus ? `${audioStatus.driver_name} · ${audioStatus.device_name}` : 'Audio'}
+          >
+            <span ref={latencyTextRef} className="tb-stat-main">
+              {audioStatus ? `${audioStatus.latency_ms.toFixed(1)}ms` : '0.0ms'}
+            </span>
+            <span className="tb-stat-sub">{shortDriverLabel(audioStatus?.driver_name)}</span>
+          </div>
+
+          <div className="tb-status-pill tb-cpu-pill">
+            <span className="tb-stat-sub">CPU</span>
+            <div className="tb-cpu-track">
+              <div ref={cpuBarRef} className="tb-cpu-fill" />
+            </div>
             <span ref={cpuTextRef} className="tb-cpu-pct">
               0%
             </span>
           </div>
-          <div className="tb-cpu-track">
-            <div ref={cpuBarRef} className="tb-cpu-fill" />
+
+          <div className="win-controls">
+            <button
+              className="win-btn"
+              onClick={() => void getCurrentWindow().minimize()}
+              title="Свернуть"
+            >
+              ─
+            </button>
+            <button
+              className="win-btn"
+              onClick={() => void getCurrentWindow().toggleMaximize()}
+              title={isMaximized ? 'Восстановить окно' : 'Развернуть на весь экран'}
+            >
+              {isMaximized ? '❐' : '□'}
+            </button>
+            <button
+              className="win-btn close"
+              onClick={() => void getCurrentWindow().close()}
+              title="Закрыть Aura DAW"
+            >
+              ✕
+            </button>
           </div>
         </div>
+      </div>
 
-        <div className="tb-transport">
+      {/* Строка 2: Слева Режим/Клавиатура | По центру Hero-Транспорт | Справа Индикаторы */}
+      <div className="tb-row-2">
+        <div className="tb-r2-left">
           <div className="mode-switch">
             <button
               className={`mode-btn ${!songMode ? 'active' : ''}`}
@@ -673,6 +717,41 @@ export function TopBar({
             </button>
           </div>
 
+          <div
+            className="tb-piano-wrap"
+            title={`Typing Piano → ${selectedChannelName} (Ctrl+T · работает даже в окне VST/CLAP)`}
+          >
+            <button
+              className={`tb-t-btn piano-tog ${typingPianoEnabled ? 'active' : ''}`}
+              onClick={onToggleTypingPiano}
+            >
+              <IconPiano />
+            </button>
+            <button
+              className="tb-oct-btn"
+              onClick={() => onChangeTypingOctave(Math.max(-2, typingOctave - 1))}
+              title="Октава ниже"
+            >
+              −
+            </button>
+            <span className="tb-oct-lbl" title="Базовая октава клавиатуры">
+              C{3 + typingOctave}
+            </span>
+            <button
+              className="tb-oct-btn"
+              onClick={() => onChangeTypingOctave(Math.min(2, typingOctave + 1))}
+              title="Октава выше"
+            >
+              +
+            </button>
+            <span
+              className={`tb-midi-led ${midiLedHot ? 'hot' : ''}`}
+              title={`Индикатор входящих MIDI / клавиш → ${selectedChannelName}`}
+            />
+          </div>
+        </div>
+
+        <div className="tb-transport tb-transport-deck">
           <button
             className={`tb-t-btn play ${isPlaying ? 'active' : ''}`}
             onClick={handlePlay}
@@ -705,56 +784,6 @@ export function TopBar({
           >
             {inCountIn ? Math.ceil(countInBeatsLeft) : <IconRec />}
           </button>
-
-          <span className="tb-sep-v" />
-
-          <button
-            className={`tb-t-btn metro ${metronome ? 'active' : ''}`}
-            onClick={onToggleMetronome}
-            title="Метроном (клик по долям)"
-          >
-            <IconMetro />
-          </button>
-          <button
-            className={`tb-t-btn lowlat ${lowLatencyMonitor ? 'active' : ''}`}
-            onClick={onToggleLowLatency}
-            title="Low-Latency Monitor: обход тяжёлых VST на Master при мониторинге входа"
-          >
-            <IconBolt />
-          </button>
-
-          <div
-            className="tb-piano-wrap"
-            title={`Typing Piano → ${selectedChannelName} (Ctrl+T · работает даже в окне VST/CLAP)`}
-          >
-            <button
-              className={`tb-t-btn piano-tog ${typingPianoEnabled ? 'active' : ''}`}
-              onClick={onToggleTypingPiano}
-            >
-              🎹
-            </button>
-            <button
-              className="tb-oct-btn"
-              onClick={() => onChangeTypingOctave(Math.max(-2, typingOctave - 1))}
-              title="Октава ниже"
-            >
-              −
-            </button>
-            <span className="tb-oct-lbl" title="Базовая октава клавиатуры">
-              C{3 + typingOctave}
-            </span>
-            <button
-              className="tb-oct-btn"
-              onClick={() => onChangeTypingOctave(Math.min(2, typingOctave + 1))}
-              title="Октава выше"
-            >
-              +
-            </button>
-            <span
-              className={`tb-midi-led ${midiLedHot ? 'hot' : ''}`}
-              title={`Индикатор входящих MIDI / клавиш → ${selectedChannelName}`}
-            />
-          </div>
 
           <span className="tb-sep-v" />
 
@@ -885,34 +914,10 @@ export function TopBar({
             </span>
           </div>
         </div>
-      </div>
 
-      <div className="tb-group">
-        <canvas ref={meterCanvasRef} width={104} height={28} className="tb-meter-canvas" />
-        <canvas ref={oscCanvasRef} width={120} height={30} className="tb-osc-canvas" />
-
-        <div className="win-controls">
-          <button
-            className="win-btn"
-            onClick={() => void getCurrentWindow().minimize()}
-            title="Свернуть"
-          >
-            ─
-          </button>
-          <button
-            className="win-btn"
-            onClick={() => void getCurrentWindow().toggleMaximize()}
-            title={isMaximized ? 'Восстановить окно' : 'Развернуть на весь экран'}
-          >
-            {isMaximized ? '❐' : '□'}
-          </button>
-          <button
-            className="win-btn close"
-            onClick={() => void getCurrentWindow().close()}
-            title="Закрыть Aura DAW"
-          >
-            ✕
-          </button>
+        <div className="tb-r2-right">
+          <canvas ref={meterCanvasRef} width={104} height={28} className="tb-meter-canvas" />
+          <canvas ref={oscCanvasRef} width={124} height={28} className="tb-osc-canvas" />
         </div>
       </div>
     </header>

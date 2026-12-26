@@ -100,6 +100,7 @@ struct SavedAudioPrefs {
     device_name: Option<String>,
     device_id: Option<String>,
     buffer_size: Option<u32>,
+    sample_rate: Option<u32>,
     input_enabled: bool,
     input_device_id: Option<String>,
     input_loopback: bool,
@@ -119,6 +120,7 @@ pub struct AudioConfigRequest {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub buffer_size: Option<u32>,
+    pub sample_rate: Option<u32>,
     pub input_enabled: Option<bool>,
     pub input_device_id: Option<String>,
     pub input_loopback: Option<bool>,
@@ -476,7 +478,6 @@ impl ChannelPool {
         if count == 0 {
             return;
         }
-        // Если активен только 1 VST-инструмент — выполняем прямо тут без синхронизации и unpark
         if count == 1 {
             Self::run_job(jobs[0]);
             return;
@@ -752,7 +753,6 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
         }
     }
 
-    // 1. Прямой проход: нескомпенсированные задержки путей по DAG
     let mut raw_in = [0u32; MAX_MIXER_TRACKS];
     let mut raw_out = [0u32; MAX_MIXER_TRACKS];
     for m in 0..mix_n {
@@ -775,7 +775,6 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
 
     let master_req_in = raw_in[0];
 
-    // 2. Обратный проход: целевая задержка выхода каждого трека
     let mut req_in = [0u32; MAX_MIXER_TRACKS];
     let mut req_out = [0u32; MAX_MIXER_TRACKS];
     req_in[0] = master_req_in;
@@ -799,7 +798,6 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
         req_in[m] = target_out.saturating_sub(fx_lat[m]);
     }
 
-    // 3. Прямой проход: назначаем компенсацию каждому микшер-треку
     let mut actual_in = [0u32; MAX_MIXER_TRACKS];
     let mut actual_out = [0u32; MAX_MIXER_TRACKS];
     for m in 0..mix_n {
@@ -828,7 +826,6 @@ fn recompute_pdc_if_needed(st: &mut DawAudioState, active_mix: usize) {
     st.mixer_tracks[0].pdc_delay.set_delay(0);
     st.mixer_tracks[0].pdc_out_samples = master_req_in;
 
-    // 4. Компенсируем разницу между инструментами на одном треке
     for c in 0..ch_count {
         if !st.channels[c].active {
             st.channels[c].pdc_delay.set_delay(0);
@@ -1142,6 +1139,7 @@ impl AudioEngine {
                 device_id: prefs.device_id,
                 device_name: prefs.device_name,
                 buffer_size: prefs.buffer_size,
+                sample_rate: prefs.sample_rate,
                 input_enabled: Some(prefs.input_enabled),
                 input_device_id: prefs.input_device_id,
                 input_loopback: Some(prefs.input_loopback),
@@ -1443,6 +1441,7 @@ fn wasapi_render_devices_dto() -> Vec<AudioDeviceInfo> {
             is_default: e.is_default,
             sample_rate: e.sample_rate,
             min_shared_frames: e.min_shared_frames,
+            exclusive_rates: e.exclusive_rates,
         })
         .collect()
 }
@@ -1456,6 +1455,7 @@ fn wasapi_capture_devices_dto() -> Vec<AudioDeviceInfo> {
             is_default: e.is_default,
             sample_rate: e.sample_rate,
             min_shared_frames: e.min_shared_frames,
+            exclusive_rates: e.exclusive_rates,
         })
         .collect()
 }
@@ -1468,6 +1468,7 @@ fn fallback_status(err: &str) -> AudioConfigStatus {
         device_id: String::new(),
         device_name: "Unavailable".into(),
         sample_rate: 48000,
+        supported_sample_rates: vec![48000],
         buffer_size: 480,
         min_hw_frames: 480,
         latency_ms: 10.0,
@@ -1564,6 +1565,9 @@ fn supervisor_loop(
                 if req.buffer_size.is_some() {
                     cur_prefs.buffer_size = req.buffer_size;
                 }
+                if let Some(sr) = req.sample_rate {
+                    cur_prefs.sample_rate = if sr >= 8000 { Some(sr) } else { None };
+                }
                 if let Some(ie) = req.input_enabled {
                     cur_prefs.input_enabled = ie;
                 }
@@ -1656,6 +1660,11 @@ fn supervisor_loop(
                         &main_ep,
                         exclusive,
                         cur_prefs.buffer_size.unwrap_or(0),
+                        if exclusive {
+                            cur_prefs.sample_rate.unwrap_or(0)
+                        } else {
+                            0
+                        },
                         cur_prefs.input_enabled,
                         in_ep.as_ref(),
                         cur_prefs.input_loopback,
@@ -1712,6 +1721,16 @@ fn supervisor_loop(
                             atomics.buffer_size.store(res.buffer_size, Ordering::Relaxed);
                             TelemetryAtomics::store_f32(&atomics.latency_ms_bits, latency_ms);
 
+                            let supported_rates = if exclusive {
+                                if main_ep.exclusive_rates.is_empty() {
+                                    vec![res.sample_rate]
+                                } else {
+                                    main_ep.exclusive_rates.clone()
+                                }
+                            } else {
+                                vec![res.sample_rate]
+                            };
+
                             last_status = AudioConfigStatus {
                                 available_drivers: available_driver_names(),
                                 asio_compiled: cfg!(feature = "asio"),
@@ -1719,6 +1738,7 @@ fn supervisor_loop(
                                 device_id: main_ep.id,
                                 device_name: main_ep.name,
                                 sample_rate: res.sample_rate,
+                                supported_sample_rates: supported_rates,
                                 buffer_size: res.buffer_size,
                                 min_hw_frames: res.min_hw_frames,
                                 latency_ms,
@@ -1761,6 +1781,11 @@ fn supervisor_loop(
                             last_status.driver_name = driver_str;
                             last_status.device_id = main_ep.id;
                             last_status.device_name = main_ep.name;
+                            last_status.supported_sample_rates = if exclusive {
+                                main_ep.exclusive_rates.clone()
+                            } else {
+                                vec![main_ep.sample_rate]
+                            };
                             last_status.buffer_size = 0;
                             last_status.latency_ms = 0.0;
                             last_status.available_devices = renders;
@@ -1817,6 +1842,7 @@ fn supervisor_loop(
                     &device,
                     actual_driver.eq_ignore_ascii_case("ASIO"),
                     cur_prefs.buffer_size,
+                    cur_prefs.sample_rate,
                     Arc::clone(&atomics),
                     current_state,
                 ) {
@@ -1871,6 +1897,13 @@ fn supervisor_loop(
                         atomics.buffer_size.store(buf_size, Ordering::Relaxed);
                         TelemetryAtomics::store_f32(&atomics.latency_ms_bits, latency_ms);
 
+                        let supported_rates = available_devices
+                            .iter()
+                            .find(|d| d.name == dev_name)
+                            .map(|d| d.exclusive_rates.clone())
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| vec![sr]);
+
                         last_status = AudioConfigStatus {
                             available_drivers: available_driver_names(),
                             asio_compiled: cfg!(feature = "asio"),
@@ -1878,6 +1911,7 @@ fn supervisor_loop(
                             device_id: dev_name.clone(),
                             device_name: dev_name,
                             sample_rate: sr,
+                            supported_sample_rates: supported_rates,
                             buffer_size: buf_size,
                             min_hw_frames: buf_size,
                             latency_ms,
@@ -1940,10 +1974,12 @@ struct AuraStartedResult {
     soft_warn: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_aura_wasapi_backend(
     main_ep: &AudioDeviceInfo,
     exclusive_main: bool,
     requested_frames: u32,
+    requested_sample_rate: u32,
     input_enabled: bool,
     in_ep: Option<&AudioDeviceInfo>,
     input_loopback: bool,
@@ -1976,12 +2012,20 @@ fn start_aura_wasapi_backend(
             let (mut in_prod, puller, in_shared) =
                 DriftPuller::new(16384, iep.sample_rate.max(44100), 512);
             let in_sr_ref = Arc::clone(&in_shared.src_sr);
+            let cap_req_sr = if input_exclusive
+                && requested_sample_rate > 0
+                && iep.exclusive_rates.contains(&requested_sample_rate)
+            {
+                requested_sample_rate
+            } else {
+                0
+            };
             match RawCaptureStream::start(
                 &iep.id,
                 input_exclusive,
                 input_loopback,
                 requested_frames,
-                0,
+                cap_req_sr,
                 move |l, r, sr| {
                     in_sr_ref.store(sr, Ordering::Relaxed);
                     for i in 0..l.len() {
@@ -2037,7 +2081,7 @@ fn start_aura_wasapi_backend(
         &main_ep.id,
         exclusive_main,
         requested_frames,
-        0,
+        requested_sample_rate,
         move |out_l, out_r, sr_u32| {
             let frames = out_l.len().min(SCRATCH_SIZE);
             if frames == 0 {
@@ -2188,12 +2232,24 @@ fn list_cpal_devices(host: &cpal::Host) -> Vec<AudioDeviceInfo> {
         for dev in devices {
             if let Ok(name) = dev.name() {
                 let is_default = default_name.as_deref() == Some(name.as_str());
+                let mut rates = Vec::new();
+                if let Ok(cfgs) = dev.supported_output_configs() {
+                    let ranges: Vec<(u32, u32)> = cfgs
+                        .map(|c| (c.min_sample_rate().0, c.max_sample_rate().0))
+                        .collect();
+                    for &sr in &[44100u32, 48000, 88200, 96000, 176400, 192000] {
+                        if ranges.iter().any(|&(mn, mx)| sr >= mn && sr <= mx) {
+                            rates.push(sr);
+                        }
+                    }
+                }
                 result.push(AudioDeviceInfo {
                     id: name.clone(),
                     name,
                     is_default,
-                    sample_rate: 48000,
+                    sample_rate: rates.first().copied().unwrap_or(48000),
                     min_shared_frames: 480,
+                    exclusive_rates: rates,
                 });
             }
         }
@@ -2211,6 +2267,7 @@ fn start_cpal_stream_on_device(
     device: &cpal::Device,
     is_asio: bool,
     requested_buffer_size: Option<u32>,
+    requested_sample_rate: Option<u32>,
     atomics: Arc<TelemetryAtomics>,
     state: DawAudioState,
 ) -> Result<
@@ -2236,8 +2293,17 @@ fn start_cpal_stream_on_device(
     };
 
     let sample_format = supported_config.sample_format();
-    let sample_rate = supported_config.sample_rate().0;
+    let mut sample_rate = supported_config.sample_rate().0;
     let mut stream_config: cpal::StreamConfig = supported_config.clone().into();
+
+    if let Some(req_sr) = requested_sample_rate.filter(|&r| r >= 8000) {
+        if let Ok(mut cfgs) = device.supported_output_configs() {
+            if cfgs.any(|c| req_sr >= c.min_sample_rate().0 && req_sr <= c.max_sample_rate().0) {
+                sample_rate = req_sr;
+                stream_config.sample_rate = cpal::SampleRate(req_sr);
+            }
+        }
+    }
 
     let safe_req = if is_asio {
         requested_buffer_size.filter(|&b| b > 0 && b != 480)
@@ -3519,7 +3585,6 @@ fn run_audio_callback(
             mt.buf_r[..chunk].fill(0.0);
         }
 
-        // Инжекция живого аудио-входа
         let has_live_input = in_l.len() >= offset + chunk && in_r.len() >= offset + chunk;
         if has_live_input {
             let sl = &in_l[offset..offset + chunk];
@@ -3591,7 +3656,6 @@ fn run_audio_callback(
             }
         }
 
-        // 1a. Инструменты
         let mut heavy_jobs = [ChannelJob::empty(); MAX_CHANNELS];
         let mut heavy_count = 0usize;
         let mut audible_flags = [false; MAX_CHANNELS];
@@ -3914,7 +3978,6 @@ fn run_audio_callback(
             }
         }
 
-        // Кросс-канальный Cut / Cut By
         if cut_group_mask != 0 {
             for ch in &mut st.channels {
                 let cb = ch.sample_settings.misc.cut_by;
@@ -3976,7 +4039,6 @@ fn run_audio_callback(
             TelemetryAtomics::store_f32(&atomics.channel_peaks_bits[ch_idx], ch.env_peak);
         }
 
-        // 2. Аудио-клипы (Resample / Signalsmith Stretch / Stretch Pro + мягкий косинусный деклик)
         if effective_playing && st.song_mode {
             if let Some(arr) = arr_opt.as_mut() {
                 let mut stretch_tmp_l = [0.0_f32; 512];
@@ -4240,7 +4302,6 @@ fn run_audio_callback(
             }
         }
 
-        // 3. Shaper / MIDI Trigger / Macro
         let mut prev_peaks = [0.0_f32; MAX_MIXER_TRACKS];
         for m_i in 0..active_mix {
             prev_peaks[m_i] = st.mixer_tracks[m_i].env_peak;
@@ -4271,7 +4332,6 @@ fn run_audio_callback(
             mt.mod_sources[5] = sp.macro2.clamp(0.0, 1.0);
         }
 
-        // 4. Микшер
         let mut active_ag_tracks = 0usize;
         let mut max_solo_act = 0.0_f32;
         for m_i in 1..active_mix {
@@ -4874,7 +4934,6 @@ fn run_audio_callback(
             }
         }
 
-        // 5. Master
         let mut master_auto_vol: Option<f32> = None;
         let any_mon = has_live_input
             && (in_mon_mix < active_mix

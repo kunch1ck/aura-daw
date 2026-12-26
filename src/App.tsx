@@ -217,6 +217,9 @@ export function App() {
   const [openPlugins, setOpenPlugins] = useState<OpenPluginTab[]>([]);
   const [activeRackPluginId, setActiveRackPluginId] = useState<number | null>(null);
   const [focusedPluginId, setFocusedPluginId] = useState<number | null>(null);
+  const [nativeSelectOpen, setNativeSelectOpen] = useState(false);
+  const nativeSelectOpenRef = useRef(false);
+  nativeSelectOpenRef.current = nativeSelectOpen;
 
   // Аппаратный MIDI + глобальная пиано-клавиатура ПК
   const [midiStatus, setMidiStatus] = useState<MidiStatus | null>(null);
@@ -272,10 +275,12 @@ export function App() {
 
   const panelsRef = useRef(panels);
   const openPluginsRef = useRef(openPlugins);
+  const activeRackPluginIdRef = useRef<number | null>(activeRackPluginId);
   const focusedPanelRef = useRef<PanelId | null>(focusedPanelId);
   const selectedChannelIdRef = useRef<number>(selectedChannelId);
   panelsRef.current = panels;
   openPluginsRef.current = openPlugins;
+  activeRackPluginIdRef.current = activeRackPluginId;
   focusedPanelRef.current = focusedPanelId;
   selectedChannelIdRef.current = selectedChannelId;
 
@@ -549,99 +554,197 @@ export function App() {
     }
   };
 
-  const openOrFocusPlugin = useCallback((info: PluginGuiInfo) => {
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = Math.max(300, Math.round(info.width / dpr));
-    const cssH = Math.max(200, Math.round(info.height / dpr) + 30);
+  const calcPluginWindowSize = useCallback(
+    (physW: number, physH: number, resizable: boolean) => {
+      const dpr = window.devicePixelRatio || 1;
+      const sc = uiScaleRef.current || 1;
+      const TITLEBAR_H = 31;
+      const BORDER_X = 2;
+      const BORDER_Y = 2;
 
-    const curPanels = panelsRef.current;
-    const curPlugs = openPluginsRef.current;
-    const nextZ = getHighestZ(curPanels, curPlugs) + 1;
-    const existing = curPlugs.find((p) => p.instance_id === info.instance_id);
+      const wsEl = workspaceRef.current;
+      const maxW = wsEl ? Math.max(320, Math.floor(wsEl.clientWidth - 16)) : 1200;
+      const maxH = wsEl ? Math.max(220, Math.floor(wsEl.clientHeight - 16)) : 800;
 
-    if (existing) {
-      if (existing.docked) {
+      let w = Math.round(physW / (dpr * sc)) + BORDER_X;
+      let h = Math.round(physH / (dpr * sc)) + TITLEBAR_H + BORDER_Y;
+
+      if (resizable && (w > maxW || h > maxH)) {
+        const k = Math.min(maxW / w, maxH / h);
+        w = Math.max(300, Math.floor(w * k));
+        h = Math.max(200, Math.floor(h * k));
+      } else {
+        w = Math.min(maxW, Math.max(220, w));
+        h = Math.min(maxH, Math.max(160, h));
+      }
+      return { w, h };
+    },
+    []
+  );
+
+  const openOrFocusPlugin = useCallback(
+    (info: PluginGuiInfo) => {
+      const { w: cssW, h: cssH } = calcPluginWindowSize(info.width, info.height, info.resizable);
+      const curPanels = panelsRef.current;
+      const curPlugs = openPluginsRef.current;
+      const nextZ = getHighestZ(curPanels, curPlugs) + 1;
+      const existing = curPlugs.find((p) => p.instance_id === info.instance_id);
+      const useDocked = existing ? existing.docked : true;
+
+      setOpenPlugins((prev) => {
+        if (prev.some((p) => p.instance_id === info.instance_id)) {
+          return prev.map((p) =>
+            p.instance_id === info.instance_id
+              ? {
+                  ...p,
+                  ...info,
+                  isMinimized: false,
+                  w: cssW,
+                  h: cssH,
+                  zIndex: p.docked ? p.zIndex : nextZ,
+                }
+              : p
+          );
+        }
+        return [
+          ...prev,
+          {
+            ...info,
+            docked: true,
+            x: 160 + (prev.length % 5) * 24,
+            y: 36 + (prev.length % 5) * 22,
+            w: cssW,
+            h: cssH,
+            zIndex: nextZ,
+            isMinimized: false,
+          },
+        ];
+      });
+
+      if (useDocked) {
         setActiveRackPluginId(info.instance_id);
         setFocusedPluginId(null);
         setFocusedPanelId('plugins');
-        setPanels((prev) => ({
-          ...prev,
-          plugins: {
-            ...prev.plugins,
-            isOpen: true,
-            isMinimized: false,
-            w: Math.max(prev.plugins.w, Math.min(1150, cssW)),
-            h: Math.max(prev.plugins.h, Math.min(780, cssH)),
-            zIndex: nextZ,
-          },
-        }));
-        setOpenPlugins((prev) =>
-          prev.map((p) =>
-            p.instance_id === info.instance_id ? { ...p, ...info, isMinimized: false } : p
-          )
-        );
+        setPanels((prev) => {
+          const wsEl = workspaceRef.current;
+          const maxX = wsEl ? Math.max(6, wsEl.clientWidth - cssW - 6) : prev.plugins.x;
+          const maxY = wsEl ? Math.max(6, wsEl.clientHeight - cssH - 6) : prev.plugins.y;
+          return {
+            ...prev,
+            plugins: {
+              ...prev.plugins,
+              isOpen: true,
+              isMinimized: false,
+              isMaximized: info.resizable ? prev.plugins.isMaximized : false,
+              x: Math.min(prev.plugins.x, maxX),
+              y: Math.min(prev.plugins.y, maxY),
+              w: cssW,
+              h: cssH,
+              zIndex: nextZ,
+            },
+          };
+        });
       } else {
         setFocusedPanelId(null);
         setFocusedPluginId(info.instance_id);
+      }
+    },
+    [calcPluginWindowSize]
+  );
+
+  const snapWindowToPlugin = useCallback(
+    (instanceId: number, forceNative = false) => {
+      const applySize = (physW: number, physH: number, resizable: boolean) => {
+        const { w, h } = calcPluginWindowSize(physW, physH, resizable);
+        const existing = openPluginsRef.current.find((p) => p.instance_id === instanceId);
+        const isDocked = existing ? existing.docked : true;
+
         setOpenPlugins((prev) =>
           prev.map((p) =>
-            p.instance_id === info.instance_id
-              ? { ...p, ...info, isMinimized: false, zIndex: nextZ }
+            p.instance_id === instanceId
+              ? { ...p, width: physW, height: physH, resizable, w, h }
               : p
           )
         );
+        if (isDocked && activeRackPluginIdRef.current === instanceId) {
+          setPanels((ps) => ({
+            ...ps,
+            plugins: {
+              ...ps.plugins,
+              isMaximized: resizable ? ps.plugins.isMaximized : false,
+              w,
+              h,
+            },
+          }));
+        }
+      };
+
+      if (forceNative) {
+        void invoke<PluginGuiInfo>('open_plugin_gui', { instanceId })
+          .then((info) => applySize(info.width, info.height, info.resizable))
+          .catch(() => {});
+        return;
       }
-      return;
-    }
 
-    setActiveRackPluginId(info.instance_id);
-    setFocusedPluginId(null);
-    setFocusedPanelId('plugins');
-    setPanels((prev) => ({
-      ...prev,
-      plugins: {
-        ...prev.plugins,
-        isOpen: true,
-        isMinimized: false,
-        w: Math.max(prev.plugins.w, Math.min(1150, cssW)),
-        h: Math.max(prev.plugins.h, Math.min(780, cssH)),
-        zIndex: nextZ,
-      },
-    }));
-    setOpenPlugins((prev) => [
-      ...prev,
-      {
-        ...info,
-        docked: true,
-        x: 160 + (prev.length % 5) * 28,
-        y: 44 + (prev.length % 5) * 24,
-        w: cssW,
-        h: cssH,
-        zIndex: nextZ,
-        isMinimized: false,
-      },
-    ]);
-  }, []);
+      void invoke<[number, number, boolean] | null>('get_plugin_viewport_size', {
+        instanceId,
+      })
+        .then((res) => {
+          if (res) applySize(res[0], res[1], res[2]);
+        })
+        .catch(() => {});
+    },
+    [calcPluginWindowSize]
+  );
 
-  const hidePluginTab = useCallback((instanceId: number) => {
-    void invoke('hide_plugin_gui', { instanceId });
-    const curPlugs = openPluginsRef.current;
-    const target = curPlugs.find((p) => p.instance_id === instanceId);
-    const next = curPlugs.filter((p) => p.instance_id !== instanceId);
-    setOpenPlugins(next);
-
-    if (target?.docked) {
-      const nextDocked = next.filter((p) => p.docked);
-      setActiveRackPluginId(nextDocked[0]?.instance_id ?? null);
-      if (nextDocked.length === 0) {
+  useEffect(() => {
+    const activeId = activeRackPluginIdRef.current;
+    if (activeId !== null && panelsRef.current.plugins.isOpen) {
+      const t = openPluginsRef.current.find((p) => p.instance_id === activeId);
+      if (t && t.docked) {
+        const { w, h } = calcPluginWindowSize(t.width, t.height, t.resizable);
         setPanels((ps) => ({
           ...ps,
-          plugins: { ...ps.plugins, isOpen: false, isMinimized: false },
+          plugins: { ...ps.plugins, w, h },
         }));
       }
     }
-    setFocusedPluginId((cur) => (cur === instanceId ? null : cur));
-  }, []);
+  }, [uiScale, calcPluginWindowSize]);
+
+  const hidePluginTab = useCallback(
+    (instanceId: number) => {
+      void invoke('hide_plugin_gui', { instanceId });
+      const curPlugs = openPluginsRef.current;
+      const target = curPlugs.find((p) => p.instance_id === instanceId);
+      const next = curPlugs.filter((p) => p.instance_id !== instanceId);
+      setOpenPlugins(next);
+
+      if (target?.docked) {
+        const nextDocked = next.filter((p) => p.docked);
+        const nextTab = nextDocked[0] ?? null;
+        setActiveRackPluginId(nextTab?.instance_id ?? null);
+        if (!nextTab) {
+          setPanels((ps) => ({
+            ...ps,
+            plugins: { ...ps.plugins, isOpen: false, isMinimized: false },
+          }));
+        } else {
+          const { w, h } = calcPluginWindowSize(nextTab.width, nextTab.height, nextTab.resizable);
+          setPanels((ps) => ({
+            ...ps,
+            plugins: {
+              ...ps.plugins,
+              isMaximized: nextTab.resizable ? ps.plugins.isMaximized : false,
+              w,
+              h,
+            },
+          }));
+        }
+      }
+      setFocusedPluginId((cur) => (cur === instanceId ? null : cur));
+    },
+    [calcPluginWindowSize]
+  );
 
   const handleHotkeyPanel = useCallback((id: PanelId) => {
     const curPanels = panelsRef.current;
@@ -787,8 +890,8 @@ export function App() {
         }
       );
 
-      const modalSelectors =
-        '.cs-window, .rcp-popover, .file-dropdown, .tb-rec-popover, .pmx-add-menu, .drag-ghost-pill';
+const modalSelectors =
+        '.cs-window, .rcp-popover, .file-dropdown, .tb-rec-popover, .pmx-add-menu, .drag-ghost-pill, .mx-pick-menu';
       const modalRects: RectDto[] = Array.from(
         document.querySelectorAll<HTMLElement>(modalSelectors)
       ).map((el) => {
@@ -851,12 +954,49 @@ export function App() {
     browserCollapsed,
     browserWidth,
     inspectorCollapsed,
+    nativeSelectOpen,
     inspectorWidth,
     uiScale,
     channelSettingsTarget,
     renameTarget,
     activeDrag,
   ]);
+
+useEffect(() => {
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && (e.target as HTMLElement)?.tagName === 'SELECT') {
+        setNativeSelectOpen(true);
+      } else if (nativeSelectOpenRef.current) {
+        setNativeSelectOpen(false);
+      }
+    };
+    const onChange = (e: Event) => {
+      if ((e.target as HTMLElement)?.tagName === 'SELECT') {
+        setNativeSelectOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.key === 'Escape' || e.key === 'Enter') && nativeSelectOpenRef.current) {
+        setNativeSelectOpen(false);
+      }
+    };
+    const onBlur = () => {
+      const activeTag = document.activeElement?.tagName;
+      if (nativeSelectOpenRef.current && activeTag !== 'SELECT') {
+        setNativeSelectOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('change', onChange, true);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('change', onChange, true);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, []);
 
   // Авто-вырезание вьюпортов плагинов, когда открывается/закрывается любое меню (File, Rec, +Add и т.д.)
   useEffect(() => {
@@ -954,15 +1094,18 @@ export function App() {
 
   // События от нативного Win32-хоста плагинов и клавиатурного хука
   useEffect(() => {
+    let disposed = false;
     const unlisteners: (() => void)[] = [];
     void Promise.all([
       listen<PluginGuiInfo>('aura:plugin-opened', (e) => openOrFocusPlugin(e.payload)),
       listen<{ instance_id: number; width: number; height: number; resizable: boolean }>(
         'aura:plugin-resized',
         (e) => {
-          const dpr = window.devicePixelRatio || 1;
-          const cw = Math.max(260, Math.round(e.payload.width / dpr));
-          const ch = Math.max(180, Math.round(e.payload.height / dpr) + 30);
+          const { w: cw, h: ch } = calcPluginWindowSize(
+            e.payload.width,
+            e.payload.height,
+            e.payload.resizable
+          );
           setOpenPlugins((prev) =>
             prev.map((p) =>
               p.instance_id === e.payload.instance_id
@@ -971,12 +1114,21 @@ export function App() {
                     width: e.payload.width,
                     height: e.payload.height,
                     resizable: e.payload.resizable,
-                    w: p.docked ? p.w : cw,
-                    h: p.docked ? p.h : ch,
+                    w: cw,
+                    h: ch,
                   }
                 : p
             )
           );
+          const found = openPluginsRef.current.find(
+            (p) => p.instance_id === e.payload.instance_id
+          );
+          if (found?.docked && activeRackPluginIdRef.current === e.payload.instance_id) {
+            setPanels((ps) => ({
+              ...ps,
+              plugins: { ...ps.plugins, w: cw, h: ch },
+            }));
+          }
         }
       ),
       listen<number>('aura:plugin-closed', (e) => {
@@ -1038,12 +1190,17 @@ export function App() {
         }
       }),
     ]).then((fns) => {
-      unlisteners.push(...fns);
+      if (disposed) {
+        for (const fn of fns) fn();
+      } else {
+        unlisteners.push(...fns);
+      }
     });
     return () => {
+      disposed = true;
       for (const fn of unlisteners) fn();
     };
-  }, [openOrFocusPlugin, hidePluginTab, handleHotkeyPanel]);
+  }, [openOrFocusPlugin, hidePluginTab, handleHotkeyPanel, calcPluginWindowSize]);
 
   useEffect(() => {
     void invoke('set_inspected_mixer', { mixerId: selectedMixerId });
@@ -1725,6 +1882,21 @@ export function App() {
   const selectedChannel = channels.find((c) => c.id === selectedChannelId) ?? channels[0];
   const selectedMixerTrack = mixerTracks.find((m) => m.id === selectedMixerId) ?? mixerTracks[0];
 
+  const getPluginOwnerMeta = (instanceId: number): { slotLabel: string; slotColor: string } => {
+    const ch = channels.find((c) => c.instrument_id === instanceId);
+    if (ch) {
+      const mixTag = ch.mixer_track === 0 ? `Ch ${ch.id + 1}` : `Ins ${ch.mixer_track}`;
+      return { slotLabel: `${mixTag} Inst`, slotColor: ch.color || '#a855f7' };
+    }
+    for (const mt of mixerTracks) {
+      if (mt.fx_chain.some((fx) => fx.instance_id === instanceId)) {
+        const mixTag = mt.id === 0 ? 'Master' : mt.is_send ? mt.name : `Ins ${mt.id}`;
+        return { slotLabel: `${mixTag} FX`, slotColor: mt.color || '#22d3ee' };
+      }
+    }
+    return { slotLabel: 'FX', slotColor: '#64748b' };
+  };
+
   const loopRange: LoopRange = {
     enabled: Boolean(project?.loop_enabled),
     startBeat: project?.loop_start ?? 0,
@@ -1777,6 +1949,16 @@ export function App() {
             onOpenAudioClipSettings={(clipId) =>
               setChannelSettingsTarget({ kind: 'audioClip', clipId })
             }
+            onUpdateAudioClipGroupMix={(groupId, mixerTrack, volume, pan, enabled) => {
+              recordUndo(`aclip_grp_${groupId}`);
+              void invoke<ProjectSnapshot>('update_audio_clip_group_mix', {
+                groupId,
+                mixerTrack,
+                volume,
+                pan,
+                enabled,
+              }).then(applyProjectSnapshot);
+            }}
             onCreatePattern={(name) => {
               recordUndo();
               void invoke<ProjectSnapshot>('create_pattern', { name }).then(applyProjectSnapshot);
@@ -2185,6 +2367,7 @@ export function App() {
 
           {detachedPlugins.map((plug) => {
             const isFoc = focusedPluginId === plug.instance_id && !plug.isMinimized;
+            const meta = getPluginOwnerMeta(plug.instance_id);
             return (
               <button
                 key={plug.instance_id}
@@ -2212,9 +2395,9 @@ export function App() {
                     );
                   }
                 }}
-                title={`Показать / свернуть ${plug.name}`}
+                title={`Показать / свернуть ${meta.slotLabel} · ${plug.name}`}
               >
-                <span className="pill-key">{plug.is_instrument ? 'VSTi' : 'FX'}</span>
+                <span className="pill-key">{meta.slotLabel}</span>
                 <span>{plug.name}</span>
               </button>
             );
@@ -2314,6 +2497,7 @@ export function App() {
           <PluginRackWindow
             tabs={dockedPlugins}
             activePluginId={activeRackPluginId}
+            onViewportScroll={syncPluginViewports}
             isOpen={panels.plugins.isOpen}
             isMinimized={panels.plugins.isMinimized}
             isMaximized={panels.plugins.isMaximized}
@@ -2324,8 +2508,26 @@ export function App() {
             h={panels.plugins.h}
             zIndex={panels.plugins.zIndex}
             uiScale={uiScale}
+            getOwnerMeta={getPluginOwnerMeta}
             onFocus={() => focusPanel('plugins')}
-            onSelectTab={(instId) => setActiveRackPluginId(instId)}
+            onSelectTab={(instId) => {
+              setActiveRackPluginId(instId);
+              const t = openPluginsRef.current.find((p) => p.instance_id === instId);
+              if (t) {
+                const { w, h } = calcPluginWindowSize(t.width, t.height, t.resizable);
+                setPanels((ps) => ({
+                  ...ps,
+                  plugins: {
+                    ...ps.plugins,
+                    isMaximized: t.resizable ? ps.plugins.isMaximized : false,
+                    w,
+                    h,
+                  },
+                }));
+              }
+            }}
+            onResizeEnd={(instId) => snapWindowToPlugin(instId, false)}
+            onFitPlugin={(instId) => snapWindowToPlugin(instId, true)}
             onCloseTab={hidePluginTab}
             onDetachTab={(instId) => {
               const nz = getHighestZ(panelsRef.current, openPluginsRef.current) + 1;
@@ -2335,14 +2537,30 @@ export function App() {
                   : p
               );
               const leftDocked = next.filter((p) => p.docked);
+              const nextTab = leftDocked[0] ?? null;
               setFocusedPanelId(null);
               setFocusedPluginId(instId);
               setOpenPlugins(next);
-              setActiveRackPluginId(leftDocked[0]?.instance_id ?? null);
-              if (leftDocked.length === 0) {
+              setActiveRackPluginId(nextTab?.instance_id ?? null);
+              if (!nextTab) {
                 setPanels((ps) => ({
                   ...ps,
                   plugins: { ...ps.plugins, isOpen: false, isMinimized: false },
+                }));
+              } else {
+                const { w, h } = calcPluginWindowSize(
+                  nextTab.width,
+                  nextTab.height,
+                  nextTab.resizable
+                );
+                setPanels((ps) => ({
+                  ...ps,
+                  plugins: {
+                    ...ps.plugins,
+                    isMaximized: nextTab.resizable ? ps.plugins.isMaximized : false,
+                    w,
+                    h,
+                  },
                 }));
               }
             }}
@@ -2359,6 +2577,10 @@ export function App() {
               plugin={plug}
               isFocused={focusedPluginId === plug.instance_id}
               uiScale={uiScale}
+              onViewportScroll={syncPluginViewports}
+              ownerMeta={getPluginOwnerMeta(plug.instance_id)}
+              onResizeEnd={() => snapWindowToPlugin(plug.instance_id, false)}
+              onFitPlugin={() => snapWindowToPlugin(plug.instance_id, true)}
               onFocus={() => {
                 const nz = getHighestZ(panelsRef.current, openPluginsRef.current) + 1;
                 setFocusedPanelId(null);
@@ -2371,16 +2593,31 @@ export function App() {
               }}
               onDockBack={() => {
                 const nz = getHighestZ(panelsRef.current, openPluginsRef.current) + 1;
+                const { w: cw, h: ch } = calcPluginWindowSize(
+                  plug.width,
+                  plug.height,
+                  plug.resizable
+                );
                 setFocusedPluginId(null);
                 setFocusedPanelId('plugins');
                 setActiveRackPluginId(plug.instance_id);
                 setPanels((ps) => ({
                   ...ps,
-                  plugins: { ...ps.plugins, isOpen: true, isMinimized: false, zIndex: nz },
+                  plugins: {
+                    ...ps.plugins,
+                    isOpen: true,
+                    isMinimized: false,
+                    isMaximized: plug.resizable ? ps.plugins.isMaximized : false,
+                    w: cw,
+                    h: ch,
+                    zIndex: nz,
+                  },
                 }));
                 setOpenPlugins((prev) =>
                   prev.map((p) =>
-                    p.instance_id === plug.instance_id ? { ...p, docked: true } : p
+                    p.instance_id === plug.instance_id
+                      ? { ...p, docked: true, w: cw, h: ch }
+                      : p
                   )
                 );
               }}
@@ -2460,6 +2697,16 @@ export function App() {
         mixerTracks={mixerTracks}
         uiScale={uiScale}
         onClose={() => setChannelSettingsTarget(null)}
+        onQuickAudioClipMix={(groupId, mixerTrack, volume, pan, enabled) => {
+          recordUndo(`aclip_grp_${groupId}`);
+          void invoke<ProjectSnapshot>('update_audio_clip_group_mix', {
+            groupId,
+            mixerTrack,
+            volume,
+            pan,
+            enabled,
+          }).then(applyProjectSnapshot);
+        }}
         onUpdateChannelSampleSettings={(channelId, settings: SampleSettingsDto, mixerTrack) => {
           recordUndo(`ch_ss_${channelId}`);
           void invoke<ProjectSnapshot>('update_channel_sample_settings', {
